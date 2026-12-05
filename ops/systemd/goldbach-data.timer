@@ -1,0 +1,8 @@
+[Unit]
+Description=Periodically refresh proof content
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=5min
+Persistent=true
+[Install]
+WantedBy=timers.target

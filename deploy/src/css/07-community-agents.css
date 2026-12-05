@@ -1,0 +1,206 @@
+/*
+ * 【样式层 07】在线状态条、社区二维码与 AI 归因榜（07-community-agents.css）
+ * 【设计意图】将社区互动组件（在线人数、三联二维码矩阵）与模型/Harness 归因榜样式归为独立模块。
+ * 【核心实现】`.desk-rail`、二维码卡片、`.agent-ranking-row`、`.agent-brand-icon`、`.provider-toggle` 与路线摘要面板。
+ */
+
+/* Inline presence & natural-flow community integration (replaces floating dock). */
+.presence-widget { color: var(--body); font: 500 .8rem/1.45 var(--sans); }
+.presence-widget summary { cursor: pointer; list-style: none; }
+.presence-widget summary::-webkit-details-marker { display: none; }
+.presence-widget summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: var(--r-sm); }
+.presence-items { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .25rem .72rem; }
+.presence-items > span { display: inline-flex; align-items: center; gap: .3rem; white-space: nowrap; }
+.presence-items > span + span::before { content: "·"; color: #b5b3a6; margin-inline-end: .42rem; }
+.presence-widget i { width: .42rem; height: .42rem; border-radius: 50%; background: var(--desk-gold); flex: none; }
+.presence-widget b { color: var(--ink); font-variant-numeric: tabular-nums; font-weight: 680; }
+.presence-inline { margin-inline-start: auto; position: relative; }
+.presence-inline summary {
+  padding: .34rem .72rem;
+  border: 1px solid #e0ded2;
+  border-radius: var(--r-pill);
+  background: #fbfaf4;
+  color: var(--muted);
+}
+.presence-inline summary:hover { border-color: #c9c7b9; color: var(--ink); }
+.presence-inline > p {
+  position: absolute;
+  right: 0;
+  top: calc(100% + .45rem);
+  z-index: 20;
+  width: min(26rem, calc(100vw - 2rem));
+  padding: .75rem .9rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--sheet);
+  color: var(--body);
+  box-shadow: 0 10px 26px #17231e1f;
+  font-size: .78rem;
+  line-height: 1.55;
+}
+.presence-footer summary { display: grid; gap: .45rem; }
+.presence-heading { display: block; color: var(--ink); font: 680 .92rem/1.3 var(--sans); }
+.presence-footer > p {
+  margin-top: .65rem;
+  padding-top: .55rem;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: .77rem;
+  line-height: 1.55;
+}
+
+.wechat-mark {
+  width: 22px; height: 22px; flex: none;
+  padding: 3px; border-radius: var(--r-sm); background: var(--desk-dark);
+}
+.core-mark {
+  width: 22px; height: 22px; flex: none;
+  display: inline-grid; place-items: center;
+  border-radius: var(--r-sm); background: var(--desk-dark); color: var(--desk-gold);
+  font-size: .78rem; line-height: 1;
+}
+.community-title {
+  display: inline-flex; align-items: center; gap: .45rem;
+  color: var(--ink); font: 680 .92rem/1.3 var(--sans);
+}
+.community-copy { min-width: 0; flex: 1; display: grid; gap: .22rem; align-content: center; }
+.community-copy p { color: var(--body); font-size: .8rem; line-height: 1.45; }
+.community-copy small { color: var(--muted); font-size: .74rem; line-height: 1.4; }
+.community-qr {
+  flex: none;
+  width: 82px;
+  aspect-ratio: 1;
+  border: 1px solid #e6e3d8;
+  border-radius: var(--r-md);
+  background: #fff;
+  overflow: hidden;
+  position: relative;
+}
+/* The tile holds an inline SVG drawn by discussion.js; the img is the no-JavaScript fallback. */
+.discussion-code img, .discussion-code svg {
+  display: block; width: 100%; height: 100%; object-fit: contain;
+}
+.core-qr img, .core-qr svg {
+  display: block; width: 100%; height: 100%;
+  object-fit: contain; padding: 5px; background: #fff;
+}
+/* The core-team form URL needs a dense symbol: keep it large enough to scan. */
+.core-qr { min-width: 112px; }
+
+/* Community QR tiles: the data-dashboard rail near the top and the closing band above the footer. */
+.desk-rail { min-width: 0; display: grid; grid-auto-rows: 1fr; background: #fbf9f2; }
+.desk-rail .community-item { display: flex; flex-direction: column; justify-content: flex-start; min-width: 0; }
+.desk-rail .community-item + .community-item { border-left: 1px solid var(--line); }
+.desk-rail .community-summary { display: none; }
+.desk-rail .community-item-body {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+  align-items: center;
+  text-align: center;
+  gap: .65rem;
+  height: 100%;
+  padding: 1rem clamp(.55rem, .85vw, .95rem);
+}
+.desk-rail .community-copy { flex: 0 1 auto; justify-items: center; align-content: start; gap: .2rem; }
+.desk-rail .community-title { justify-content: center; gap: .3rem; font-size: clamp(.78rem, .62rem + .18vw, .86rem); }
+.desk-rail .wechat-mark, .desk-rail .core-mark { width: 18px; height: 18px; }
+.desk-rail .community-copy p { font-size: .75rem; line-height: 1.4; }
+.desk-rail .community-copy small { font-size: .71rem; line-height: 1.35; }
+/* Horizontal three-column rail keeps all three codes scannable without stretching the dashboard vertically. */
+.desk-rail .community-qr { width: min(100%, clamp(112px, 10vw, 152px)); min-width: 0; }
+
+.community-band {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1fr);
+  align-items: stretch;
+  margin-top: var(--rhythm, 2.8rem);
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+}
+.community-band:where(:not(:has(.band-qr:nth-child(3)))) {
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+}
+/* Both group invites live: stats plus three QR tiles. */
+.community-band:has(.band-qr:nth-child(4)) {
+  grid-template-columns: minmax(0, 1.15fr) repeat(3, minmax(0, 1fr));
+}
+.community-band.shell { margin-bottom: var(--rhythm, 2.8rem); }
+.community-band-cell { min-width: 0; padding: 1rem 1.25rem; }
+.community-band-cell + .community-band-cell { border-left: 1px solid #e6e3d8; }
+.community-band-cell.band-stats { display: flex; flex-direction: column; justify-content: center; }
+.community-band-cell.band-qr { display: flex; flex-direction: column-reverse; align-items: center; text-align: center; gap: .7rem; }
+.community-band-cell.band-qr .community-copy { flex: 0 1 auto; justify-items: center; }
+.community-band .community-qr { width: clamp(144px, 11vw, 180px); }
+@media print { .desk-rail, .hero-community, .community-band, .presence-inline { display: none; } }
+
+/* Self-reported model and harness contribution boards. */
+.agent-ranking-controls[hidden], .ranking-candidate[hidden] { display: none; }
+.agent-ranking-controls p { max-width: 78ch; margin: 12px 0 20px; font-size: .875rem; line-height: 1.7; }
+.agent-ranking-row { grid-template-columns: 2.5rem minmax(0, 1fr) auto; min-height: 4.55rem; }
+.agent-ranking-row .ranking-name { overflow-wrap: anywhere; }
+.agent-attribution { margin: 0 0 .55rem; padding: 0 1rem; overflow-wrap: anywhere; }
+
+.agent-ranking-columns[hidden], .ranking-list[hidden] { display: none; }
+.agent-ranking-columns:not([hidden]) {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.agent-ranking-views { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-bottom: .65rem; }
+.agent-ranking-views .rankings-modes { margin: 0; max-width: 100%; flex-wrap: wrap; }
+.agent-brand-name { display: flex; align-items: center; flex-wrap: wrap; gap: .28rem .6rem; min-width: 0; }
+.agent-brand-label { min-width: 0; overflow-wrap: anywhere; font-weight: 670; color: var(--ink); }
+.provider-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: .28rem;
+  padding: .16rem .5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--paper);
+  color: var(--muted);
+  font-size: .75rem;
+  font-weight: 560;
+  line-height: 1.35;
+  white-space: nowrap;
+  transition: background-color .15s ease, color .15s ease, border-color .15s ease;
+}
+.provider-toggle::before { content: "▸"; font-size: .72rem; }
+.provider-toggle[aria-expanded="true"]::before { content: "▾"; }
+.provider-toggle:hover,
+.provider-toggle[aria-expanded="true"] {
+  border-color: #b8b6a7;
+  background: var(--blue-pale);
+  color: var(--ink);
+}
+.provider-models-list {
+  grid-column: 1 / -1;
+  width: 100%;
+  margin-top: .35rem;
+  padding-top: .45rem;
+  border-top: 1px dashed var(--line);
+}
+.provider-models-list .ranking-row {
+  min-height: 3rem;
+  padding: .4rem .7rem;
+  background: var(--paper);
+}
+.agent-brand-icon { flex: 0 0 32px; width: 32px; height: 32px; display: inline-grid; place-items: center; border-radius: var(--r-sm); background: #edeae3; color: var(--ink); font-size: .875rem; }
+.agent-brand-icon.has-brand { background-color: transparent; }
+.agent-brand-svg { width: 28px; height: 28px; display: block; }
+
+/* Route summaries share status and task membership with the public desk. */
+.goldbach-tracks .route-panel { border-top: 1px solid var(--line); }
+.route-panel summary { padding-inline: .25rem; }
+.route-panel summary strong { font-weight: 600; }
+.route-meta, .desk-running { display: block; margin-top: .3rem; font-size: .83rem; font-weight: 400; }
+.route-active .route-meta, .desk-running { color: var(--blue); }
+.route-panel[open] .route-meta { margin-bottom: .75rem; }
+.task-activity { display: inline-block; margin-inline-start: .5em; padding: .05em .5em; border: 1px solid currentColor; border-radius: var(--r-xs); }
+
+.map-program-button.route-active { border-color: var(--program-tint, #9cdaa2); }
+.map-program-button.route-active .program-count { font-weight: 700; }

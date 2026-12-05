@@ -1,0 +1,63 @@
+# Production Dual-Slot Cutover & 0.1s Rollback Runbook (`47.108.30.3`)
+
+## Architecture
+- **Pre-warmed isolated directory**: `/opt/goldbach-web-compose/` (completely separate from legacy `/opt/goldbach-web/`).
+- **Image**: `goldbach-prod:runtime` (built from `Goldbach-Proofs/goldbach-web` `main`, `mem_limit: 1024m`, `read_only: true`, `network_mode: host` for loopback proxy `127.0.0.1:7890` to `github.com` OAuth while binding zero TCP ports — inbound enters solely via the bind-mounted Unix socket).
+- **Dual slots**: `blue` (`/opt/goldbach-web-compose/blue/site.sock`) and `green` (`/opt/goldbach-web-compose/green/site.sock`), switched atomically via `/opt/goldbach-web-compose/active.sock` (~0.1s).
+
+## OSS and CDN
+
+Install the reviewed `compose.prod.yaml` and rebuild the production runtime image before enabling the publishers in the production environment file. Set `GOLDBACH_PUBLISH_ASSETS=1` for the frontend and `GOLDBACH_UPLOADS_CDN=1` for moderated logos. The `assets` job verifies the release through CDN and writes its commit receipt to the candidate slot. With `GOLDBACH_PUBLISH_ASSETS=0` and `GOLDBACH_STATIC_CDN=1`, the job verifies a preuploaded release using only public reads. Before exposing `site.sock`, the runner probes both `www.goldbach.tech` and `www.movan.tech` on a private candidate socket and compares their `static_stylesheet_url` to the receipt. Either probe failing keeps the candidate out of service. The running slot and its receipt remain available for rollback. To serve origin URLs while completing outstanding withdrawals, set both `GOLDBACH_STATIC_CDN=0` and `GOLDBACH_IMAGE_CDN=0` and keep the logo worker enabled. [Credentials, RAM scopes and local verification](../../README.md#public-images-and-frontend-releases)
+
+## Stage B Cutover (Low-Traffic Window, After Team Rehearsal)
+1. Run an immediate consistent SQLite backup & verify:
+   ```bash
+   sudo systemctl start goldbach-db-backup.service
+   sudo /usr/bin/python3 /usr/local/sbin/goldbach-db-backup.py --verify-latest
+   ```
+2. Back up live Nginx site config:
+   ```bash
+   sudo cp -a /etc/nginx/sites-enabled/goldbach.tech /var/backups/goldbach.tech.pre-compose.bak
+   ```
+3. Ensure `ops/content.py` (`goldbach-data.timer`) refreshes `/opt/goldbach-web-compose/data` (catalogue + `verified-imports.json` + `fact-graph.sqlite`), set `STATE_DIRECTORY=/var/lib/goldbach-web`, `CREDENTIALS_DIRECTORY=/etc/goldbach-web`, `GOLDBACH_GITHUB_CLIENT_ID`, `GOLDBACH_INITIAL_ADMIN_PROFILE`, and `GOLDBACH_SHARED_REWARDS=0` in `/etc/goldbach-web-compose/prod.env`, start the `blue` slot, and verify `/health` over `/opt/goldbach-web-compose/blue/site.sock`.
+4. Stop & disable legacy `goldbach-site-release.timer` and stop (do NOT delete) legacy `goldbach-web.service` so it remains cold-standby and does not compete for SQLite WAL locks.
+5. Update Nginx `proxy_pass` from `https://127.0.0.1:8443` to `http://unix:/opt/goldbach-web-compose/active.sock:` and widen the cached logo regex to `^/sponsors/logo/[1-9][0-9]{0,15}(?:-[0-9]{1,16})?\.png$`, then run `sudo nginx -t && sudo systemctl reload nginx`.
+
+## Live Automated Release & Dual-Slot Operations (Post-Cutover)
+- **CI-gated automatic release (`goldbach-prod-release.timer`, every 2 minutes)**:
+  - Polls `Goldbach-Proofs/goldbach-web` `main` via `git ls-remote` (zero REST API quota when unchanged).
+  - When a new commit lands on `main`, verifies GitHub Actions `web/checks` passed on that exact SHA, extracts the tarball into `/opt/goldbach-web-compose/releases/<sha>`, and promotes atomically via `/usr/local/sbin/goldbach-prod-slot.sh deploy <sha>`.
+  - Writes release receipts to `/opt/goldbach-web-compose/receipt/prod-release-status.json` and retains the latest 5 releases.
+- **Catalogue & proof-base hot-reload**:
+  - `goldbach-catalogue.timer` (`/opt/goldbach-web/publish_catalogue.py`) detects Compose mode and triggers `goldbach-compose-data.service` instead of restarting legacy `goldbach-web.service`; the active container hot-reloads `/content/current` automatically on the next request.
+- **Operator commands**:
+  ```bash
+  # Inspect active slot, SHA, and /health
+  sudo /usr/local/sbin/goldbach-prod-slot.sh status
+
+  # Zero-downtime rollback to previous slot/SHA (automatically sets hold_sha so the timer will not re-promote it)
+  sudo /usr/local/sbin/goldbach-prod-slot.sh rollback
+
+  # Resume auto-release after a rollback or failed SHA
+  sudo /usr/local/sbin/goldbach-prod-release.py --resume
+  ```
+
+## Emergency Rollback (<10s back to legacy OR atomic blue/green switch)
+- **Preferred dual-slot rollback (health-gated + `hold_sha` protection)**:
+  ```bash
+  sudo /usr/local/sbin/goldbach-prod-slot.sh rollback
+  ```
+- **Manual symlink rollback when standby slot is already warm**:
+  ```bash
+  CUR=$(readlink /opt/goldbach-web-compose/active.sock)
+  TARGET=$([ "$CUR" = "blue/site.sock" ] && echo green || echo blue)
+  curl --unix-socket "/opt/goldbach-web-compose/$TARGET/site.sock" -fsS http://localhost/health >/dev/null \
+    && sudo ln -sfn "$TARGET/site.sock" /opt/goldbach-web-compose/.next \
+    && sudo mv -Tf /opt/goldbach-web-compose/.next /opt/goldbach-web-compose/active.sock \
+    && echo "Rolled back active.sock -> $TARGET/site.sock"
+  ```
+  > If the standby slot fails `/health` (or is stale/stopped), do **not** flip `active.sock`; execute the `<10s` legacy fallback below immediately.
+- **Full fallback to legacy `goldbach-web.service` (<10s)**:
+  ```bash
+  sudo /usr/local/sbin/goldbach-rollback-legacy.sh
+  ```

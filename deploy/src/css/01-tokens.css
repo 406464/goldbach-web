@@ -1,0 +1,158 @@
+/*
+ * 【样式层 01】全局设计变量与基础 Reset（01-tokens.css）
+ * 【设计意图】合并原 site.css 中散落 3 处的亮色 `:root` 为全站唯一设计 Token 真源（共 126 个变量），
+ *            让配色、圆角、阴影、流式间距（--gutter/--col-gap/--rhythm）与动效曲线一处修改全局生效。
+ * 【核心实现】唯一亮色 `:root` 变量表、盒模型与字体基础 Reset、基础排版元素默认样式。
+ */
+
+:root {
+  color-scheme: light;
+  --paper: #f6f4ed;
+  --sheet: #fffdf8;
+  --ink: #17231e;
+  --body: #424943;
+  --muted: #58625a;
+  --line: #dad9cc;
+  --blue: #204136;
+  --blue-strong: #15332a;
+  --blue-pale: #e9eae0;
+  --orange: #a73e24;
+  --orange-pale: #faeee4;
+  --green: #2e614d;
+  --green-pale: #e8f1ea;
+  --desk-dark: #14241e;
+  --desk-border: #40524a;
+  --desk-gold: #e3c580;
+  /* Semantic surface & control tokens for day/night theming. */
+  --surface-tint: #ecece1;
+  --surface-status: #ecebe2;
+  --surface-note: #efede2;
+  --surface-rail: #fbf9f2;
+  --surface-subtle: #faf9f4;
+  --surface-inset: #f4f3ec;
+  --surface-header-line: #e2dfd4;
+  --line-soft: #e6e3d8;
+  --line-metric: #d2d5c9;
+  --qr-frame: #e6e3d8;
+  --qr-bg: #ffffff;
+  --qr-ink: #000000;
+  --qr-qq-0: #67e1ee;
+  --qr-qq-1: #67b2f6;
+  --qr-qq-2: #b3aaf4;
+  --qr-qq-badge: #59b5f6;
+  --qr-badge-fg: #ffffff;
+  --gold-text: #7c6228;
+  --focus-ring: #ba542d;
+  --btn-primary-ink: #fff;
+  --btn-secondary-bg: #fff;
+  --btn-inverse-bg: #f7f8f0;
+  --btn-inverse-ink: #15332a;
+  --btn-inverse-hover: #dce9f4;
+  --acct-bg: #183526;
+  --acct-ink: #f8f6ef;
+  --acct-hover: #11281c;
+  --util-hover: rgba(23, 35, 30, .06);
+  --prompt-bg: #282822;
+  --prompt-border: #55544d;
+  --code-bg: #edf2f3;
+  --table-head-bg: #eeede7;
+  --progress-bg: #f7efd9;
+  --progress-ink: #664b13;
+  --open-pill-bg: #f1ead7;
+  --open-pill-border: #dcd0ac;
+  --open-pill-ink: #685529;
+  --open-dot: #8c6b2d;
+  --rank-hover: #fff;
+  --rank1-bg: #fbf6e9;
+  --rank1-hover: #fdf9ef;
+  --rank1-pos: #8a6a1f;
+  --cand-bg: linear-gradient(180deg, #fffefb 0%, #f8f5ec 100%);
+  --cand-border: #dad5c7;
+  --cand-avatar-bg: rgba(20, 36, 30, .055);
+  --cand-avatar-border: rgba(20, 36, 30, .12);
+  --cand-btn-bg: #14241e;
+  --cand-btn-ink: #f6f4ec;
+  --cand-btn-hover: #234636;
+  --logo-plate: #fffdf8;
+  --colophon-logo-blend: multiply;
+  --colophon-logo-bg: transparent;
+  --shimmer-a: #ebe9e0;
+  --shimmer-b: #f7f5ee;
+  --backdrop: rgb(20 36 30 / .6);
+  --nav-accent: #14241e;
+  --map-track-bg: #faf7ef;
+  --map-track-ink: #17231e;
+  --map-track-muted: #62685e;
+  --map-track-stats: #3c473f;
+  --map-track-border: #ded9ca;
+  --map-track-bar: #deded6;
+  --map-seg-border: #bac7bb;
+  --map-seg-ink: #315340;
+  --map-seg-active-bg: #1b3a2c;
+  --map-seg-active-ink: #fff;
+  --map-detail-bg: #f8f3e7;
+  --map-detail-border: #ddcda9;
+  --map-detail-pre: #eaece3;
+  --map-row-active: #f5e8c8;
+  --map-role-bg: #f2ecdf;
+  --map-role-border: #ded6c4;
+  --map-chip-v-bg: #e8f1e6;
+  --map-chip-v-border: #b4d1b5;
+  --map-chip-v-ink: #3f754a;
+  --map-chip-p-bg: #f8edd3;
+  --map-chip-p-border: #dfc58c;
+  --map-chip-p-ink: #9f751d;
+  --map-target-bg: #f1dcaa;
+  --map-target-ink: #76571e;
+  --map-ver-ink: #4a8154;
+  --map-prog-ink: #ad801f;
+  --map-target-text: #a77b20;
+  --map-enter-ink: #294f3b;
+  --target-figure-bg: radial-gradient(circle at 50% 50%, #2d4b3d, #172820 74%);
+  --serif: Iowan Old Style, Palatino Linotype, Book Antiqua, Georgia, "Noto Serif CJK SC", "Songti SC", SimSun, serif;
+  --sans: system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  /* Motion: ink settles, nothing bounces. */
+  --ease-out: cubic-bezier(.2, .7, .2, 1);
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);
+  --ease-ink: cubic-bezier(.3, 0, .1, 1);
+  --t-1: 120ms;
+  --t-2: 200ms;
+  --t-3: 320ms;
+  --t-4: 700ms;
+  /* Material: five radii, three warm-ink shadows (rem, so they scale on 4K). */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 12px;
+  --r-pill: 999px;
+  --shadow-1: 0 .0625rem .125rem rgba(23, 35, 30, .06);
+  --shadow-2: 0 .125rem .25rem rgba(23, 35, 30, .06), 0 .625rem 1.5rem -.625rem rgba(23, 35, 30, .22);
+  --shadow-3: 0 1.75rem 4rem -1.5rem rgba(20, 36, 30, .5);
+  --gold-ring: 0 0 0 1px var(--desk-gold), 0 0 0 4px rgba(227, 197, 128, .18);
+  --line-strong: #c9c6b6;
+  --masthead-h: 3.9rem;
+
+  /* Fluid layout & rhythm tokens (consolidated from fluid layout & disclosure layers). */
+  --gutter: clamp(.875rem, 2.4vw, 3.5rem);
+  --col-gap: clamp(1rem, 1.6vw, 2.5rem);
+  --rhythm: clamp(2.5rem, 3.6vw, 4.5rem);
+  interpolate-size: allow-keywords;
+}
+
+* { box-sizing: border-box; }
+html { scroll-padding-top: calc(var(--masthead-h) + 1rem); scrollbar-gutter: stable; }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+body {
+  margin: 0;
+  color: var(--ink);
+  background: var(--paper);
+  font: 1rem/1.58 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--blue); text-underline-offset: .22em; }
+button, input, select { color: inherit; font: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 3px solid #ba542d; outline-offset: 3px; }
+h1, h2, h3, p { margin: 0; }
+button, a, input, select { -webkit-tap-highlight-color: transparent; }

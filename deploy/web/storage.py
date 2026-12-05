@@ -1,0 +1,261 @@
+"""目录开放时间恢复、按日分桶的 PV/UV/埋点 SQLite 存储与静态资源哈希版本化（storage.py）。
+
+【设计意图】
+统一承载全站轻量持久化埋点（`page-views.sqlite3` 与 `link-clicks.sqlite3`）和静态资源缓存破坏，
+在严格保持既有累计表（`page_views` / `visitor_ips` / `link_clicks`）向后兼容的前提下，
+增量引入按 UTC 日期分桶的趋势表（`*_daily`）与克制的 7 项前端漏斗白名单，零第三方 SDK、隐私脱敏。
+
+【核心实现】
+- `TRACK_KEYS`：服务端强白名单，仅包含服务端天然不可见的纯前端盲区动作与限频 JS 错误计数。
+- `init_telemetry_stores()`、`record_page_view()`、`record_link_click()`、`read_link_clicks()`、`read_daily_telemetry()`、`read_presence_counts()`。
+- `catalogue_openings()`、`build_asset_versions()`、`version_assets()`、`compressed_asset()`。
+"""
+
+from contextlib import closing
+from datetime import datetime, timezone
+from functools import lru_cache
+import gzip
+import hashlib
+import hmac
+import json
+import os
+import re
+import sqlite3
+
+try:
+    import sponsors
+except ImportError:
+    from .. import sponsors
+
+from .community import QR_CODES, qr_asset
+from . import image_cdn
+
+TRACK_KEYS = (
+    "zhihu-question",
+    "github-outbound",
+    "community-qr-open",
+    "copy-home-prompt",
+    "copy-lemma-prompt",
+    "share-card-export",
+    "js-error",
+)
+TRACK_BODY_LIMIT = 1024
+
+ASSETS = {
+    "/stage-results.html": "text/html",
+    "/stage-results.png": "image/png",
+    "/agent-icons.svg": "image/svg+xml",
+    sponsors.STYLE: "text/css",
+    sponsors.SCRIPT: "text/javascript",
+    "/wechat.svg": "image/svg+xml",
+    "/discussion-qr.svg": "image/svg+xml",
+    "/discussion-wechat-qr.svg": "image/svg+xml",
+    "/core-team-signup.svg": "image/svg+xml",
+    "/discussion.js": "text/javascript",
+    "/presence.js": "text/javascript",
+    "/goldbach-icon.svg": "image/svg+xml",
+    "/site.css": "text/css",
+    "/site.js": "text/javascript",
+    "/theme.js": "text/javascript",
+    "/share-card.css": "text/css",
+    "/share-card.js": "text/javascript",
+    "/join.txt": "text/plain",
+    "/join-zh.txt": "text/plain",
+}
+
+VERSIONED_ASSETS = (
+    "site.css", "site.js", "theme.js", "agent-icons.svg", "presence.js",
+    "discussion.js", "goldbach-icon.svg", "wechat.svg", "stage-results.png", "share-card.css", "share-card.js",
+)
+
+
+def utc_day(now=None):
+    dt = datetime.fromtimestamp(now, tz=timezone.utc) if now is not None else datetime.now(timezone.utc)
+    return dt.strftime("%Y-%m-%d")
+
+
+def catalogue_openings(catalogue_root, release_sha):
+    """Recover first public appearance from activated catalogue snapshots."""
+    if not release_sha:
+        return {}
+    saved = catalogue_root / "openings.json"
+    if saved.is_file():
+        return json.loads(saved.read_bytes())
+    history = json.loads((catalogue_root / "history.json").read_bytes())
+    snapshots = [(entry["sha"], int(datetime.fromisoformat(entry["at"]).timestamp())) for entry in history]
+    # The initial snapshot predates the history log. Its history file was written at bootstrap.
+    for snapshot in catalogue_root.parent.iterdir():
+        log = snapshot / "history.json"
+        if re.fullmatch(r"[a-f0-9]{40}", snapshot.name) and log.is_file() and json.loads(log.read_bytes()) == []:
+            snapshots.append((snapshot.name, int(log.stat().st_mtime)))
+    openings = {}
+    for sha, opened_at in sorted(snapshots, key=lambda item: item[1]):
+        snapshot = catalogue_root.parent / sha
+        if not snapshot.is_dir():
+            continue
+        goldbach = json.loads((snapshot / "gaps.json").read_bytes())
+        problem_file = snapshot / "problems.json"
+        problems = json.loads(problem_file.read_bytes()) if problem_file.is_file() else {}
+        for problem in (goldbach, *problems.values()):
+            for gap in problem["gaps"]:
+                openings.setdefault(gap["id"], opened_at)
+    return openings
+
+
+def init_telemetry_stores(db_path):
+    """Initialize page-view, unique-visitor HMAC key, daily-bucketed telemetry, and link-click SQLite stores."""
+    page_views_db = db_path.with_name("page-views.sqlite3")
+    ip_key_path = db_path.with_name("ip-count.key")
+    if not ip_key_path.exists():
+        with os.fdopen(os.open(ip_key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as key_file:
+            key_file.write(os.urandom(32))
+    ip_key = ip_key_path.read_bytes()
+    if len(ip_key) != 32:
+        raise ValueError("Invalid IP statistics key")
+    with closing(sqlite3.connect(page_views_db, timeout=10)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("CREATE TABLE IF NOT EXISTS visitor_ips (digest BLOB PRIMARY KEY) WITHOUT ROWID")
+        conn.execute("CREATE TABLE IF NOT EXISTS page_views (source TEXT PRIMARY KEY, total INTEGER NOT NULL)")
+        conn.execute("INSERT OR IGNORE INTO page_views VALUES ('live', 0)")
+        conn.execute("CREATE TABLE IF NOT EXISTS page_views_daily (day TEXT PRIMARY KEY, total INTEGER NOT NULL DEFAULT 0)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS visitor_ips_daily (day TEXT NOT NULL, digest BLOB NOT NULL, PRIMARY KEY (day, digest)) WITHOUT ROWID"
+        )
+
+    link_clicks_db = db_path.with_name("link-clicks.sqlite3")
+    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("CREATE TABLE IF NOT EXISTS link_clicks (key TEXT PRIMARY KEY, total INTEGER NOT NULL DEFAULT 0)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS link_clicks_daily (day TEXT NOT NULL, key TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, key)) WITHOUT ROWID"
+        )
+    return page_views_db, ip_key_path, ip_key, link_clicks_db
+
+
+def record_page_view(page_views_db, ip_key, ip_obj, now=None):
+    day = utc_day(now)
+    mapped = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+    digest = None if (mapped is None or mapped.is_loopback) else hmac.digest(ip_key, mapped.packed, "sha256")
+    with closing(sqlite3.connect(page_views_db, timeout=10)) as conn, conn:
+        conn.execute("UPDATE page_views SET total = total + 1 WHERE source = 'live'")
+        conn.execute(
+            "INSERT INTO page_views_daily (day, total) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET total = total + 1",
+            (day,),
+        )
+        if digest is not None:
+            conn.execute("INSERT OR IGNORE INTO visitor_ips VALUES (?)", (digest,))
+            conn.execute("INSERT OR IGNORE INTO visitor_ips_daily VALUES (?, ?)", (day, digest))
+
+
+def record_link_click(link_clicks_db, key, now=None):
+    day = utc_day(now)
+    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn, conn:
+        conn.execute(
+            "INSERT INTO link_clicks (key, total) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET total = total + 1",
+            (key,),
+        )
+        conn.execute(
+            "INSERT INTO link_clicks_daily (day, key, total) VALUES (?, ?, 1) "
+            "ON CONFLICT(day, key) DO UPDATE SET total = total + 1",
+            (day, key),
+        )
+
+
+def read_link_clicks(link_clicks_db, track_keys=TRACK_KEYS):
+    clicks = dict.fromkeys(track_keys, 0)
+    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn:
+        for key, total in conn.execute("SELECT key, total FROM link_clicks"):
+            if key in clicks:
+                clicks[key] = total
+    return clicks
+
+
+def read_daily_telemetry(page_views_db, link_clicks_db, days=7, track_keys=TRACK_KEYS, now=None):
+    limit = max(1, min(int(days), 90))
+    now_ts = datetime.now(timezone.utc).timestamp() if now is None else float(now)
+    cutoff_day = utc_day(now_ts - (limit - 1) * 86400)
+    daily_pv = {}
+    daily_uv = {}
+    with closing(sqlite3.connect(page_views_db, timeout=10)) as conn:
+        for day, total in conn.execute(
+            "SELECT day, total FROM page_views_daily WHERE day >= ? ORDER BY day DESC LIMIT ?",
+            (cutoff_day, limit),
+        ):
+            daily_pv[day] = total
+        for day, total in conn.execute(
+            "SELECT day, COUNT(*) FROM visitor_ips_daily WHERE day >= ? GROUP BY day ORDER BY day DESC LIMIT ?",
+            (cutoff_day, limit),
+        ):
+            daily_uv[day] = total
+    daily_clicks = {}
+    allowed = set(track_keys)
+    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn:
+        for day, key, total in conn.execute(
+            "SELECT day, key, total FROM link_clicks_daily WHERE day >= ? ORDER BY day DESC, key",
+            (cutoff_day,),
+        ):
+            if key in allowed:
+                daily_clicks.setdefault(day, {})[key] = total
+    all_days = sorted(set(daily_pv) | set(daily_uv) | set(daily_clicks), reverse=True)[:limit]
+    return [
+        {
+            "day": day,
+            "page_views": daily_pv.get(day, 0),
+            "unique_ips": daily_uv.get(day, 0),
+            "clicks": daily_clicks.get(day, {}),
+        }
+        for day in all_days
+    ]
+
+
+def read_presence_counts(presence, page_views_db, visitor=None):
+    counts = presence.snapshot(visitor)
+    try:
+        with closing(sqlite3.connect(page_views_db, timeout=10)) as conn:
+            counts["page_views"] = conn.execute("SELECT sum(total) FROM page_views").fetchone()[0]
+            counts["unique_ips"] = conn.execute("SELECT count(*) FROM visitor_ips").fetchone()[0]
+    except sqlite3.Error:
+        counts["page_views"] = counts["unique_ips"] = None
+    return counts
+
+
+def asset_version(root, name):
+    path = root / name
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:8] if path.exists() else ""
+
+
+def build_asset_versions(root):
+    return {name: asset_version(root, name) for name in VERSIONED_ASSETS} | {
+        path[1:]: hashlib.sha256(qr_asset(path)).hexdigest()[:8] for path in QR_CODES
+    }
+
+
+def version_assets(asset_versions, page, prefix="", host=""):
+    for name, version in asset_versions.items():
+        if version:
+            url = image_cdn.asset_url(name)
+            if name == "agent-icons.svg" and url:
+                if host == "staging.goldbach.tech" and os.getenv("WEB_ENV") == "staging":
+                    page = page.replace(f'data-brand-sprite="{prefix}{name}"',
+                                        f'data-brand-sprite="{url}" data-brand-sprite-fallback="{prefix}{name}?v={version}"')
+                    continue
+                if host != "www.goldbach.tech":
+                    url = None
+            target = url or f"{prefix}{name}?v={version}"
+            if url and name in ("site.js", "share-card.js"):
+                page = page.replace(f'<script src="{prefix}{name}"',
+                                    f'<script src="{url}" data-site-script="{prefix}{name}"')
+            else:
+                page = page.replace(f'"{prefix}{name}"', f'"{target}"')
+    icon = image_cdn.asset_url("goldbach-icon.svg")
+    if icon and not image_cdn.asset_url("site.css"):
+        # A newer local stylesheet can still use the published wordmark.
+        page = page.replace("</head>", f'<style>:root{{--platform-icon:url("{icon}")}}</style></head>', 1)
+    return page
+
+
+@lru_cache(maxsize=16)
+def compressed_asset(content):
+    return gzip.compress(content, compresslevel=6, mtime=0)

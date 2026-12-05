@@ -1,0 +1,330 @@
+"""POST route dispatcher mixin: tracking, desk actions, and signed verdict ingestion."""
+
+from contextlib import closing
+import hashlib
+import hmac
+import json
+import re
+import sqlite3
+import time
+from urllib.parse import urlsplit
+
+try:
+    import reductions
+    from zhihu_oauth import BASE as ZHIHU_PATH
+except ImportError:
+    from .. import reductions
+    from ..zhihu_oauth import BASE as ZHIHU_PATH
+
+from .desk.protocol import submission_files_digest
+from .desk.schema import ensure_verdicts_table
+from .logging_util import emit_event
+
+
+class PostRoutesMixin:
+    def track_post(self):
+        app = self.APP
+        try:
+            self.connection.settimeout(10)
+            size = int(self.headers.get("Content-Length", "0"))
+            if size > app.TRACK_BODY_LIMIT:
+                remaining = min(size, 262144)
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                return self.reply(413, b'{"error":"payload too large"}')
+            body = json.loads(self.rfile.read(max(size, 0)))
+            if not isinstance(body, dict) or not isinstance(body.get("key"), str) or body["key"] not in app.TRACK_KEYS:
+                raise ValueError()
+            app.record_link_click(body["key"])
+            if body["key"] == "js-error":
+                emit_event("frontend_js_error", level="WARN")
+        except (ValueError, TypeError, KeyError, OSError, RecursionError):
+            return self.reply(400, b'{"error":"invalid request body"}')
+        except sqlite3.Error as error:
+            app.METRICS.record_sqlite_error()
+            emit_event("sqlite_error", level="ERROR", detail=f"link_click: {error}")
+            self.log_error("Link click counter unavailable")
+            return self.reply(503, b'{"error":"clicks unavailable"}')
+        return self.reply(200, b'{"ok":true}')
+
+    def desk_post(self, desk, path, slug):
+        app = self.APP
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            submission = path in ("/api/desk/submit", "/api/desk/submit-direct")
+            limit = 262144 if submission or path == "/api/desk/assembly-complete" else 8192
+            if not 1 <= size <= limit:
+                return self.reply(413, b'{"error":"invalid request size"}')
+            self.connection.settimeout(10)
+            raw = self.rfile.read(size)
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError()
+            if submission and size > 8192 and "files" not in body:
+                return self.reply(413, b'{"error":"invalid request size"}')
+            if path == "/api/desk/assembly-next" and slug == "goldbach":
+                if not desk.signed(self.headers.get("X-Goldbach-Signature", ""), raw):
+                    return self.reply(401, b"{}")
+                start, after = body.get("after", ["", 0])
+                if not isinstance(start, str) or type(after) is not int:
+                    raise ValueError()
+                plan = None
+                for name in sorted(app.DESKS):
+                    if name < start:
+                        continue
+                    scope = app.DESKS[name]
+                    with scope.transaction() as conn:
+                        plan = next(reductions.assembly_plans(conn, scope.gaps, after if name == start else 0), None)
+                    if plan:
+                        break
+                status, result = 200, {"plan": plan, "cursor": [name, plan["run"]] if plan else ["", 0]}
+            elif path == "/api/desk/assembly-complete" and slug == "goldbach":
+                if not desk.signed(self.headers.get("X-Goldbach-Signature", ""), raw):
+                    return self.reply(401, b"{}")
+                scope = app.gap_desk(body["parent"])
+                if not scope:
+                    raise ValueError()
+                with scope.transaction(write=True) as conn:
+                    stored = reductions.complete(conn, scope, body)
+                if stored:
+                    app.invalidate_desk_cache(scope, verdicts=True)
+                status, result = (200, {"status": "stored"}) if stored else (409, {"error": "stale_plan"})
+            elif path == "/api/desk/check-failed" and slug == "goldbach":
+                if not desk.signed(self.headers.get("X-Goldbach-Signature", ""), raw):
+                    return self.reply(401, b"{}")
+                pr, head, run = body.get("pr"), body.get("head_sha"), body.get("run_id")
+                if (
+                    type(pr) is not int
+                    or not 0 <= pr <= 9_999_999
+                    or type(run) is not int
+                    or not 1 <= run < 2**53
+                    or not isinstance(head, str)
+                    or not re.fullmatch(r"[a-f0-9]{40}", head)
+                ):
+                    raise ValueError()
+                for scope in app.DESKS.values():
+                    scope.record_check_failure(pr, head, run, int(time.time()))
+                    app.invalidate_desk_cache(scope)
+                status, result = 200, {"status": "stored"}
+            elif path in ("/api/desk/auth-device-start", "/api/desk/auth-device-poll"):
+                status, result = self.github_device_post(desk, path, body)
+            elif path == "/api/desk/reward-cutoff" and slug == "goldbach":
+                if not desk.signed(self.headers.get("X-Goldbach-Signature", ""), raw):
+                    return self.reply(401, b"{}")
+                through = body.get("through")
+                if type(through) is not int or through < 1:
+                    return self.reply(400, b"{}")
+                now = int(time.time())
+                for scope in app.DESKS.values():
+                    if scope.finalize_rewards(through, now):
+                        app.invalidate_desk_cache(scope, verdicts=True)
+                status, result = 200, {"stored": True}
+            elif path == "/api/desk/pending" and slug == "goldbach":
+                status, result = app.queue_pending(raw, self.headers)
+            else:
+                if (
+                    path
+                    in {
+                        "/api/desk/authorize",
+                        "/api/desk/proof-siblings",
+                        "/api/desk/reward-receipt",
+                        "/api/desk/publication-window",
+                        "/api/desk/kernel-verified",
+                        "/api/desk/diagnostic",
+                        "/api/desk/supersede",
+                        "/api/desk/moderation-event",
+                        "/api/desk/published",
+                    }
+                    and slug == "goldbach"
+                ):
+                    gap = body.get("gap")
+                    if isinstance(gap, str):
+                        desk = app.gap_desk(gap) or app.DESK
+                status, result = desk.dispatch(path, body, self.headers, str(self.client_ip()), raw)
+                if path == "/api/desk/published" and status == 200:
+                    app.invalidate_desk_cache(desk, verdicts=True)
+                elif status == 200 and path == "/api/desk/supersede" and result.get("released"):
+                    app.invalidate_desk_cache(desk)
+                    app.BOARD_CACHE.invalidate_claim_counts(desk)
+                elif (
+                    status == 200
+                    and path in {"/api/desk/display-register", "/api/desk/display-renew"}
+                    and result.get("credited_now")
+                ):
+                    app.invalidate_desk_cache(desk)
+                elif status in (200, 201) and path in {
+                    "/api/desk/claim",
+                    "/api/desk/submit",
+                    "/api/desk/submit-direct",
+                    "/api/desk/release",
+                    "/api/desk/authorize",
+                    "/api/desk/recover",
+                }:
+                    app.BOARD_CACHE.invalidate_claim_counts(desk)
+                if path == "/api/desk/claim" and status == 201:
+                    task = result["gap"]
+                    result["route_id"] = app.TASK_ROUTE.get(task.get("route_parent", task["id"]), "unclassified")
+        except (ValueError, TypeError, KeyError, OSError):
+            return self.reply(400, b'{"error":"invalid request body"}')
+        except sqlite3.Error as error:
+            app.METRICS.record_sqlite_error()
+            emit_event("sqlite_error", level="ERROR", desk=slug, detail=f"desk_post: {error}")
+            self.log_error("Desk unavailable: %s", error)
+            return self.reply(503, b'{"error":"task desk temporarily unavailable"}')
+        return self.reply(status, json.dumps(result, ensure_ascii=False).encode())
+
+    def _post_verdict(self, desk):
+        app = self.APP
+        try:
+            self.connection.settimeout(10)
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= size <= 1024 * 1024:
+                return self.reply(413, b"{}")
+            body = self.rfile.read(size)
+            signature = "sha256=" + hmac.new(app.SECRET, body, hashlib.sha256).hexdigest()
+            supplied = self.headers.get("X-Goldbach-Signature", "").encode()
+            if not hmac.compare_digest(signature.encode(), supplied):
+                return self.reply(401, b"{}")
+            record = json.loads(body)
+            intake_now = None
+            clock_header = self.headers.get("X-Goldbach-Intake-Time")
+            if clock_header is not None:
+                sample = re.fullmatch(r"([1-9][0-9]{0,14})\.([a-f0-9]{64})", clock_header)
+                if not sample:
+                    raise ValueError()
+                message = f"intake:{signature.removeprefix('sha256=')}:{sample[1]}".encode("ascii")
+                if not hmac.compare_digest(sample[2], hmac.new(app.SECRET, message, hashlib.sha256).hexdigest()):
+                    return self.reply(401, b"{}")
+                intake_now = int(sample[1])
+            lemma = record["lemma_id"]
+            verdict = record["verdict"]
+            run_id = record["run_id"]
+            attempt = record["run_attempt"]
+            manifest = record["manifest"]
+            folder_verdict = verdict == "ACCEPTED" and isinstance(manifest, dict) and "files" in manifest
+            if size > 262144 and not folder_verdict:
+                return self.reply(413, b"{}")
+            files_digest = submission_files_digest(manifest["files"]) if folder_verdict else None
+            head_sha = record.get("head_sha")
+            if "head_sha" in record and (not isinstance(head_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", head_sha)):
+                raise ValueError()
+            if "check_id" in record and (type(record["check_id"]) is not int or not 1 <= record["check_id"] < 2**53):
+                raise ValueError()
+            if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+                raise ValueError()
+            if isinstance(lemma, str) and app.gap_desk(lemma):
+                desk = app.gap_desk(lemma)
+            elif not isinstance(lemma, str) or not re.fullmatch(r"L-goldbach-[a-z0-9-]+", lemma):
+                raise ValueError()
+            kind = record.get("kind", "prove")
+            if kind not in reductions.KINDS or (kind != "prove" and not head_sha):
+                raise ValueError()
+            if verdict not in {"ACCEPTED", "REJECTED"}:
+                raise ValueError()
+            if verdict == "ACCEPTED":
+                if kind == "cut":
+                    reductions.validate_children(manifest["children"])
+                    if "child_descriptions" in manifest:
+                        labels = manifest["child_descriptions"]
+                        if (
+                            not isinstance(labels, list)
+                            or len(labels) != len(manifest["children"])
+                            or any(
+                                d is not None
+                                and (
+                                    not isinstance(d, dict)
+                                    or d.keys() != {"zh", "en"}
+                                    or not all(isinstance(v, str) and 0 < len(v) <= 500 for v in d.values())
+                                )
+                                for d in labels
+                            )
+                        ):
+                            raise ValueError()
+                if (kind != "prove" or record.get("module")) and not any(
+                    m["module"] == record.get("module") for m in manifest["rests_on"]
+                ):
+                    raise ValueError()
+                if not manifest["rests_on"]:
+                    raise ValueError()
+                for key in ("rests_on", "defs"):
+                    if not isinstance(manifest[key], list):
+                        raise ValueError()
+                    for entry in manifest[key]:
+                        if not isinstance(entry["module"], str) or not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]):
+                            raise ValueError()
+            elif manifest is not None:
+                raise ValueError()
+        except (ValueError, KeyError, TypeError, OSError):
+            return self.reply(400, b"{}")
+        try:
+            with desk.transaction(write=True) as conn:
+                lease_row = conn.execute(
+                    "SELECT pr, published_sha, source_sha256 FROM goldbach_leases WHERE run_id = ? AND gap = ? AND kind = ? "
+                    "AND (? IS NULL OR head = ? OR published_sha = ?)"
+                    " AND NOT EXISTS (SELECT 1 FROM goldbach_check_failures f WHERE f.run_id=goldbach_leases.run_id)"
+                    " AND ((? = 'prove' AND (? IS NULL OR target_module IS NULL)) OR target_module = ?)",
+                    (run_id, lemma, kind, head_sha, head_sha, head_sha, kind, record.get("module"), record.get("module")),
+                ).fetchone()
+                if (desk is not app.DESK or head_sha is not None) and lease_row is None:
+                    return self.reply(409, b'{"error":"no matching authorized run"}')
+                if folder_verdict and (lease_row is None or lease_row["source_sha256"] != files_digest):
+                    return self.reply(409, b'{"error":"submission files digest mismatch"}')
+                stored_record = record
+                stored_body = body
+                if lease_row is not None and lease_row["pr"] == 0 and verdict != "ACCEPTED":
+                    stored_record = {k: v for k, v in record.items() if k not in {"head_sha", "check_id"}}
+                    stored_body = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":")).encode()
+                ensure_verdicts_table(conn, desk.db_path)
+                if (
+                    verdict == "ACCEPTED"
+                    and kind in {"prove", "refute"}
+                    and not conn.execute("SELECT 1 FROM verdicts WHERE run_id=? AND attempt=?", (run_id, attempt)).fetchone()
+                    and desk.conflicts_with_accepted_result(conn, lemma, kind)
+                ):
+                    emit_event("verdict_conflict", level="ERROR", desk=desk.slug, gap=lemma, run_id=run_id, kind=kind)
+                    self.log_error("Conflicting accepted result requires maintainer review: %s run %s", lemma, run_id)
+                    return self.reply(409, b'{"error":"opposing_result_requires_review"}')
+                inserted = conn.execute("INSERT OR IGNORE INTO verdicts VALUES (?, ?, ?)", (run_id, attempt, stored_body))
+                if inserted.rowcount == 1:
+                    desk.record_verdict(record, conn, intake_now=intake_now)
+                else:
+                    existing = json.loads(
+                        conn.execute("SELECT body FROM verdicts WHERE run_id=? AND attempt=?", (run_id, attempt)).fetchone()[0]
+                    )
+                    published_match = (
+                        lease_row is not None
+                        and lease_row["published_sha"]
+                        and existing.get("head_sha") == lease_row["published_sha"]
+                        and {k: v for k, v in existing.items() if k not in {"head_sha", "check_id"}}
+                        == {k: v for k, v in stored_record.items() if k not in {"head_sha", "check_id"}}
+                    )
+                    if existing != stored_record and not published_match:
+                        return self.reply(409, b'{"error":"conflicting verdict for this attempt"}')
+        except sqlite3.Error as error:
+            app.METRICS.record_sqlite_error()
+            emit_event("sqlite_error", level="ERROR", desk=desk.slug, detail=f"verdict_store: {error}")
+            self.log_error("Verdict store unavailable: %s", error)
+            return self.reply(503, b'{"error":"verdict store temporarily unavailable"}')
+        if inserted.rowcount == 1:
+            app.invalidate_desk_cache(desk, verdicts=True)
+        self.reply(200, b'{"status":"stored"}')
+
+    def do_POST(self):
+        if self.path == "/api/presence":
+            visitor = self.headers.get("X-Goldbach-Visit", "")
+            if not re.fullmatch(r"[0-9a-f]{32}", visitor):
+                return self.reply(400, b'{"error":"invalid presence identifier"}')
+            return self.reply_presence(visitor)
+        if urlsplit(self.path).path == "/api/track":
+            return self.track_post()
+        if self.path.startswith(ZHIHU_PATH + "/"):
+            return self.zhihu_request(urlsplit(self.path).path)
+        desk, path, slug = self.scope(self.path)
+        if desk is not None and path.startswith("/api/desk/"):
+            return self.desk_post(desk, path, slug)
+        if slug != "goldbach" or path != "/api/verdict":
+            return self.reply(404, b"{}")
+        return self._post_verdict(desk)

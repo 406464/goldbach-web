@@ -1,0 +1,97 @@
+/*
+ * 【样式层 09】流式等边桌面布局覆盖层（09-fluid-layout.css）
+ * 【设计意图】从原 470 行混杂响应块中独立拆出非 `@media` 的流式基础排版规则（"One frame, growing density"），
+ *            确保宽屏下全站区块共享同一左右边界且保持舒适行宽。
+ * 【核心实现】基于 `--gutter` / `--col-gap` / `--rhythm` 的桌面容器宽度、Hero 与仪表盘流式排版覆盖。
+ */
+
+/* One frame, growing density: every block shares the same edges; wide screens add columns, not line length. */
+html { font-size: clamp(16px, calc(10px + .3125vw), 18px); }
+.shell, .news-strip a { width: calc(100% - 2 * var(--gutter)); max-width: none; }
+main > .sponsor-wall { width: 100%; }
+.section { margin-top: var(--rhythm); }
+.rankings, .contribute { margin-block: var(--rhythm) 0; }
+.rankings { padding-block: 0; border-block: 0; }
+.footer { margin-top: var(--rhythm); }
+.heading-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem 1.25rem; }
+.road-section > .goldbach-story:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.problem-directory > .problem-formula { width: min(100%, 30rem); }
+.problem-directory > .problem-formula + h1 { margin-top: 1.1rem; }
+.problem-directory > section { max-width: 74ch; margin-top: 1.8rem; }
+.problem-directory > section h2 { margin-bottom: .45rem; color: var(--ink); font: 600 1.35rem/1.3 var(--serif); }
+.problem-directory > section p { color: var(--body); }
+.problem-directory > section p + p { margin-top: .5rem; }
+
+/* Hero: reading measure on the left, the chalkboard absorbs the remaining width. */
+.hero {
+  align-items: stretch;
+  grid-template-columns: minmax(0, 46rem) minmax(0, 1fr);
+  column-gap: clamp(2rem, 4vw, 6.5rem);
+  row-gap: 1rem;
+  padding-block: clamp(1.6rem, 2.8vw, 3.25rem) clamp(1.25rem, 2vw, 2.25rem);
+}
+.hero-copy { align-self: center; }
+.hero-description, .hero-origin { max-width: 39rem; }
+.target-card { display: flex; flex-direction: column; justify-content: space-between; }
+.target-figure { flex: 1; }
+.target-terms { width: min(92%, 4.6em); font-size: clamp(2.75rem, 1.4rem + 3.4vw, 7.5rem); }
+.target-term { gap: .26em; }
+
+/* Data dashboard: metrics and live brief on the left, live stats + community rail on the right. */
+.desk-dashboard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(27rem, 38vw, 44rem);
+  grid-template-areas: "metrics rail" "brief rail";
+  grid-template-rows: auto 1fr;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+.desk-dashboard > .metrics { grid-area: metrics; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.desk-dashboard .metrics dd { font-size: clamp(1.75rem, 1rem + 1.6vw, 3.4rem); }
+.desk-dashboard > .research-brief { grid-area: brief; gap: 0; }
+.desk-dashboard > .research-brief:has(> :nth-child(3)) { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1fr); }
+.desk-dashboard > .research-brief:has(> :nth-child(3)) .method-note p { font-size: clamp(1rem, 1.15vw, 1.42rem); }
+.desk-dashboard > .research-brief > .frontier-feed,
+.desk-dashboard > .research-brief > .method-note { border: 0; border-radius: 0; }
+.desk-dashboard > .research-brief > .method-note { border-left: 1px solid var(--line); }
+@media (min-width: 726px) and (max-width: 1080px) {
+  .desk-dashboard > .research-brief:has(> :nth-child(3)) { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); }
+  .desk-dashboard > .research-brief > .method-note:nth-child(3) { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); }
+}
+.desk-dashboard > .desk-rail {
+  grid-area: rail;
+  display: grid;
+  grid-template-rows: subgrid;
+  border-left: 1px solid var(--line);
+}
+.desk-rail-stats {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: .85rem clamp(1rem, 1.2vw, 1.45rem);
+  background: var(--sheet);
+  border-bottom: 1px solid var(--line);
+}
+.desk-rail-stats .presence-items { gap: .22rem .55rem; }
+.desk-rail-stats .presence-items > span + span::before { margin-inline-end: .3rem; }
+.desk-rail-items { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); min-width: 0; }
+
+/* Research map: same frame as everything else; density grows with the board. */
+.research-map-v4 .grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 14px;
+}
+.research-map-v4 .grid.count-1 { grid-template-columns: minmax(0, 420px); }
+.research-map-v4 .grid.count-2 { grid-template-columns: repeat(2, minmax(0, 420px)); }
+.research-map-v4 .grid.count-3 { grid-template-columns: repeat(3, minmax(0, 420px)); }
+.research-map-v4 .focus-inner { width: 100%; padding: .65rem 1rem; }
+.research-map-v4 .rm-board.horizontal {
+  width: auto;
+  min-width: min-content;
+  justify-content: space-between;
+}
+.research-map-v4 .rm-board.horizontal .rm-levels { flex: 1; justify-content: space-evenly; }
+.research-map-v4 .rm-board.horizontal .level { width: auto; flex: 1 1 240px; min-width: 220px; max-width: 340px; }
+.research-map-v4 .rm-board.horizontal.chain-horizontal { width: 100%; min-width: min(100%, 1050px); }

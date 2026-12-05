@@ -1,0 +1,11 @@
+[Unit]
+Description=Report staging health to the Goldbach web repository
+[Service]
+EnvironmentFile=/etc/goldbach-web/staging.env
+ExecStart=/usr/local/lib/goldbach-web/venv/bin/python /usr/local/lib/goldbach-web/ops/staging_status.py
+User=goldbach-staging
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target

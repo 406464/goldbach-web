@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the read-only Goldbach data mirror
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/goldbach-web/data.env
+ExecStart=/usr/local/lib/goldbach-web/venv/bin/python /usr/local/lib/goldbach-web/ops/content.py
+User=goldbach-data
+UMask=0022
+NoNewPrivileges=yes

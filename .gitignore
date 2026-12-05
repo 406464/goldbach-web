@@ -1,7 +1,12 @@
 __pycache__/
 *.pyc
-.pytest_cache/
-dev-state/
-*.sqlite3
-*.sqlite3-wal
-*.sqlite3-shm
+.env
+*.sqlite*
+*.pem
+.local/
+
+.env.*
+!.env.example
+.static-cdn/
+oss-publisher.json
+oss-media.json

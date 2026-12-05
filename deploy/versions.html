@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>版本对比 · Goldbach</title><style>
+:root{font:16px/1.55 system-ui,sans-serif;color:#172c37;background:#f6f8f8}main{max-width:74rem;margin:auto;padding:2rem 1.2rem}form,section{background:white;border:1px solid #cbd4d7;padding:1rem;margin:1rem 0}label{display:inline-grid;margin:.35rem .5rem .35rem 0}input,button,select{font:inherit;padding:.35rem}button{cursor:pointer}pre{overflow:auto;max-height:60vh;background:#eff3f3;padding:1rem}td,th{padding:.2rem .8rem;text-align:left}a{color:#005d6d}
+</style><body><main><a href="/">Goldbach</a><h1>题库与证明版本</h1>
+<form id="compare"><label>基准提交或分支<input name="base" required></label><label>目标提交或分支<input name="head" value="main" required></label><button>对比</button></form>
+<p>输入两个提交 SHA 或分支名，再选择文件查看 Lean 差异。</p><p id="summary" role="status"></p><table><thead><tr><th>文件</th><th>增加</th><th>删除</th></tr></thead><tbody id="files"></tbody></table><button id="next" hidden>下一页</button>
+<section><h2>Lean 差异</h2><pre id="patch">选择列表中的 Lean 文件</pre></section>
+<form id="source"><h2>历史题面与源码</h2><label>提交或分支<input name="ref" value="main" required></label><label>仓库内路径<input name="path" value="research/gaps.json" required size="36"></label><button>查看</button><pre id="text"></pre></form></main>
+<script>
+const el=id=>document.getElementById(id);let page=0,refs;
+async function get(route,args){const r=await fetch('/api/versions/'+route+'?'+new URLSearchParams(args));if(!r.ok)throw Error('找不到该版本或路径');return r}
+async function list(){try{const d=await (await get('diff',{...refs,offset:page})).json();el('summary').textContent=d.total+' 个文件，新增 '+d.added+' 行，删除 '+d.deleted+' 行';el('files').replaceChildren();for(const f of d.files){const tr=el('files').insertRow(),td=tr.insertCell();if(f.path.startsWith('lean/')&&f.path.endsWith('.lean')){const b=document.createElement('button');b.textContent=f.path;b.onclick=async()=>{try{const v=await(await get('diff',{base:d.base,head:d.head,path:f.path})).json();el('patch').textContent=v.patch;el('source').elements.ref.value=d.head;el('source').elements.path.value=f.path}catch(e){el('patch').textContent=e.message}};td.append(b)}else td.textContent=f.path;tr.insertCell().textContent=f.added??'—';tr.insertCell().textContent=f.deleted??'—'}el('next').hidden=page+d.files.length>=d.total}catch(e){el('summary').textContent=e.message}}
+el('compare').onsubmit=e=>{e.preventDefault();refs=Object.fromEntries(new FormData(e.target));page=0;list()};el('next').onclick=()=>{page+=500;list()};el('source').onsubmit=async e=>{e.preventDefault();try{el('text').textContent=await(await get('source',new FormData(e.target))).text()}catch(err){el('text').textContent=err.message}};
+</script></body></html>

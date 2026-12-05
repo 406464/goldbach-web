@@ -1,0 +1,112 @@
+"""Project-scoped OSS writes and CDN reads/invalidations for Goldbach releases."""
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+import re
+from urllib.request import Request, urlopen
+
+from .image_cdn import ORIGIN
+
+BUCKET = "goldbach-web"
+REGION = "cn-beijing"
+ASSET_CACHE = "public, max-age=31536000, immutable"
+LOGO_CACHE = "public, max-age=60, s-maxage=300"
+
+
+def credentials(purpose):
+    folder = os.getenv("CREDENTIALS_DIRECTORY")
+    path = Path(folder) / f"oss-{purpose}.json" if folder else None
+    values = json.loads(path.read_bytes()) if path and path.is_file() else os.environ
+    key, secret, token = (values.get(k) for k in ("OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET", "OSS_SESSION_TOKEN"))
+    return _identity(purpose, key, secret, token, values.get("GOLDBACH_OSS_ECS_ROLE"))
+
+
+@lru_cache(maxsize=4)
+def _identity(purpose, key, secret, token, role):
+    from alibabacloud_credentials.client import Client
+    from alibabacloud_credentials.models import Config
+
+    if role and not (key or secret or token):
+        return Client(Config(type="ecs_ram_role", role_name=role, disable_imds_v1=True))
+    if key and secret and not role:
+        return Client(Config(type="sts" if token else "access_key", access_key_id=key,
+                             access_key_secret=secret, security_token=token))
+    raise ValueError(f"Configure OSS credentials for the {purpose} publisher")
+
+
+def check_target():
+    endpoint = os.getenv("GOLDBACH_OSS_ENDPOINT", "oss-cn-beijing.aliyuncs.com").removeprefix("https://").rstrip("/")
+    if (os.getenv("GOLDBACH_OSS_BUCKET", BUCKET) != BUCKET
+            or endpoint not in ("oss-cn-beijing.aliyuncs.com", "oss-cn-beijing-internal.aliyuncs.com")
+            or os.getenv("GOLDBACH_CDN_BASE_URL", ORIGIN).rstrip("/") != ORIGIN):
+        raise ValueError("Expected the goldbach-web Beijing bucket and static.goldbach.tech")
+    return "https://" + endpoint
+
+
+def oss_client(purpose):
+    return _oss_client(check_target(), credentials(purpose))
+
+
+@lru_cache(maxsize=4)
+def _oss_client(endpoint, identity):
+    import alibabacloud_oss_v2 as oss
+
+    def get():
+        value = identity.get_credential()
+        return oss.credentials.Credentials(value.access_key_id, value.access_key_secret, value.security_token)
+
+    cfg = oss.config.load_default()
+    cfg.endpoint, cfg.region = endpoint, REGION
+    cfg.enabled_redirect = False
+    cfg.credentials_provider = oss.credentials.CredentialsProviderFunc(get)
+    cfg.connect_timeout, cfg.readwrite_timeout = 5, 15
+    return oss.Client(cfg)
+
+
+def put(key, body, mime, *, immutable):
+    import alibabacloud_oss_v2 as oss
+
+    pattern = r"assets/site/[0-9a-f]{64}/[a-z0-9-]+\.(?:js|css|png|svg)" if immutable else r"uploads/sponsors/[1-9]\d*-\d+\.png"
+    if not re.fullmatch(pattern, key):
+        raise ValueError("Invalid public object key")
+    try:
+        oss_client("publisher" if immutable else "media").put_object(oss.PutObjectRequest(
+            bucket=BUCKET, key=key, body=body, content_type=mime, forbid_overwrite=immutable,
+            cache_control=ASSET_CACHE if immutable else LOGO_CACHE))
+    except (oss.exceptions.OperationError, oss.exceptions.ServiceError) as exc:
+        cause = exc.unwrap() if isinstance(exc, oss.exceptions.OperationError) else exc
+        if immutable and getattr(cause, "status_code", None) == 409 and getattr(cause, "code", None) == "FileAlreadyExists":
+            return
+        raise RuntimeError(f"OSS upload failed for {key} ({getattr(cause, 'status_code', type(cause).__name__)})") from None
+
+
+def verify(key, body, mime):
+    url = f"{ORIGIN}/{key}"
+    with urlopen(Request(url, headers={"Accept-Encoding": "identity", "Accept": mime}), timeout=15) as response:
+        if (response.status != 200 or response.geturl() != url or response.headers.get_content_type() != mime
+                or response.read(len(body) + 1) != body):
+            raise ValueError(f"Unexpected CDN response for {key}")
+
+
+def delete_logo(key):
+    import alibabacloud_oss_v2 as oss
+
+    if not re.fullmatch(r"uploads/sponsors/[1-9]\d*-\d+\.png", key):
+        raise ValueError("Invalid logo key")
+    oss_client("media").delete_object(oss.DeleteObjectRequest(bucket=BUCKET, key=key))
+
+
+def refresh_logo(key):
+    from alibabacloud_cdn20180510.client import Client
+    from alibabacloud_cdn20180510.models import RefreshObjectCachesRequest
+    from alibabacloud_tea_openapi.utils_models import Config
+
+    if not re.fullmatch(r"uploads/sponsors/[1-9]\d*-\d+\.png", key):
+        raise ValueError("Invalid logo key")
+    check_target()
+    client = Client(Config(credential=credentials("media"), protocol="HTTPS", endpoint="cdn.aliyuncs.com",
+                           connect_timeout=5000, read_timeout=15000))
+    response = client.refresh_object_caches(RefreshObjectCachesRequest(object_path=f"{ORIGIN}/{key}", object_type="File"))
+    if not response.body.refresh_task_id:
+        raise RuntimeError("CDN did not accept the refresh task")

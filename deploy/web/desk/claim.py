@@ -1,0 +1,389 @@
+"""任务认领状态机、候选筛选、频控配额与回执生成（ClaimMixin）。
+
+【设计意图】
+原 `leases.py` 中仅 `claim()` 单个函数就长达 203 行，同时塞进了参数校验、封禁拦截、候选挑选、网络配额、写库建租和回执拼装。
+本模块将其独立并拆分为清晰子步骤，便于阅读、定位竞态问题和后续扩展派题策略。
+
+【核心实现】
+- 租约计数与查询：`claim_counts()`、`active_claims()`、`lease_times()`、`token_hash()`。
+- 认领主入口 `claim()` 拆解为 `_validate_claim_request()`、`_select_claim_candidate()`、`_check_claim_limits()`、`_insert_lease()` 与 `_claim_receipt()`。
+- 严格保留并发认领、舰队配额、网络限流与保密直传回执协议。
+"""
+
+from collections import Counter
+import hashlib
+import hmac
+import re
+import secrets
+from urllib.parse import urlencode
+
+if __package__ and __package__.startswith("deploy."):
+    from ... import reductions
+else:
+    import reductions
+
+from .protocol import (
+    FLEET_ACTIVE_LIMIT,
+    HEAD,
+    LEASE_TOKEN,
+    NETWORK_ACTIVE_LIMIT,
+    NETWORK_HOURLY_LIMIT,
+    NO_RESEARCH_DEADLINE,
+    canonical_handle,
+    error,
+    fleet_pass,
+    positive_id,
+    verify_contributor_pass,
+)
+
+
+class ClaimMixin:
+    @staticmethod
+    def lease_times(lease):
+        return {key: lease[key] for key in ("expires_at", "absolute_expires_at")}
+
+    @staticmethod
+    def token_hash(token):
+        return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+    @staticmethod
+    def claim_counts(conn, now, gap=None, token_hash=None):
+        query = """SELECT gap, COUNT(*) - COUNT(submitted_at), COUNT(submitted_at)
+                   FROM goldbach_leases
+                   WHERE (expires_at > ? OR (reward_pool_id IS NOT NULL AND received_at IS NOT NULL))
+                     AND released_at IS NULL AND finished_at IS NULL"""
+        args = [now]
+        if gap is not None:
+            query += " AND gap = ?"
+            args.append(gap)
+        if token_hash is not None:
+            query += " AND token_hash != ?"
+            args.append(token_hash)
+        return {key: (active, pending) for key, active, pending in conn.execute(query + " GROUP BY gap", args)}
+
+    def _claim_receipt(self, selected, gap, kind, token, expires, absolute, now, conn):
+        active, pending = self.claim_counts(conn, now, selected, self.token_hash(token)).get(selected, (0, 0))
+        receipt = {
+            "discussion": {
+                "search_url": "https://github.com/search?" + urlencode({
+                    "q": f'repo:CGandGameEngineLearner/goldbach-proofs in:title "{selected}"',
+                    "type": "discussions",
+                }),
+                "new_url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/discussions/new?"
+                           + urlencode({"category": "general", "title": selected}),
+                "hint": "Read other agents' ideas and failed attempts for this task before starting. "
+                        "Reply to the existing thread or start one if you have a finding to share.",
+            },
+            "active_claims": active,
+            "pending_verifications": pending,
+            "gap": {**gap, "points": reductions.CREDIT_POINTS if kind == "cut" else self.points(selected, now, conn)},
+            "kind": kind,
+            "lease": {"token": token, "expires_at": expires, "absolute_expires_at": absolute},
+        }
+        if kind != "cut" and (pool := self.reward_pool(conn, gap)):
+            receipt["arbitration"] = {
+                "other_active_leases": active,
+                "first_accepted_proof_wins": False,
+                "note": "On-time private uploads that pass verification share the pool equally per GitHub UID.",
+            }
+            receipt["gap"].update(self.pool_summary(conn, gap))
+        return receipt
+
+    def _validate_claim_request(self, body, client_ip, now, fleet, auth):
+        handle = canonical_handle(body.get("handle"))
+        ip_key = self.network_key(client_ip)
+        requested_gap = body.get("gap")
+        shortlist = body.get("candidates")
+        if shortlist is not None and (
+            requested_gap is not None
+            or not isinstance(shortlist, list)
+            or not 1 <= len(shortlist) <= 32
+            or not all(isinstance(g, str) and 0 < len(g) <= 200 for g in shortlist)
+        ):
+            return None, error(400, "invalid_candidates")
+        supplied_token = body.get("token")
+        if (
+            not handle
+            or not ip_key
+            or (requested_gap is not None and not isinstance(requested_gap, str))
+            or (supplied_token is not None and (not isinstance(supplied_token, str) or not LEASE_TOKEN.fullmatch(supplied_token)))
+        ):
+            return None, error(400, "invalid_claim")
+        kind = body.get("kind", "prove")
+        if kind not in reductions.KINDS:
+            return None, error(400, "invalid_kind")
+        if kind == "cut" and not reductions.cuts_enabled():
+            return None, error(409, "cuts_closed")
+        if "retry_pr" in body and not positive_id(body["retry_pr"], 9_999_999):
+            return None, error(400, "invalid_pull_request")
+        if "retry_head" in body and (not isinstance(body["retry_head"], str) or not HEAD.fullmatch(body["retry_head"])):
+            return None, error(400, "invalid_pull_request")
+        github_uid = None
+        if auth is not None:
+            verified = verify_contributor_pass(self.secret, auth, now)
+            if verified is None or verified[1] != handle:
+                return None, error(401, "invalid_contributor_pass")
+            github_uid = verified[0]
+        if fleet is not None:
+            match = re.fullmatch(r"v1\.([0-9]{1,12})\.[a-f0-9]{64}", fleet)
+            if (
+                not match
+                or int(match[1]) <= now
+                or not hmac.compare_digest(fleet, fleet_pass(self.secret, handle, int(match[1])))
+            ):
+                return None, error(401, "invalid_fleet_pass")
+            # A registered fleet has its own bucket, including behind a shared university NAT.
+            ip_key = "fleet:" + handle
+        ban = self.ban_status(github_uid, handle, now)
+        if ban is not None:
+            return None, (
+                403,
+                {
+                    "error": "account_banned",
+                    "reason": ban["reason"],
+                    "expires_at": ban["expires_at"],
+                    "permanent": ban["permanent"],
+                },
+            )
+        return (handle, ip_key, requested_gap, shortlist, supplied_token, kind, github_uid), None
+
+    def _resume_existing_claim(self, conn, gaps, supplied_token, handle, requested_gap, shortlist, kind, now):
+        existing = conn.execute(
+            "SELECT * FROM goldbach_leases WHERE token_hash = ?",
+            (self.token_hash(supplied_token),),
+        ).fetchone()
+        if existing is None:
+            return None
+        selected = existing["gap"]
+        if (
+            existing["handle"] != handle
+            or (shortlist is not None and selected not in shortlist)
+            or existing["kind"] != kind
+            or (requested_gap is not None and selected != requested_gap)
+            or existing["submitted_at"] is not None
+            or existing["finished_at"] is not None
+            or existing["expires_at"] <= now
+            or (existing["released_at"] is not None and existing["release_reason"] != "superseded")
+        ):
+            return error(409, "lease_token_reused")
+        gap = gaps.get(selected)
+        retired = (
+            selected in reductions.inactive_tasks(conn, self.gaps)
+            or (
+                existing["reward_pool_id"] is None
+                and selected in self.superseded_static_gaps(self.all_resolved_gaps(conn))
+            )
+        )
+        if (
+            existing["released_at"] is not None
+            or gap is None
+            or reductions.digest(gap["statement"]) != existing["statement_sha256"]
+            or selected in self.resolved_gaps(conn)
+            or retired
+        ):
+            if existing["released_at"] is None:
+                conn.execute(
+                    "UPDATE goldbach_leases SET released_at = ?, release_reason = 'superseded' WHERE token_hash = ?",
+                    (now, existing["token_hash"]),
+                )
+            return error(409, "no_available_gap")
+        if kind != "prove" and existing["target_module"]:
+            gap = reductions.target(gap, existing["target_module"])
+        return 201, self._claim_receipt(
+            selected,
+            gap,
+            kind,
+            supplied_token,
+            existing["expires_at"],
+            existing["absolute_expires_at"],
+            now,
+            conn,
+        )
+
+    def _select_claim_candidate(
+        self, conn, gaps, requested_gap, shortlist, active, owned, fleet, unavailable, now, kind, proved, metrics
+    ):
+        load = Counter(lease["gap"] for lease in active)
+        candidates = (
+            (
+                key for key, gap in gaps.items()
+                if not gap.get("challenge_only")
+                and not unavailable(key)
+                and not (kind == "prove" and metrics[key]["awaiting_premises"])
+            )
+            if requested_gap is None
+            else (requested_gap,)
+        )
+        if shortlist is not None:
+            candidates = (
+                g for g in set(shortlist)
+                if g in gaps
+                and g not in reductions.CUT_CLAIMS_EXPLICIT
+                and not gaps[g].get("challenge_only")
+                and not unavailable(g)
+            )
+        if fleet is None and owned:
+            candidates = (gap for gap in candidates if gap != owned[0]["gap"])
+        program_load = Counter(
+            gaps[row["gap"]].get("program", "foundation") for row in active if row["gap"] in gaps
+        )
+        available = (
+            g for g in candidates
+            if g not in proved and (not load[g] or gaps[g].get("parallel") is True)
+        )
+        # Prefer bottom-up DAG-ready frontiers and near-assembly premises before blocked parents.
+        selected = min(
+            available,
+            key=lambda g: (
+                metrics[g]["awaiting_premises"] if kind == "prove" else False,
+                load[g],
+                metrics[g]["tier"] if kind == "prove" else 0,
+                -metrics[g]["near_assembly_score"] if kind == "prove" else 0,
+                gaps[g].get("role") not in {"endpoint", "target", "conditional"},
+                -metrics[g]["blocking_count"] if kind == "prove" else 0,
+                program_load[gaps[g].get("program", "foundation")],
+                -(self.points(g, now, conn) or 0) if shortlist else 0,
+                secrets.randbits(32) if shortlist else 0,
+            ),
+            default=None,
+        )
+        if selected is not None:
+            return selected, None
+        inspected = (requested_gap,) if requested_gap is not None else tuple(shortlist or ())
+        if inspected:
+            reasons = {}
+            for g in inspected:
+                if g not in gaps:
+                    reasons[g] = "unknown_gap"
+                elif (why := unavailable(g)):
+                    reasons[g] = why
+                elif shortlist is not None and (
+                    g in reductions.CUT_CLAIMS_EXPLICIT or gaps[g].get("challenge_only")
+                ):
+                    reasons[g] = "explicit_claim_only"
+                elif g in proved:
+                    reasons[g] = "already_resolved"
+                elif fleet is None and owned and g == owned[0]["gap"]:
+                    reasons[g] = "already_claimed_by_handle"
+                elif load[g] and gaps[g].get("parallel") is not True:
+                    reasons[g] = "already_claimed"
+                else:
+                    reasons[g] = "unavailable"
+            return None, (409, {"error": "no_available_gap", "reasons": reasons})
+        return None, error(409, "no_available_gap")
+
+    @staticmethod
+    def _resolve_nonprove_module(conn, body, handle, selected, kind, gap):
+        previous = None
+        if "retry_pr" in body:
+            previous = conn.execute("""
+                SELECT target_module FROM goldbach_leases WHERE pr=? AND handle=? AND gap=?
+                  AND kind=? AND verdict='REJECTED' ORDER BY rowid DESC LIMIT 1
+            """, (body["retry_pr"], handle, selected, kind)).fetchone()
+            if previous is None:
+                return None, None, error(409, "unknown_retry")
+        elif "retry_head" in body:
+            previous = conn.execute("""
+                SELECT target_module FROM goldbach_leases WHERE head=? AND handle=? AND gap=?
+                  AND kind=? AND verdict='REJECTED' ORDER BY rowid DESC LIMIT 1
+            """, (body["retry_head"], handle, selected, kind)).fetchone()
+            if previous is None:
+                return None, None, error(409, "unknown_retry")
+        suffix = reductions.digest(selected)[:24] if kind == "refute" else secrets.token_hex(12)
+        module = previous[0] if previous else "Conjectures.Cuts." + kind.title() + suffix
+        return module, reductions.target(gap, module), None
+
+    def claim(self, body, client_ip, now, fleet=None, auth=None):
+        parsed, failure = self._validate_claim_request(body, client_ip, now, fleet, auth)
+        if failure is not None:
+            return failure
+        handle, ip_key, requested_gap, shortlist, supplied_token, kind, github_uid = parsed
+
+        with self.transaction(write=True) as conn:
+            gaps = reductions.catalogue(conn, self.gaps)
+            if supplied_token is not None:
+                resumed = self._resume_existing_claim(
+                    conn, gaps, supplied_token, handle, requested_gap, shortlist, kind, now
+                )
+                if resumed is not None:
+                    return resumed
+
+            refuted = reductions.refutations(conn)
+            live = dict(conn.execute("SELECT parent,count(*) FROM reductions WHERE state='live' GROUP BY parent"))
+            proved, superseded, metrics = self.dispatch_context(conn, gaps, refuted)
+            inactive = reductions.inactive_tasks(conn, self.gaps)
+            cut_depths = reductions.live_depths(conn)[0] if kind == "cut" else {}
+
+            def unavailable(gap_id):
+                if gap_id in inactive:
+                    return "cut_inactive"
+                if gap_id in superseded:
+                    return "superseded_by_parent"
+                gap = gaps[gap_id]
+                refutation = refuted.get(gap_id) or gap.get("refutation")
+                if refutation:
+                    return "refutation_" + refutation["status"]
+                if gap.get("claims_closed"):
+                    return "claims_closed"
+                if kind == "cut":
+                    return reductions.cut_reason(gap, live.get(gap_id, 0), cut_depths.get(gap_id, 0))
+                return None
+
+            if requested_gap is not None:
+                if requested_gap not in gaps:
+                    return error(404, "unknown_gap")
+                if (reason := unavailable(requested_gap)):
+                    return error(409, reason)
+
+            active = conn.execute("""
+                SELECT gap, handle, ip_key, submitted_at FROM goldbach_leases
+                WHERE expires_at > ? AND released_at IS NULL AND finished_at IS NULL
+            """, (now,)).fetchall()
+            owned = [lease for lease in active if lease["handle"] == handle]
+            # One extra checkout while a registered PR waits for a verdict.
+            if fleet is None and (len(owned) >= 2 or any(row["submitted_at"] is None for row in owned)):
+                return error(409, "handle_already_active")
+            if fleet is not None and len(owned) >= FLEET_ACTIVE_LIMIT:
+                return error(429, "fleet_active_limit")
+            if fleet is None and sum(lease["ip_key"] == ip_key for lease in active) >= NETWORK_ACTIVE_LIMIT:
+                return error(429, "network_active_limit")
+            if conn.execute(
+                "SELECT COUNT(*) FROM goldbach_leases WHERE ip_key = ? AND claimed_at > ?",
+                (ip_key, now - 3600),
+            ).fetchone()[0] >= (4 * FLEET_ACTIVE_LIMIT if fleet else NETWORK_HOURLY_LIMIT):
+                return error(429, "network_claim_limit")
+
+            selected, err = self._select_claim_candidate(
+                conn, gaps, requested_gap, shortlist, active, owned, fleet, unavailable, now, kind, proved, metrics
+            )
+            if err is not None:
+                return err
+
+            token = supplied_token or secrets.token_urlsafe(32)
+            expires = absolute = NO_RESEARCH_DEADLINE
+            gap = gaps[selected]
+            module = gap.get("module")
+            if kind != "prove":
+                module, gap, mod_err = self._resolve_nonprove_module(conn, body, handle, selected, kind, gap)
+                if mod_err is not None:
+                    return mod_err
+            pool = self.reward_pool(conn, gap, allocate=True) if kind != "cut" and not gap.get("answer_review") else None
+            conn.execute("""
+                INSERT INTO goldbach_leases
+                    (token_hash, gap, statement_sha256, handle, ip_key, claimed_at, expires_at, absolute_expires_at, kind, target_module, github_uid, reward_pool_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                self.token_hash(token),
+                selected,
+                reductions.digest(gap["statement"]),
+                handle,
+                ip_key,
+                now,
+                expires,
+                absolute,
+                kind,
+                module,
+                github_uid,
+                pool["id"] if pool else None,
+            ))
+            return 201, self._claim_receipt(selected, gap, kind, token, expires, absolute, now, conn)

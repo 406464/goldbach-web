@@ -1,0 +1,12 @@
+[Unit]
+Description=Goldbach independent %i release watcher
+After=network-online.target
+[Service]
+EnvironmentFile=/etc/goldbach-web/%i.env
+ExecStart=/usr/local/lib/goldbach-web/venv/bin/python /usr/local/lib/goldbach-web/ops/release.py
+User=goldbach-%i
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target

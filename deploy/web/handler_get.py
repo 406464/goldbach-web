@@ -1,0 +1,538 @@
+"""GET and HEAD route dispatcher mixin, factored by endpoint group."""
+
+import gzip
+import json
+import re
+import sqlite3
+import time
+from urllib.parse import parse_qs, urlsplit
+
+try:
+    from desk import WORKBENCH_WINDOW, model_catalog_payload
+    import sponsors
+    from zhihu_oauth import BASE as ZHIHU_PATH
+except ImportError:
+    from ..desk import WORKBENCH_WINDOW, model_catalog_payload
+    from .. import sponsors
+    from ..zhihu_oauth import BASE as ZHIHU_PATH
+
+from . import static_release
+from .board import accepts_gzip, verdict_summary
+from .community import QR_CODES, qr_asset
+from .logging_util import emit_event
+from .pages import (
+    TWIN_PRIMES_SLUG,
+    problem_join_txt,
+    research_changes_page,
+)
+from .share import RANKINGS_PAGE_SIZE
+
+
+def render_homepage(app, slug, lang, headers):
+    page = (app.ROOT / f"{lang}.html").read_text(encoding="utf-8")
+    if slug != "goldbach":
+        page = app.problem_page(page, slug, lang)
+    else:
+        page = app.goldbach_roadmap_page(page, lang)
+    prefix = "" if slug == "goldbach" else "../../"
+    page = page.replace("<!-- account -->", app.ZHIHU.account_link(headers, lang), 1)
+    page = page.replace("<!-- presence strip -->", app.presence_widget(lang, prefix, variant="inline"), 1)
+    page = page.replace("<!-- hero community -->", app.hero_community_card(lang, prefix), 1)
+    page = page.replace(
+        "<!-- hero colophon -->",
+        sponsors.author_colophon(app.ZHIHU.db, lang, prefix, goldbach=(slug == "goldbach")),
+        1,
+    )
+    page = page.replace(
+        "<!-- hero origin -->",
+        sponsors.hero_origin_note(lang, goldbach=(slug == "goldbach")),
+        1,
+    )
+    page = page.replace("<!-- footer credit -->", sponsors.footer_credit(app.ZHIHU.db, lang, prefix), 1)
+    host = headers.get("Host", "").partition(":")[0].lower().rstrip(".")
+    icp_filing = (
+        '<div class="footer-filing"><a href="https://beian.miit.gov.cn/">'
+        "蜀ICP备2026010437号-3</a></div>"
+        if host in {"goldbach.tech", "www.goldbach.tech"}
+        else ""
+    )
+    page = page.replace("<!-- icp filing -->", icp_filing, 1)
+    if "<!-- site dock -->" in page:
+        page = page.replace("<!-- site dock -->", app.site_dock(lang, prefix, inline=True), 1)
+    else:
+        page = page.replace("</main>", "</main>" + app.site_dock(lang, prefix), 1)
+    try:
+        supporting = sponsors.wall(app.ZHIHU.db, lang, prefix)
+    except sqlite3.Error:
+        supporting = ""
+    if "<!-- sponsor wall -->" in page:
+        page = page.replace("<!-- sponsor wall -->", supporting, 1)
+    else:
+        page = page.replace("</main>", supporting + "</main>", 1)
+    page = app.version_assets(page, prefix, host)
+    return page
+
+
+class GetRoutesMixin:
+    def _get_workbench_online(self):
+        app = self.APP
+        try:
+            if not app.ZHIHU.is_site_admin(self.headers):
+                return self.reply(403, b'{"error":"admin_required"}')
+            now = int(time.time())
+            workers = {
+                (handle, instance)
+                for desk in app.DESKS.values()
+                for handle, instance in desk.online_workers(now)
+            }
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"workbench_unavailable"}')
+        return self.reply(
+            200,
+            json.dumps({
+                "observed_at": now,
+                "window_seconds": WORKBENCH_WINDOW,
+                "online_instances": len(workers),
+                "online_handles": len({h for h, _ in workers}),
+            }).encode(),
+        )
+
+    def _get_sponsor_logo(self, logo_id, revision=None):
+        app = self.APP
+        try:
+            record = sponsors.public_logo_record(app.ZHIHU.db, logo_id, revision)
+        except sqlite3.Error:
+            return self.reply(503, b"{}")
+        if not record:
+            return self.reply(404, b"{}")
+        image, name = record
+        wants_webp = "image/webp" in self.headers.get("Accept", "").lower()
+        body, mime = sponsors.render_public_logo(image, webp=wants_webp, hd=(name == "知乎科学"))
+        return self.public_conditional(body, mime, cache="public, max-age=604800", vary="Accept")
+
+    def _get_problems_directory(self, url):
+        app = self.APP
+        lang = self.language(url)
+        try:
+            wall_html = sponsors.wall(app.ZHIHU.db, lang, "../")
+        except sqlite3.Error:
+            wall_html = ""
+        directory = app.directory_page(lang).replace("</main>", "</main>" + wall_html, 1)
+        directory = directory.replace("<!-- account -->", app.ZHIHU.account_link(self.headers, lang), 1)
+        directory = app.version_assets(directory, "../")
+        return self.reply(200, directory.encode(), "text/html", lang)
+
+    def _get_desk_task_module(self, desk, slug, url):
+        app = self.APP
+        module = parse_qs(url.query).get("module", [""])[0]
+        if not re.fullmatch(r"Conjectures\.Cuts\.(?:Cut|Refute|Task)[0-9a-f]{24}", module):
+            return self.reply(400, b"{}")
+        for scope in (app.DESKS.values() if slug == "goldbach" else (desk,)):
+            receipt = scope.resolve_module(module)
+            if receipt:
+                return self.reply(200, json.dumps(receipt).encode())
+        return self.reply(404, b"{}")
+
+    def _get_research_changes(self, url):
+        app = self.APP
+        lang = "zh" if self.language(url) == "zh" else "en"
+        page = research_changes_page(app, url.query, lang)
+        if page is None:
+            return self.reply(400, b'{"error":"invalid page"}')
+        return self.reply(200, app.version_assets(page).encode(), "text/html")
+
+    def _get_api_tasks(self, desk, url):
+        app = self.APP
+        query = parse_qs(url.query, keep_blank_values=True)
+        limit = query.get("limit", ["20"])
+        offset = query.get("offset", ["0"])
+        ready_only = query.get("ready_only", ["0"])
+        include_challenges = query.get("include_challenges", ["0"])
+        full_statement = query.get("full_statement", ["0"])
+        if (
+            not set(query) <= {"limit", "offset", "ready_only", "include_challenges", "full_statement"}
+            or len(offset) != 1
+            or not re.fullmatch(r"[0-9]{1,6}", offset[0])
+            or len(limit) != 1
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", limit[0])
+            or not 1 <= int(limit[0]) <= 100
+            or any(len(flag) != 1 or flag[0] not in {"0", "1"} for flag in (ready_only, include_challenges, full_statement))
+        ):
+            return self.reply(400, b'{"error":"invalid limit"}')
+        try:
+            return self.public_json(app.available_tasks_cached(
+                desk,
+                int(limit[0]),
+                int(offset[0]),
+                ready_only=(ready_only[0] == "1"),
+                include_challenges=(include_challenges[0] == "1"),
+                full_statement=(full_statement[0] == "1"),
+            ))
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"tasks unavailable"}')
+
+    def _get_api_task(self, desk, slug, url):
+        app = self.APP
+        query = parse_qs(url.query, keep_blank_values=True)
+        key = query.get("lemma", [])
+        if set(query) != {"lemma"} or len(key) != 1 or not re.fullmatch(r"L-[A-Za-z0-9_.-]{1,160}", key[0]):
+            return self.reply(400, b'{"error":"invalid lemma"}')
+        if not app.BOARD_CACHE.detail_slots.acquire(blocking=False):
+            return self.reply(429, b'{"error":"detail_busy"}', retry_after=5)
+        try:
+            detail = app.task_detail_cached(desk, key[0])
+        except sqlite3.Error as error:
+            app.METRICS.record_sqlite_error()
+            emit_event("sqlite_error", level="ERROR", desk=slug, detail=f"task_detail: {error}")
+            return self.reply(503, b'{"error":"task unavailable"}')
+        finally:
+            app.BOARD_CACHE.detail_slots.release()
+        if detail is None:
+            return self.reply(404, b'{"error":"task not found"}')
+        return self.public_json(detail)
+
+    def _get_api_task_search(self, desk, url):
+        app = self.APP
+        query = parse_qs(url.query, keep_blank_values=True)
+        term, lang, scope = (query.get(key, []) for key in ("q", "lang", "scope"))
+        if (
+            set(query) != {"q", "lang", "scope"}
+            or len(term) != 1
+            or not 1 <= len(term[0].strip()) <= 500
+            or len(lang) != 1
+            or lang[0] not in {"zh", "en"}
+            or len(scope) != 1
+            or scope[0] not in {"all", "brief"}
+        ):
+            return self.reply(400, b'{"error":"invalid search"}')
+        try:
+            matches = app.search_task_details(desk, term[0].strip().lower(), lang[0], scope[0])
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"search unavailable"}')
+        return self.public_json(matches)
+
+    def _get_api_record_manifest(self, desk, url):
+        query = parse_qs(url.query, keep_blank_values=True)
+        run, attempt = (query.get(key, []) for key in ("run", "attempt"))
+        if (
+            set(query) != {"run", "attempt"}
+            or len(run) != 1
+            or not re.fullmatch(r"[1-9][0-9]{0,17}", run[0])
+            or len(attempt) != 1
+            or not re.fullmatch(r"[1-9][0-9]{0,8}", attempt[0])
+        ):
+            return self.reply(400, b'{"error":"invalid record"}')
+        try:
+            with desk.transaction() as conn:
+                row = conn.execute(
+                    "SELECT json_extract(CAST(body AS TEXT), '$.manifest') FROM verdicts WHERE run_id=? AND attempt=?",
+                    (int(run[0]), int(attempt[0])),
+                ).fetchone()
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"record unavailable"}')
+        if row is None or row[0] is None:
+            return self.reply(404, b'{"error":"manifest not found"}')
+        return self.public_json({"manifest": json.loads(row[0])}, cache="public, max-age=300")
+
+    def _get_api_records(self, desk, url):
+        query = parse_qs(url.query, keep_blank_values=True)
+        view = query.pop("view", None)
+        if view is not None and view != ["summary"]:
+            return self.reply(400, b'{"error":"invalid records view"}')
+        projection = verdict_summary(manifest=True) if view else "body"
+        before = query.get("before", [])
+        page_param = query.get("page", [])
+        limit_param = query.get("limit", [])
+        if query:
+            keys = set(query)
+            if keys == {"before"}:
+                if len(before) != 1 or not re.fullmatch(r"[0-9]{1,18}-[0-9]{1,18}", before[0]):
+                    return self.reply(400, b'{"error":"invalid cursor"}')
+            elif keys <= {"page", "limit"}:
+                if (
+                    (page_param and (len(page_param) != 1 or not re.fullmatch(r"[1-9][0-9]{0,5}", page_param[0])))
+                    or (limit_param and (len(limit_param) != 1 or not re.fullmatch(r"[1-9][0-9]{0,2}", limit_param[0])))
+                ):
+                    return self.reply(400, b'{"error":"invalid page"}')
+            else:
+                return self.reply(400, b'{"error":"invalid cursor"}')
+        use_page = bool(page_param or limit_param)
+        limit = int(limit_param[0]) if limit_param else 12
+        if use_page and not 1 <= limit <= 24:
+            return self.reply(400, b'{"error":"invalid page"}')
+        page_num = int(page_param[0]) if page_param else 1
+        cursor = tuple(map(int, before[0].split("-"))) if before else ()
+        try:
+            with desk.transaction() as conn:
+                rows = []
+                total = 0
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='verdicts'").fetchone():
+                    total = conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]
+                    if use_page:
+                        total_pages = max(1, (total + limit - 1) // limit)
+                        page_num = min(page_num, total_pages)
+                        offset = (page_num - 1) * limit
+                        rows = conn.execute(
+                            f"SELECT run_id, attempt, {projection} FROM verdicts "
+                            "ORDER BY run_id DESC, attempt DESC LIMIT ? OFFSET ?",
+                            (limit + 1, offset),
+                        ).fetchall()
+                    else:
+                        where = "WHERE (run_id, attempt) < (?, ?)" if cursor else ""
+                        rows = conn.execute(
+                            f"SELECT run_id, attempt, {projection} FROM verdicts {where} "
+                            "ORDER BY run_id DESC, attempt DESC LIMIT 13",
+                            cursor,
+                        ).fetchall()
+                results = [json.loads(row[2]) for row in rows[:limit]]
+                desk.annotate_verdicts(results, conn)
+            following = f"{rows[limit - 1][0]}-{rows[limit - 1][1]}" if len(rows) > limit else None
+            payload = {"results": results, "next": following, "total": total}
+            if use_page:
+                total_pages = max(1, (total + limit - 1) // limit)
+                payload.update({"page": min(page_num, total_pages), "limit": limit, "pages": total_pages})
+            body = json.dumps(payload, ensure_ascii=False).encode()
+            if "gzip" in (t.strip() for t in self.headers.get("Accept-Encoding", "").lower().split(",")):
+                return self.reply(200, gzip.compress(body, compresslevel=3), encoding="gzip")
+            return self.reply(200, body)
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"records unavailable"}')
+
+    def _get_api_models(self, desk, url):
+        app = self.APP
+        query = parse_qs(url.query, keep_blank_values=True)
+        if not set(query) <= {"q", "provider", "offset", "limit"}:
+            return self.reply(400, b'{"error":"invalid models query"}')
+        q_param = query.get("q", [""])
+        provider_param = query.get("provider", [""])
+        offset_param = query.get("offset", ["0"])
+        limit_param = query.get("limit", ["30"])
+        if (
+            len(q_param) != 1
+            or len(q_param[0]) > 96
+            or len(provider_param) != 1
+            or len(provider_param[0]) > 64
+            or len(offset_param) != 1
+            or not re.fullmatch(r"[0-9]{1,5}", offset_param[0])
+            or len(limit_param) != 1
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", limit_param[0])
+        ):
+            return self.reply(400, b'{"error":"invalid models query"}')
+        limit = int(limit_param[0])
+        if not 1 <= limit <= 100:
+            return self.reply(400, b'{"error":"invalid models query"}')
+        try:
+            _, agent_rankings = app.rankings_snapshot(desk)
+            observed = agent_rankings.get("models", [])
+        except sqlite3.Error:
+            observed = ()
+        payload = model_catalog_payload(
+            observed,
+            query=q_param[0],
+            provider=provider_param[0],
+            offset=int(offset_param[0]),
+            limit=limit,
+        )
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        if compress:
+            body = gzip.compress(body, compresslevel=3)
+        return self.public_conditional(
+            body,
+            encoding="gzip" if compress else None,
+            cache="public, max-age=60",
+            vary=True,
+        )
+
+    def _get_api_rankings(self, desk, url):
+        app = self.APP
+        query = parse_qs(url.query, keep_blank_values=True)
+        if not set(query) <= {"mode", "offset", "limit"}:
+            return self.reply(400, b'{"error":"invalid rankings query"}')
+        mode_param = query.get("mode", ["all_time"])
+        offset_param = query.get("offset", ["0"])
+        limit_param = query.get("limit", [str(RANKINGS_PAGE_SIZE)])
+        if (
+            len(mode_param) != 1
+            or mode_param[0] not in {"all_time", "hour", "providers", "models", "harnesses"}
+            or len(offset_param) != 1
+            or not re.fullmatch(r"[0-9]{1,5}", offset_param[0])
+            or len(limit_param) != 1
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", limit_param[0])
+        ):
+            return self.reply(400, b'{"error":"invalid rankings query"}')
+        limit = int(limit_param[0])
+        if not 1 <= limit <= 50:
+            return self.reply(400, b'{"error":"invalid rankings query"}')
+        try:
+            payload = app.rankings_page(desk, mode_param[0], int(offset_param[0]), limit)
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"rankings unavailable"}')
+        return self.public_json(payload, cache="public, max-age=10")
+
+    def _get_api_share_card(self, desk, url):
+        app = self.APP
+        params = parse_qs(url.query, keep_blank_values=True)
+        if not set(params) <= {"lang"} or any(len(values) != 1 or values[0] not in {"zh", "en"} for values in params.values()):
+            return self.reply(400, b'{"error":"invalid share query"}')
+        lang = params.get("lang", ["zh"])[0]
+        try:
+            state, identity = app.ZHIHU.share_identity(self.headers)
+            if state != "ready":
+                status = {"login": 401, "link": 403, "canonical": 403, "unavailable": 503}[state]
+                return self.reply(
+                    status,
+                    json.dumps({"state": state, "next": f"{ZHIHU_PATH}?lang={lang}&next=card"}).encode(),
+                )
+            payload = app.share_card_payload(desk, identity, lang)
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"share unavailable"}')
+        return self.reply(200, json.dumps(payload, ensure_ascii=False).encode())
+
+    def _get_api_board(self, desk, path, url):
+        app = self.APP
+        params = parse_qs(url.query, keep_blank_values=True)
+        allowed = {"route", "panel", "program", "state", "q", "lang", "page", "limit", "focus"} if path == "/api/task-page" else set()
+        if path == "/api/catalogue-status":
+            allowed = {"view", "known_manifest"}
+        if path == "/api/overview":
+            allowed = {"lang", "known_tracks"}
+        if not set(params) <= allowed or any(len(v) != 1 or len(v[0]) > 500 for v in params.values()):
+            return self.reply(400, b'{"error":"invalid board query"}')
+        query = {key: values[0] for key, values in params.items()}
+        if path == "/api/catalogue-status" and query and (
+            query.get("view") != "compact"
+            or ("known_manifest" in query and not re.fullmatch(r"[0-9a-f]{64}", query["known_manifest"]))
+        ):
+            return self.reply(400, b'{"error":"invalid catalogue query"}')
+        if (
+            query.get("lang", "en") not in {"en", "zh"}
+            or query.get("state", "all") not in {"all", "open", "target", "proved", "progress", "available", "chain"}
+            or not re.fullmatch(r"[1-9][0-9]{0,5}", query.get("page", "1"))
+            or not re.fullmatch(r"[1-9][0-9]?", query.get("limit", "24"))
+            or int(query.get("limit", "24")) > 48
+        ):
+            return self.reply(400, b'{"error":"invalid board query"}')
+        try:
+            data = app.board_snapshot(desk)
+            if path == "/api/overview":
+                payload = app.board_overview(desk, data, query.get("lang"), query.get("known_tracks"))
+            elif path == "/api/task-page":
+                payload = app.task_page(desk, data, query)
+            else:
+                return self.public_json(app.catalogue_status(desk, data, query), catalogue=True)
+            return self.public_json(payload)
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"board unavailable"}')
+
+    def _get_asset(self, slug, path, url):
+        app = self.APP
+        if path in QR_CODES:
+            content = qr_asset(path)
+        elif path in {"/join.txt", "/join-zh.txt"}:
+            content = problem_join_txt(app, slug, path)
+        else:
+            asset = app.ROOT / path[1:]
+            if not asset.is_file():
+                return self.reply(404, b"{}")
+            content = asset.read_bytes()
+        mime = app.ASSETS[path]
+        static = mime != "text/plain"
+        compressible = static and mime in {"text/css", "text/javascript", "image/svg+xml"}
+        encoding = None
+        if compressible and accepts_gzip(self.headers.get("Accept-Encoding", "")):
+            content, encoding = app.compressed_asset(content), "gzip"
+        version = app.ASSET_VERSIONS.get(path[1:], "")
+        query_v = parse_qs(url.query).get("v", [""])[0]
+        if static and version and query_v == version:
+            cache = "public, max-age=604800"
+        elif static:
+            cache = "public, max-age=300"
+        else:
+            cache = "public, max-age=60"
+        return self.public_conditional(content, mime, encoding=encoding, cache=cache, vary=compressible)
+
+    def _get_home_or_problem_page(self, slug, url):
+        lang = self.language(url)
+        page = render_homepage(self.APP, slug, lang, self.headers)
+        self.reply(200, page.encode(), "text/html", lang)
+
+    def do_GET(self):
+        app = self.APP
+        url = urlsplit(self.path)
+        if url.path == "/internal/workbench/online":
+            return self._get_workbench_online()
+        if url.path == "/api/metrics":
+            return self.reply(200, json.dumps(app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())).encode())
+        if url.path == "/api/presence":
+            return self.reply_presence()
+        if url.path == "/api/track":
+            return self.reply_link_clicks()
+        logo = re.fullmatch(r"/sponsors/logo/([1-9][0-9]{0,15})(?:-([0-9]{1,16}))?\.png", url.path)
+        if logo:
+            return self._get_sponsor_logo(logo[1], logo[2])
+        if url.path == ZHIHU_PATH or url.path.startswith(ZHIHU_PATH + "/"):
+            return self.zhihu_request(url.path, url.query)
+        twin_primes_path = f"/problems/{TWIN_PRIMES_SLUG}"
+        if url.path in {"/problems", twin_primes_path} or url.path.removeprefix("/problems/") in app.PROBLEMS:
+            self.send_response(308)
+            suffix = "?" + url.query if url.query else ""
+            self.send_header("Location", url.path.rsplit("/", 1)[-1] + "/" + suffix)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if url.path == "/problems/":
+            return self._get_problems_directory(url)
+        if url.path == twin_primes_path + "/" and TWIN_PRIMES_SLUG not in app.PROBLEMS:
+            lang = self.language(url)
+            return self.reply(200, app.version_assets(app.twin_primes_page(lang), "../../").encode(), "text/html", lang)
+        desk, path, slug = self.scope(url.path)
+        if desk is None:
+            return self.reply(404, b"{}")
+        if path == "/api/desk/task":
+            return self._get_desk_task_module(desk, slug, url)
+        if path == "/health":
+            status, frontend = static_release.health(app.SITE_REVISION)
+            return self.reply(
+                status,
+                json.dumps({
+                    **frontend,
+                    "catalogue_revision": app.RELEASE_SHA,
+                    "site_revision": app.SITE_REVISION,
+                }).encode(),
+            )
+        if path == "/research-changes":
+            return self._get_research_changes(url)
+        if path == "/api/tasks":
+            return self._get_api_tasks(desk, url)
+        if path == "/api/task":
+            return self._get_api_task(desk, slug, url)
+        if path == "/api/task-search":
+            return self._get_api_task_search(desk, url)
+        if path == "/api/record-manifest":
+            return self._get_api_record_manifest(desk, url)
+        if path == "/api/records":
+            return self._get_api_records(desk, url)
+        if path == "/api/models":
+            return self._get_api_models(desk, url)
+        if path == "/api/rankings":
+            return self._get_api_rankings(desk, url)
+        if path == "/api/share-card":
+            return self._get_api_share_card(desk, url)
+        if path == "/api/status":
+            return self.reply(
+                410,
+                b'{"error":"Status export retired","overview":"api/overview","tasks":"api/tasks","task":"api/task?lemma=ID","catalogue":"api/catalogue-status"}',
+                cache="public, max-age=300",
+            )
+        if path in {"/api/overview", "/api/task-page", "/api/catalogue-status"}:
+            return self._get_api_board(desk, path, url)
+        if path == "/platform-logo.svg":
+            path = "/goldbach-icon.svg"
+        if path in app.ASSETS:
+            return self._get_asset(slug, path, url)
+        if path != "/":
+            return self.reply(404, b"{}")
+        return self._get_home_or_problem_page(slug, url)
+
+    do_HEAD = do_GET
