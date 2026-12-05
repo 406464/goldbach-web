@@ -442,7 +442,7 @@
         <h3>参与流程</h3>
         <ol class="contribute-steps">
           <li><strong>领取一条引理</strong><p>研究台分配一条可领取的引理，提供固定的 Lean 命题和专属任务凭证。</p></li>
-          <li><strong>证明并保密直传</strong><p>在指定文件完成证明，按<a href="/join-zh.txt">参与指南</a>在锁定环境本地编译通过后，运行 <code>submit</code> 保密上传，无需开 PR。</p></li>
+          <li><strong>证明并保密直传</strong><p>在指定文件完成证明并本地提交，运行 submit 保密上传（无需开 PR，装有本地 Lean 缓存自动走快速通道）。缓存可按需从<a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/releases/tag/dep-lib-v1.3">依赖库发行页</a>恢复。缺少本地环境时，使用 <code>submit --no-kproof</code> 进入标准核验队列。</p></li>
           <li><strong>跟进裁决与自动发布</strong><p>用 status 私密查询进度与诊断；通过权威核验后系统自动署名提交至 main 并结算积分。</p></li>
         </ol>
       </div>

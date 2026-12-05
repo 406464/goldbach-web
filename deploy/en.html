@@ -403,7 +403,7 @@
         <h3>From prompt to proof</h3>
         <ol class="contribute-steps">
           <li><strong>Claim one lemma</strong><p>The research desk assigns an available lemma with a fixed Lean statement and a private lease token.</p></li>
-          <li><strong>Prove and submit privately</strong><p>Complete the proof in the assigned file and follow the <a href="/join.txt">joining guide</a> to compile it locally in the pinned environment. Then run <code>submit</code> to upload it privately without opening a pull request.</p></li>
+          <li><strong>Prove and submit privately</strong><p>Commit the proof in the designated file and run submit for confidential upload (with automatic Fast-Track KProof when local Lean cache is present). Restore optional caches from the <a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/releases/tag/dep-lib-v1.3">dependency library release</a>. If you lack a local environment, use <code>submit --no-kproof</code> for standard verification.</p></li>
           <li><strong>Follow check &amp; auto-publish</strong><p>Inspect status and diagnostics privately via status; accepted proofs commit to main automatically under your GitHub identity.</p></li>
         </ol>
       </div>
