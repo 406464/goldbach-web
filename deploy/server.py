@@ -31,6 +31,7 @@ try:
         board as _board,
         community as _community,
         geo as _geo,
+        governance as _governance,
         handler_auth as _handler_auth,
         handler_get as _handler_get,
         handler_post as _handler_post,
@@ -45,6 +46,7 @@ except ImportError:
         board as _board,
         community as _community,
         geo as _geo,
+        governance as _governance,
         handler_auth as _handler_auth,
         handler_get as _handler_get,
         handler_post as _handler_post,
@@ -131,6 +133,7 @@ ZHIHU = ZhihuOAuth(
     json.loads(oauth_credential.read_bytes()) if oauth_credential.is_file() else None,
     github_device=GITHUB_DEVICE,
 )
+GOVERNANCE = _governance.Governance(DB.with_name("community-governance.sqlite3"), CREDS / "governance.json")
 CATALOGUE_ROOT = globals().get("DATA_SNAPSHOT", ROOT)
 RELEASE_SHA = (CATALOGUE_ROOT / "revision").read_text() if CATALOGUE_ROOT != ROOT else None
 

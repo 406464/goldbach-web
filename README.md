@@ -20,6 +20,20 @@ Send changes to `dev`, verify staging, and merge a reviewed `dev` → `main` PR.
 
 Upstream runtime baseline: `5434804ef9bec40816ca6d4a1642182a5bdf5615` in CGandGameEngineLearner/goldbach-proofs.
 
+## Internal governance access
+
+The internal governance page is `/internal/governance`. It accepts only an active Zhihu session on `PUBLIC_ORIGIN`; browser writes require the session CSRF token and same-origin `Origin`. The governance roles are separate from `site_admins`, contributor passes and dynamic-task publisher authorization.
+
+The credentials directory may contain `governance.json` with this shape:
+
+```json
+{"administrators":["123"],"data_stewards":["456"],"sources":{"mcp:approved-feed":{"scope":"read-only approved feed","approved_by":"source-owner","expires":1800000000}}}
+```
+
+`administrators` are the governance access managers designated by the project owner. They can grant `viewer` or `operator`; an operator is entitled to view, assign and close cases when those workflows are implemented. `data_stewards` must be verified by the project owner as holding merge permission in the project repository. Do not infer this from the ability to open PRs. Update the protected credentials file when either authority changes. Changes to roles or source pause status record the actor, reason and time in `community-governance.sqlite3`; this file does not reuse the earlier prototype database. If no governance administrators are configured, ordinary governance grants are inactive.
+
+Sources must be explicitly approved with a scope, approving owner and future expiry (Unix seconds). A source can be paused by a governance administrator and remains paused across restarts. Removing or expiring its deployment approval disables it. The permission layer does not ingest or store case content. Future case storage must retain leads and evidence by default, and audit exceptional deletion or anonymization separately from account deletion.
+
 Staging runs the unit and static checks before activating a new commit. Set `PUBLISH_GITHUB_STATUS=1` to publish `web/checks` using an authorized GitHub CLI on the release host. The optional Actions equivalent is under `ops/examples/`.
 
 For protected promotion, run `ops/staging_status.py` with the staging release directory and a GitHub identity allowed to post commit statuses. Require both `web/checks` and `staging/health` on main. A failed health check posts a failing status even when unit tests passed.
