@@ -287,7 +287,8 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
     extra = {}
     gaps = []
     if db.exists():
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=30)) as conn:
+            conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("BEGIN")
             if desk is app.DESKS.get("quadratic-primes"):
                 extra["lpf_record"] = exponent_record(desk, conn)
