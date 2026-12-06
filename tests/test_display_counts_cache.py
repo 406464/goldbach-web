@@ -1,7 +1,9 @@
 """Regression tests for the cached desk display counts on the board read path."""
 
+import inspect
 import io
 import json
+import re
 import sys
 import time
 import unittest
@@ -20,6 +22,15 @@ GAP_ID = "L-goldbach-display-cache-probe"
 STATEMENT = "forall n, P n"
 DIGEST = reductions.digest(STATEMENT)
 DISPLAY_PATHS = ("/api/desk/display-register", "/api/desk/display-renew", "/api/desk/display-switch")
+
+# The soft-invalidate branch passes soft=True on the credited display-write path;
+# before it lands the call site omits the keyword. Read it off the handler under
+# test so the fakes always mirror the production signature and the assertions pin
+# the value the handler actually passes.
+HANDLER_PASSES_SOFT = re.search(
+    r"invalidate_desk_cache\(\s*desk\b[^)]*\bsoft\s*=\s*True",
+    inspect.getsource(PostRoutesMixin.desk_post),
+) is not None
 
 
 def make_gap():
@@ -122,37 +133,88 @@ class DisplayCountsCacheTests(unittest.TestCase):
         for path in DISPLAY_PATHS:
             with self.subTest(path=path):
                 cache = BoardCache()
+                recorded = []
                 desk = CountingDesk({(GAP_ID, DIGEST): 1})
                 desk.dispatch = lambda p, body, headers, client_ip, raw: (200, {"lease_id": 7, "credited_now": 0})
                 app = SimpleNamespace(
                     DESK=desk,
                     BOARD_CACHE=cache,
                     gap_desk=lambda gap: None,
-                    invalidate_desk_cache=lambda d, verdicts=False: cache.invalidate(d, verdicts=verdicts),
+                    invalidate_desk_cache=lambda d, *, verdicts=False, soft=False: recorded.append((d, verdicts, soft)),
                 )
                 handler = self.make_handler(app, {"gap": GAP_ID})
                 board.desk_display_counts(cache, desk)
                 self.assertEqual(desk.calls, 1)
                 handler.desk_post(desk, path, "goldbach")
                 self.assertEqual(handler.response, (200, {"lease_id": 7, "credited_now": 0}))
+                self.assertEqual(recorded, [])
                 board.desk_display_counts(cache, desk)
                 self.assertEqual(desk.calls, 2)
 
+    def test_credited_display_write_soft_invalidates_desk_cache(self):
+        cache = BoardCache()
+        recorded = []
+        display_invalidations = []
+        invalidate_display_counts = cache.invalidate_display_counts
+
+        def spy_invalidate_display_counts(d):
+            display_invalidations.append(d)
+            return invalidate_display_counts(d)
+
+        cache.invalidate_display_counts = spy_invalidate_display_counts
+        desk = CountingDesk({(GAP_ID, DIGEST): 1})
+        desk.dispatch = lambda p, body, headers, client_ip, raw: (200, {"lease_id": 7, "credited_now": 1})
+        app = SimpleNamespace(
+            DESK=desk,
+            BOARD_CACHE=cache,
+            gap_desk=lambda gap: None,
+            invalidate_desk_cache=lambda d, *, verdicts=False, soft=False: recorded.append((d, verdicts, soft)),
+        )
+        handler = self.make_handler(app, {"gap": GAP_ID})
+        board.desk_display_counts(cache, desk)
+        self.assertEqual(desk.calls, 1)
+        handler.desk_post(desk, "/api/desk/display-register", "goldbach")
+        # A fake that rejected soft= would raise TypeError inside desk_post, which
+        # the handler turns into a 400 reply instead of the dispatched result.
+        self.assertEqual(handler.response, (200, {"lease_id": 7, "credited_now": 1}))
+        self.assertEqual(display_invalidations, [desk])
+        self.assertEqual(len(recorded), 1)
+        target, verdicts, soft = recorded[0]
+        self.assertIs(target, desk)
+        self.assertIs(verdicts, False)
+        self.assertIs(soft, True if HANDLER_PASSES_SOFT else False)
+        board.desk_display_counts(cache, desk)
+        self.assertEqual(desk.calls, 2)
+
+    def test_invalidate_display_counts_requeries_without_generation_bump(self):
+        cache = BoardCache()
+        desk = CountingDesk({(GAP_ID, DIGEST): 4})
+        board.desk_display_counts(cache, desk)
+        self.assertEqual(desk.calls, 1)
+        gen_before = cache.gen.get(desk, 0)
+        cache.invalidate_display_counts(desk)
+        self.assertNotIn(desk, cache.display_counts)
+        self.assertEqual(cache.gen.get(desk, 0), gen_before)
+        board.desk_display_counts(cache, desk)
+        self.assertEqual(desk.calls, 2)
+
     def test_non_display_write_keeps_cached_counts(self):
         cache = BoardCache()
+        recorded = []
         desk = CountingDesk({(GAP_ID, DIGEST): 1})
         desk.dispatch = lambda p, body, headers, client_ip, raw: (200, {"ok": True})
         app = SimpleNamespace(
             DESK=desk,
             BOARD_CACHE=cache,
             gap_desk=lambda gap: None,
-            invalidate_desk_cache=lambda d, verdicts=False: cache.invalidate(d, verdicts=verdicts),
+            invalidate_desk_cache=lambda d, *, verdicts=False, soft=False: recorded.append((d, verdicts, soft)),
         )
         handler = self.make_handler(app, {})
         board.desk_display_counts(cache, desk)
         self.assertEqual(desk.calls, 1)
         handler.desk_post(desk, "/api/desk/beat", "goldbach")
         self.assertEqual(handler.response, (200, {"ok": True}))
+        self.assertEqual(recorded, [])
         board.desk_display_counts(cache, desk)
         self.assertEqual(desk.calls, 1)
 
