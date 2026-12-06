@@ -17,12 +17,14 @@ sys.path.insert(0, str(ROOT / "deploy"))
 from web import board as board_mod
 from web.board import BoardCache, research_status
 
-# sqlite3.connect() defaults to a 5s busy timeout, and on Windows the read gives up only
-# after roughly 1.5-2x that (~7.6s measured). Holding the write lock longer than that is
-# what separates "waits for the writer" from "raises database is locked", while staying
-# far below the 30s timeout the fix asks for.
-LOCK_HOLD_SECONDS = 15.0
+# The read-only connection now waits at most 5s for a writer (sqlite3's default, made
+# explicit), so a short hold is enough to prove it waits instead of failing immediately,
+# and a longer hold proves the wait is bounded.
+LOCK_HOLD_SECONDS = 2.0
 BLOCKED_CHECK_SECONDS = 1.5
+# Windows gives up only after roughly 1.5-2x the busy timeout (~7.6s measured for 5s), so
+# this bound stays generous while still failing a 30s (or unbounded) busy timeout.
+GIVE_UP_TIMEOUT_SECONDS = 20.0
 JOIN_TIMEOUT_SECONDS = 45.0
 
 
@@ -124,12 +126,12 @@ class ResearchStatusConnectionTests(unittest.TestCase):
         call = calls[0]
         self.assertTrue(call["args"][0].endswith("?mode=ro"), call["args"])
         self.assertTrue(call["kwargs"].get("uri"), call["kwargs"])
-        self.assertEqual(call["kwargs"].get("timeout"), 30, call["kwargs"])
+        self.assertEqual(call["kwargs"].get("timeout"), 5, call["kwargs"])
         statements = call["statements"]
-        self.assertIn("PRAGMA busy_timeout=30000", statements)
+        self.assertIn("PRAGMA busy_timeout=5000", statements)
         self.assertIn("BEGIN", statements)
         self.assertLess(
-            statements.index("PRAGMA busy_timeout=30000"),
+            statements.index("PRAGMA busy_timeout=5000"),
             statements.index("BEGIN"),
             f"PRAGMA must run outside the transaction, got {statements[:3]}",
         )
@@ -157,13 +159,10 @@ class ResearchStatusConnectionTests(unittest.TestCase):
         try:
             time.sleep(BLOCKED_CHECK_SECONDS)
             self.assertTrue(thread.is_alive(), f"read must wait for the writer, got {outcome}")
+            self.assertNotIn("error", outcome, f"read gave up too early: {outcome.get('error')}")
             time.sleep(LOCK_HOLD_SECONDS - BLOCKED_CHECK_SECONDS)
-            error = outcome.get("error")
-            self.assertIsNone(
-                error,
-                f"read gave up on the locked database: {type(error).__name__}: {error}",
-            )
             self.assertTrue(thread.is_alive(), f"read must still wait for the writer, got {outcome}")
+            self.assertNotIn("error", outcome, f"read gave up too early: {outcome.get('error')}")
         finally:
             writer.execute("ROLLBACK")
             writer.close()
@@ -171,6 +170,40 @@ class ResearchStatusConnectionTests(unittest.TestCase):
         self.assertFalse(thread.is_alive(), f"read did not finish after the lock was released: {outcome}")
         self.assertNotIn("error", outcome, f"read failed after the lock was released: {outcome.get('error')}")
         self.assertIn("gaps", outcome["data"])
+
+    def test_readonly_read_gives_up_while_the_writer_keeps_the_lock(self):
+        app, desk = make_app_desk(self.db)
+        writer = sqlite3.connect(self.db, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN EXCLUSIVE")
+
+        outcome = {}
+        started = threading.Event()
+
+        def worker():
+            started.set()
+            try:
+                outcome["data"] = research_status(app, desk)
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, JOIN_TIMEOUT_SECONDS)
+        self.assertTrue(started.wait(10), "worker thread never started")
+        try:
+            thread.join(GIVE_UP_TIMEOUT_SECONDS)
+            self.assertFalse(
+                thread.is_alive(),
+                f"read must give up on a permanently locked database, got {outcome}",
+            )
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+        error = outcome.get("error")
+        self.assertIsNotNone(error, "read succeeded while the writer still held the lock")
+        self.assertIsInstance(error, sqlite3.OperationalError, f"unexpected error: {error!r}")
+        self.assertIn("database is locked", str(error).lower())
 
 
 if __name__ == "__main__":
