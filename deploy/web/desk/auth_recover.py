@@ -11,7 +11,9 @@
 import base64
 import hashlib
 import hmac
+import json
 import re
+import secrets
 
 if __package__ and __package__.startswith("deploy."):
     from ... import github_identity, reductions
@@ -54,7 +56,7 @@ def _record_recover_failure(ip_key, now):
 
 class AuthRecoverMixin:
     @staticmethod
-    def _unsubmitted_leases(conn, handle, now, gap=None, kind=None):
+    def _unsubmitted_leases(conn, handle, now, gap=None, kind=None, claimed_before=None):
         query = """
             SELECT token_hash, gap, kind, claimed_at FROM goldbach_leases
             WHERE handle = ? AND expires_at > ? AND submitted_at IS NULL
@@ -67,16 +69,48 @@ class AuthRecoverMixin:
         if kind is not None:
             query += " AND kind = ?"
             params.append(kind)
+        if claimed_before is not None:
+            query += " AND claimed_at <= ?"
+            params.append(claimed_before)
         query += " ORDER BY claimed_at, token_hash"
         return conn.execute(query, params).fetchall()
 
-    def _recovery_challenge(self, handle, expires, token_hashes, gap=None, kind=None):
-        scope_digest = hashlib.sha256(",".join(sorted(token_hashes)).encode("ascii")).hexdigest()
-        message = (
-            f"desk/recover/v1/{self.slug}/{handle}/{expires}/{gap or '*'}/{kind or '*'}/{scope_digest}"
-        ).encode("ascii")
-        raw = hmac.new(self.secret, message, hashlib.sha256).digest()
-        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    def _recovery_challenge_mac(self, handle, expires, nonce, gap=None, kind=None, release_all=False):
+        payload = json.dumps(
+            ["desk/recover/v2", self.slug, handle, expires, gap, kind, bool(release_all), nonce.hex()],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hmac.new(self.secret, payload, hashlib.sha256).digest()[:20]
+
+    def _recovery_challenge(self, handle, expires, gap=None, kind=None, release_all=False):
+        # Pack a 12-byte random nonce and 20-byte HMAC into 32 bytes (43 base64url chars),
+        # so recover_challenge stays stateless without querying lease rows.
+        nonce = secrets.token_bytes(12)
+        mac = self._recovery_challenge_mac(
+            handle, expires, nonce, gap=gap, kind=kind, release_all=release_all
+        )
+        return base64.urlsafe_b64encode(nonce + mac).rstrip(b"=").decode("ascii")
+
+    def _verify_recovery_challenge(
+        self, supplied_challenge, handle, expires, gap=None, kind=None, release_all=False
+    ):
+        try:
+            raw = base64.urlsafe_b64decode(supplied_challenge + "=")
+        except ValueError:
+            return None
+        if len(raw) != 32:
+            return None
+        canonical = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+        if not hmac.compare_digest(supplied_challenge, canonical):
+            return None
+        nonce, supplied_mac = raw[:12], raw[12:]
+        expected_mac = self._recovery_challenge_mac(
+            handle, expires, nonce, gap=gap, kind=kind, release_all=release_all
+        )
+        if not hmac.compare_digest(supplied_mac, expected_mac):
+            return None
+        return hashlib.sha256(raw).hexdigest()
 
     def _parse_recover_scope(self, body, client_ip):
         handle = canonical_handle(body.get("handle"))
@@ -87,7 +121,7 @@ class AuthRecoverMixin:
         if (
             not handle
             or not ip_key
-            or (gap is not None and not isinstance(gap, str))
+            or (gap is not None and (not isinstance(gap, str) or not gap or len(gap) > 200))
             or not isinstance(release_all, bool)
         ):
             return None, error(400, "invalid_recover")
@@ -100,18 +134,9 @@ class AuthRecoverMixin:
         if failure:
             return failure
         handle, _, gap, kind, release_all = parsed
-        with self.transaction() as conn:
-            rows = self._unsubmitted_leases(conn, handle, now, gap=gap, kind=kind)
-        if not rows:
-            return error(404, "no_unsubmitted_lease")
-        if len(rows) > 1 and gap is None and not release_all:
-            return 409, {
-                "error": "multiple_unsubmitted_leases",
-                "leases": [{"gap": r["gap"], "kind": r["kind"], "claimed_at": r["claimed_at"]} for r in rows],
-            }
         expires = now + RECOVER_CHALLENGE_SECONDS
         challenge = self._recovery_challenge(
-            handle, expires, [r["token_hash"] for r in rows], gap=gap, kind=kind
+            handle, expires, gap=gap, kind=kind, release_all=release_all
         )
         return 200, {
             "handle": handle,
@@ -119,7 +144,6 @@ class AuthRecoverMixin:
             "challenge": challenge,
             "filename": github_identity.PROOF_FILENAME,
             "proof_text": github_identity.proof_text(challenge, handle, purpose="lease_recover"),
-            "leases": [{"gap": r["gap"], "kind": r["kind"], "claimed_at": r["claimed_at"]} for r in rows],
         }
 
     def recover(self, body, client_ip, now, fleet=None):
@@ -149,17 +173,11 @@ class AuthRecoverMixin:
         if expires_at <= now or expires_at > now + RECOVER_CHALLENGE_SECONDS:
             return error(410, "challenge_expired")
 
-        with self.transaction() as conn:
-            rows = self._unsubmitted_leases(conn, handle, now, gap=gap, kind=kind)
-        if not rows:
-            return error(404, "no_unsubmitted_lease")
-        if len(rows) > 1 and gap is None and not release_all:
-            return error(409, "multiple_unsubmitted_leases")
-        expected_challenge = self._recovery_challenge(
-            handle, expires_at, [r["token_hash"] for r in rows], gap=gap, kind=kind
+        challenge_hash = self._verify_recovery_challenge(
+            supplied_challenge, handle, expires_at, gap=gap, kind=kind, release_all=release_all
         )
-        if not hmac.compare_digest(supplied_challenge, expected_challenge):
-            return error(409, "lease_state_changed")
+        if challenge_hash is None:
+            return error(401, "invalid_challenge")
 
         # Legitimate recoveries consume an existing lease (already bounded by claim limits),
         # so only failed Gist ownership checks count toward the anti-abuse quota.
@@ -167,24 +185,44 @@ class AuthRecoverMixin:
         if limited is not None:
             return limited
 
+        with self.transaction() as conn:
+            if conn.execute(
+                "SELECT 1 FROM consumed_recover_challenges WHERE challenge_hash = ?",
+                (challenge_hash,),
+            ).fetchone():
+                return error(409, "challenge_already_used")
+
         try:
-            github_identity.verify_gist(gist, expected_challenge, handle, purpose="lease_recover")
+            github_identity.verify_gist(gist, supplied_challenge, handle, purpose="lease_recover")
         except github_identity.GithubProofError as exc:
             if exc.status == 422:
                 _record_recover_failure(ip_key, now)
             return error(exc.status, exc.code)
 
         with self.transaction(write=True) as conn:
-            current = self._unsubmitted_leases(conn, handle, now, gap=gap, kind=kind)
-            if not current:
-                return 200, {"released": True, "count": 0, "gaps": []}
-            if len(current) > 1 and gap is None and not release_all:
-                return error(409, "multiple_unsubmitted_leases")
-            current_challenge = self._recovery_challenge(
-                handle, expires_at, [r["token_hash"] for r in current], gap=gap, kind=kind
+            conn.execute("DELETE FROM consumed_recover_challenges WHERE expires_at <= ?", (now,))
+            inserted = conn.execute(
+                """INSERT OR IGNORE INTO consumed_recover_challenges(challenge_hash, expires_at, consumed_at)
+                   VALUES (?, ?, ?)""",
+                (challenge_hash, expires_at, now),
             )
-            if not hmac.compare_digest(current_challenge, expected_challenge):
-                return error(409, "lease_state_changed")
+            if inserted.rowcount != 1:
+                return error(409, "challenge_already_used")
+            issued_at = expires_at - RECOVER_CHALLENGE_SECONDS
+            current = self._unsubmitted_leases(
+                conn, handle, now, gap=gap, kind=kind, claimed_before=issued_at
+            )
+            if not current:
+                return error(404, "no_unsubmitted_lease")
+            if len(current) > 1 and gap is None and not release_all:
+                return 409, {
+                    "error": "multiple_unsubmitted_leases",
+                    "lease_count": len(current),
+                    "leases": [
+                        {"gap": r["gap"], "kind": r["kind"], "claimed_at": r["claimed_at"]}
+                        for r in current
+                    ],
+                }
             updated = 0
             for row in current:
                 cur = conn.execute("""

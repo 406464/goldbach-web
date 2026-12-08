@@ -235,6 +235,15 @@ def init_desk_db(desk, openings):
             token_hash TEXT PRIMARY KEY, instance TEXT NOT NULL, last_seen INTEGER NOT NULL
         )""")
         conn.execute("CREATE INDEX IF NOT EXISTS workbench_seen ON workbench_sessions(last_seen)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS consumed_recover_challenges (
+            challenge_hash TEXT PRIMARY KEY,
+            expires_at INTEGER NOT NULL,
+            consumed_at INTEGER NOT NULL
+        )""")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS consumed_recover_challenges_expires "
+            "ON consumed_recover_challenges(expires_at)"
+        )
         if "points" not in columns:
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN points INTEGER")
         if "github_uid" not in columns:

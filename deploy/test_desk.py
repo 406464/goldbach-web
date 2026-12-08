@@ -603,6 +603,143 @@ class DeskTests(unittest.TestCase):
         # Alice is immediately free to claim another task without being stuck in handle_already_active.
         self.assertEqual(self.request("claim", {"handle": "alice", "gap": GAPS[1]["id"]})[0], 201)
 
+    def test_recover_challenge_withholds_lease_targets_before_ownership(self):
+        # recover-challenge answers an unauthenticated caller without querying leases, so it must
+        # disclose neither lease targets nor lease existence/counts for any handle or gap filter (#136).
+        expected_keys = {"handle", "expires_at", "challenge", "filename", "proof_text"}
+
+        # Idle/nonexistent handle, active single-lease handle, gap/kind probes, and multi-lease fleet
+        # handles all receive the exact same HTTP 200 challenge shape with fresh nonces.
+        code_idle, idle = self.request("recover-challenge", {"handle": "no-such-user"})
+        self.assertEqual(code_idle, 200)
+        self.assertEqual(set(idle), expected_keys)
+
+        self.claim("witness")
+        code_one, one = self.request("recover-challenge", {"handle": "witness"})
+        code_one_dup, one_dup = self.request("recover-challenge", {"handle": "witness"})
+        self.assertEqual((code_one, code_one_dup), (200, 200))
+        self.assertEqual(set(one), expected_keys)
+        self.assertNotEqual(one["challenge"], one_dup["challenge"])
+
+        # Gap/kind filters must not act as an unauthenticated existence oracle.
+        code_hit, hit = self.request("recover-challenge", {"handle": "witness", "gap": GAPS[0]["id"], "kind": "prove"})
+        code_miss, miss = self.request("recover-challenge", {"handle": "witness", "gap": GAPS[1]["id"], "kind": "cut"})
+        self.assertEqual((code_hit, code_miss), (200, 200))
+        self.assertEqual(set(hit), expected_keys)
+        self.assertEqual(set(miss), expected_keys)
+
+        # Scope tampering and non-canonical base64url trailing bits are rejected before Gist fetch.
+        gist_id = "e" * 32
+        with patch.object(github_identity.urllib.request, "build_opener") as opener:
+            self.assertEqual(
+                self.request(
+                    "recover",
+                    {
+                        "handle": "witness",
+                        "gap": GAPS[1]["id"],
+                        "challenge": hit["challenge"],
+                        "gist": gist_id,
+                        "expires_at": hit["expires_at"],
+                    },
+                ),
+                (401, {"error": "invalid_challenge"}),
+            )
+            # Flip the unused least-significant bit of the 43rd base64url character.
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            tweaked = one["challenge"][:-1] + alphabet[alphabet.index(one["challenge"][-1]) ^ 1]
+            self.assertEqual(
+                self.request(
+                    "recover",
+                    {
+                        "handle": "witness",
+                        "challenge": tweaked,
+                        "gist": gist_id,
+                        "expires_at": one["expires_at"],
+                    },
+                ),
+                (401, {"error": "invalid_challenge"}),
+            )
+            opener.assert_not_called()
+
+        # Multi-lease fleet handle: recover-challenge reveals nothing; only after Gist ownership
+        # proof does recover() return 409 multiple_unsubmitted_leases with the owner's lease list.
+        fpass = fleet_pass(SECRET, "witness-fleet", START + 3600)
+        with patch("deploy.desk.time.time", return_value=START):
+            for idx in (0, 1):
+                status, _ = self.desk.dispatch(
+                    BASE + "claim", {"handle": "witness-fleet", "gap": GAPS[idx]["id"]},
+                    {"X-Goldbach-Fleet": fpass}, "198.51.100.9", b"{}",
+                )
+                self.assertEqual(status, 201)
+        code_multi, multi = self.request("recover-challenge", {"handle": "witness-fleet"})
+        self.assertEqual(code_multi, 200)
+        self.assertEqual(set(multi), expected_keys)
+
+        fleet_gist = {
+            "id": gist_id,
+            "owner": {"id": 88, "type": "User", "login": "witness-fleet"},
+            "files": {github_identity.PROOF_FILENAME: {"truncated": False, "content": multi["proof_text"]}},
+        }
+        with patch.object(github_identity.urllib.request, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(fleet_gist).encode())
+            status, refusal = self.request(
+                "recover",
+                {
+                    "handle": "witness-fleet",
+                    "challenge": multi["challenge"],
+                    "gist": gist_id,
+                    "expires_at": multi["expires_at"],
+                },
+            )
+        self.assertEqual((status, refusal["error"]), (409, "multiple_unsubmitted_leases"))
+        self.assertEqual(refusal["lease_count"], 2)
+        self.assertEqual({item["gap"] for item in refusal["leases"]}, {GAPS[0]["id"], GAPS[1]["id"]})
+
+        # Replaying the consumed challenge is blocked without calling GitHub again.
+        with patch.object(github_identity.urllib.request, "build_opener") as opener:
+            self.assertEqual(
+                self.request(
+                    "recover",
+                    {
+                        "handle": "witness-fleet",
+                        "challenge": multi["challenge"],
+                        "gist": gist_id,
+                        "expires_at": multi["expires_at"],
+                    },
+                ),
+                (409, {"error": "challenge_already_used"}),
+            )
+            opener.assert_not_called()
+
+        # A challenge issued before a lease is claimed cannot release that later lease.
+        code_early, early = self.request("recover-challenge", {"handle": "late-claimer"}, now=START)
+        self.assertEqual(code_early, 200)
+        with patch("deploy.desk.time.time", return_value=START + 10):
+            self.assertEqual(
+                self.request("claim", {"handle": "late-claimer", "gap": GAPS[2]["id"]}, now=START + 10)[0],
+                201,
+            )
+        early_gist = {
+            "id": gist_id,
+            "owner": {"id": 89, "type": "User", "login": "late-claimer"},
+            "files": {github_identity.PROOF_FILENAME: {"truncated": False, "content": early["proof_text"]}},
+        }
+        with patch.object(github_identity.urllib.request, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(early_gist).encode())
+            self.assertEqual(
+                self.request(
+                    "recover",
+                    {
+                        "handle": "late-claimer",
+                        "challenge": early["challenge"],
+                        "gist": gist_id,
+                        "expires_at": early["expires_at"],
+                    },
+                    now=START + 10,
+                ),
+                (404, {"error": "no_unsubmitted_lease"}),
+            )
+
     def test_gist_recovery_releases_only_unsubmitted_leases_and_prevents_replay(self):
         # An orphaned unsubmitted lease (lost response / wiped checkout) blocks normal claiming.
         self.claim("skayla2007")
@@ -611,7 +748,7 @@ class DeskTests(unittest.TestCase):
 
         code, challenge = self.request("recover-challenge", {"handle": "skayla2007"})
         self.assertEqual(code, 200)
-        self.assertEqual(len(challenge["leases"]), 1)
+        self.assertEqual(set(challenge), {"handle", "expires_at", "challenge", "filename", "proof_text"})
         gist_id = "f" * 32
         gist_doc = {
             "id": gist_id,
@@ -707,10 +844,15 @@ class DeskTests(unittest.TestCase):
             gh_calls.append(("run", tuple(args)))
             return None
 
+        used_challenge = {}
+
         def fake_desk(action, data, token=None, *, problem="goldbach"):
             status, body = self.request(action, data, token=token)
             if status >= 400:
                 raise cli.DeskRefusal(action, status, body["error"], details=body)
+            if action == "recover-challenge":
+                used_challenge.clear()
+                used_challenge.update(body)
             return body
 
         with patch.object(cli, "authenticated_login", return_value="skayla2007"), patch.object(
@@ -735,7 +877,7 @@ class DeskTests(unittest.TestCase):
 
         self.assertIn(("run", ("gh", "api", "--method", "DELETE", f"gists/{gist_id}")), gh_calls)
 
-        # Account can immediately claim a new task; old gist/challenge cannot release the new lease!
+        # Account can immediately claim a new task; replaying the consumed gist/challenge cannot release it!
         new_token = self.claim("skayla2007")
         with patch.object(github_identity.urllib.request, "build_opener") as opener:
             self.assertEqual(
@@ -743,21 +885,39 @@ class DeskTests(unittest.TestCase):
                     "recover",
                     {
                         "handle": "skayla2007",
-                        "challenge": challenge["challenge"],
+                        "challenge": used_challenge["challenge"],
                         "gist": gist_id,
-                        "expires_at": challenge["expires_at"],
+                        "expires_at": used_challenge["expires_at"],
                     },
                 ),
-                (409, {"error": "lease_state_changed"}),
+                (409, {"error": "challenge_already_used"}),
             )
             opener.assert_not_called()
 
-        # Submitted PR leases are never treated as orphaned unsubmitted leases.
+        # Submitted PR leases are never treated as orphaned unsubmitted leases (checked after Gist proof).
         self.assertEqual(self.submit(new_token)[0], 200)
-        self.assertEqual(self.request("recover-challenge", {"handle": "skayla2007"}),
-                         (404, {"error": "no_unsubmitted_lease"}))
+        sub_code, sub_ch = self.request("recover-challenge", {"handle": "skayla2007"})
+        self.assertEqual(sub_code, 200)
+        sub_doc = {
+            **gist_doc,
+            "files": {github_identity.PROOF_FILENAME: {"truncated": False, "content": sub_ch["proof_text"]}},
+        }
+        with patch.object(github_identity.urllib.request, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(sub_doc).encode())
+            self.assertEqual(
+                self.request(
+                    "recover",
+                    {
+                        "handle": "skayla2007",
+                        "challenge": sub_ch["challenge"],
+                        "gist": gist_id,
+                        "expires_at": sub_ch["expires_at"],
+                    },
+                ),
+                (404, {"error": "no_unsubmitted_lease"}),
+            )
 
-        # Fleet accounts with multiple unsubmitted leases must disambiguate with gap or all=True.
+        # Fleet accounts with multiple unsubmitted leases must disambiguate with gap or all=True after Gist proof.
         fpass = fleet_pass(SECRET, "fleet-user", START + 3600)
         with patch("deploy.desk.time.time", return_value=START):
             for idx in (0, 1):
@@ -766,7 +926,54 @@ class DeskTests(unittest.TestCase):
                     {"X-Goldbach-Fleet": fpass}, "198.51.100.9", b"{}",
                 )
                 self.assertEqual(code, 201)
-        self.assertEqual(self.request("recover-challenge", {"handle": "fleet-user"})[0], 409)
+        multi_code, multi_ch = self.request("recover-challenge", {"handle": "fleet-user"})
+        self.assertEqual(multi_code, 200)
+        multi_doc = {
+            "id": gist_id,
+            "owner": {"id": 99, "type": "User", "login": "fleet-user"},
+            "files": {github_identity.PROOF_FILENAME: {"truncated": False, "content": multi_ch["proof_text"]}},
+        }
+        with patch.object(github_identity.urllib.request, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(multi_doc).encode())
+            m_code, m_body = self.request(
+                "recover",
+                {
+                    "handle": "fleet-user",
+                    "challenge": multi_ch["challenge"],
+                    "gist": gist_id,
+                    "expires_at": multi_ch["expires_at"],
+                },
+            )
+        self.assertEqual((m_code, m_body["error"], m_body["lease_count"]), (409, "multiple_unsubmitted_leases", 2))
+        self.assertEqual({item["gap"] for item in m_body["leases"]}, {GAPS[0]["id"], GAPS[1]["id"]})
+
+        # CLI surfaces the post-auth lease list on 409 and still deletes the temporary secret gist.
+        gh_calls.clear()
+        with patch.object(cli, "authenticated_login", return_value="fleet-user"), patch.object(
+            cli, "desk", side_effect=fake_desk
+        ), patch.object(cli.subprocess, "check_output", side_effect=capture_gh), patch.object(
+            cli.subprocess, "run", side_effect=fake_run
+        ), patch.object(github_identity.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = lambda req, timeout=6: io.BytesIO(
+                json.dumps({
+                    "id": gist_id,
+                    "owner": {"id": 99, "type": "User", "login": "fleet-user"},
+                    "files": {
+                        github_identity.PROOF_FILENAME: {
+                            "truncated": False,
+                            "content": json.loads(captured_gist["body"])["files"][
+                                github_identity.PROOF_FILENAME
+                            ]["content"],
+                        }
+                    },
+                }).encode()
+            )
+            with self.assertRaises(SystemExit) as cm:
+                cli.recover_lease("other")
+        self.assertIn(GAPS[0]["id"], str(cm.exception))
+        self.assertIn(GAPS[1]["id"], str(cm.exception))
+        self.assertIn(("run", ("gh", "api", "--method", "DELETE", f"gists/{gist_id}")), gh_calls)
+
         code, scoped = self.request("recover-challenge", {"handle": "fleet-user", "gap": GAPS[0]["id"]})
         self.assertEqual(code, 200)
         scoped_doc = {
@@ -787,7 +994,6 @@ class DeskTests(unittest.TestCase):
                 },
             )
         self.assertEqual((res_code, res_body["gaps"]), (200, [GAPS[0]["id"]]))
-        self.assertEqual(len(self.request("recover-challenge", {"handle": "fleet-user"})[1]["leases"]), 1)
 
         # Valid recoveries do NOT increment failure quota, so shared university NAT users never block one another;
         # only failed Gist proofs (422) count toward RECOVER_FAILURE_IP_LIMIT, and X-Goldbach-Fleet isolates fleets behind NAT.

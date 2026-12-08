@@ -1845,38 +1845,45 @@ def recover_lease(
                     if release_quietly(item["token"], problem=problem, reason=reason):
                         local_released.append(item.get("gap") or "unclassified")
         if local_released:
-            try:
-                desk("recover-challenge", scope, problem=problem)
-            except DeskRefusal as refusal:
-                if refusal.reason == "no_unsubmitted_lease":
-                    gaps_label = ", ".join(g for g in local_released if g != "unclassified")
-                    suffix = f" ({gaps_label})" if gaps_label else ""
-                    print(f"Recovered and returned {len(local_released)} unsubmitted assignment(s) to the desk{suffix}.")
-                    return
+            gaps_label = ", ".join(g for g in local_released if g != "unclassified")
+            suffix = f" ({gaps_label})" if gaps_label else ""
+            print(f"Recovered and returned {len(local_released)} unsubmitted assignment(s) to the desk{suffix}.")
+            return
+
+    def _raise_if_multiple(refusal):
+        if refusal.reason == "multiple_unsubmitted_leases":
+            leases = refusal.details.get("leases") or ()
+            if leases:
+                summary = ", ".join(f"{item['gap']} ({item['kind']})" for item in leases)
+            else:
+                summary = str(refusal.details.get("lease_count", "several"))
+            raise SystemExit(
+                f"Multiple unsubmitted leases found ({summary}); pass --gap <LEMMA_ID> or --all."
+            ) from None
 
     if gist is not None:
         if not challenge_token or expires_at is None or expires_at < 1:
             raise SystemExit("Provide --challenge <TOKEN> and --expires <UNIX_TIMESTAMP> alongside --gist.")
-        result = desk(
-            "recover",
-            {
-                **scope,
-                "challenge": challenge_token,
-                "gist": gist,
-                "expires_at": expires_at,
-                "reason": reason,
-            },
-            problem=problem,
-        )
+        try:
+            result = desk(
+                "recover",
+                {
+                    **scope,
+                    "challenge": challenge_token,
+                    "gist": gist,
+                    "expires_at": expires_at,
+                    "reason": reason,
+                },
+                problem=problem,
+            )
+        except DeskRefusal as refusal:
+            _raise_if_multiple(refusal)
+            raise
     else:
         try:
             challenge = desk("recover-challenge", scope, problem=problem)
         except DeskRefusal as refusal:
-            if refusal.reason == "multiple_unsubmitted_leases":
-                items = ", ".join(f"{item['gap']} ({item['kind']})" for item in refusal.details.get("leases", ()))
-                raise SystemExit(
-                    f"Multiple unsubmitted leases found ({items}); pass --gap <LEMMA_ID> or --all."
-                ) from None
+            _raise_if_multiple(refusal)
             raise
         payload = json.dumps({
             "description": "Goldbach Research temporary lease recovery proof",
@@ -1912,17 +1919,21 @@ def recover_lease(
                 f"Then run:\n  {manual}"
             ) from None
         try:
-            result = desk(
-                "recover",
-                {
-                    **scope,
-                    "challenge": challenge["challenge"],
-                    "gist": gist_id,
-                    "expires_at": challenge["expires_at"],
-                    "reason": reason,
-                },
-                problem=problem,
-            )
+            try:
+                result = desk(
+                    "recover",
+                    {
+                        **scope,
+                        "challenge": challenge["challenge"],
+                        "gist": gist_id,
+                        "expires_at": challenge["expires_at"],
+                        "reason": reason,
+                    },
+                    problem=problem,
+                )
+            except DeskRefusal as refusal:
+                _raise_if_multiple(refusal)
+                raise
         finally:
             subprocess.run(
                 ["gh", "api", "--method", "DELETE", f"gists/{gist_id}"],
