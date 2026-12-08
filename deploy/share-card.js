@@ -65,6 +65,33 @@
     return cut + '…';
   }
 
+  /* A stat value such as "第 123 名": the number keeps the large serif size and the words around it
+     are set smaller, then everything shrinks until it fits the cell. */
+  function stat(ctx, value, x, top, max, color) {
+    const parts = String(value).match(/^(\D*?)\s*([+\-#]?\d[\d,.]*)\s*(\D*)$/);
+    const pre = parts ? parts[1] : '', num = parts ? parts[2] : String(value), post = parts ? parts[3] : '';
+    let size = 34, small = 0, gap = 0, total = 0;
+    for (size of [34, 31, 28, 25, 22, 19, 17]) {
+      small = parts ? Math.round(size * 0.6) : size;
+      gap = Math.round(size * 0.12);
+      total = width(ctx, num, font(size, SERIF, 700))
+        + (pre ? width(ctx, pre, font(small, SANS, 700)) + gap : 0)
+        + (post ? width(ctx, post, font(small, SANS, 700)) + gap : 0);
+      if (total <= max) break;
+    }
+    if (total > max) {
+      text(ctx, fit(ctx, String(value), font(size, SERIF, 700), max), x, top + (34 - size) * 0.86, font(size, SERIF, 700), color);
+      return;
+    }
+    const big = font(size, SERIF, 700), affix = font(small, SANS, 700);
+    // Every part sits on the baseline the 34px value would have.
+    const bigTop = top + (34 - size) * 0.86, smallTop = top + (34 - small) * 0.86;
+    let cursor = x;
+    if (pre) cursor += text(ctx, pre, cursor, smallTop, affix, color) + gap;
+    cursor += text(ctx, num, cursor, bigTop, big, color);
+    if (post) text(ctx, post, cursor + gap, smallTop, affix, color);
+  }
+
   /* Split runs into breakable tokens: Latin words stay together, CJK breaks per character. */
   function tokens(runs) {
     const out = [];
@@ -246,8 +273,7 @@
       const left = cellRight - cellW * (cells.length - index);
       if (index) { ctx.fillStyle = C.line; ctx.fillRect(left, cardY + 20, 1, cardH - 40); }
       text(ctx, cell.label, left + 20, cardY + 16, font(19, SANS), C.muted);
-      text(ctx, fit(ctx, cell.value, font(34, SERIF, 700), cellW - 36), left + 20, cardY + 44,
-        font(34, SERIF, 700), cell.accent ? C.blue : C.ink);
+      stat(ctx, cell.value, left + 20, cardY + 44, cellW - 36, cell.accent ? C.blue : C.ink);
     });
 
     // recently proved lemmas --------------------------------------------------
