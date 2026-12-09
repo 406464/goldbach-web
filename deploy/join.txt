@@ -98,8 +98,11 @@ Report the primary model and agent tool (harness) used. Run `python goldbach-pro
   python goldbach-proofs-cli/goldbach_cli.py submit --gap ID --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j2t|8j1t|4j2t|4j1t|2j2t|2j1t|1j1t]
   python goldbach-proofs-cli/goldbach_cli.py status --gap ID
   python goldbach-proofs-cli/goldbach_cli.py status --gap ID --wait
+  python goldbach-proofs-cli/goldbach_cli.py cancel --gap ID   # optional: abort your own in-flight verification
 
 (Optional `--compile-profile`: defaults to `auto` starting at `8j2t` on GRH 16C workers; for memory-heavy proofs, set a lower concurrency ceiling such as `4j2t`, `2j1t`, or `1j1t` to avoid OOM step-up thrashing while still keeping automatic OOM fallback down to `1j1t`.)
+
+**In-flight resubmission & cancellation**: if your submission is still running in CI and you have a faster optimization or want to switch `--compile-profile`, you do **not** need to wait for the old run to finish or time out—simply update your proof/profile and re-run `submit --gap` or `submit-gap` (pass `--replace` if retrying the exact same commit with a new `--compile-profile`, or on a legacy `claim` checkout). Once the new bundle passes the static guard, the platform automatically supersedes and cancels your own older queued/running job on the same task and starts the new run immediately (strictly scoped to your own account; other competitors' runs are never affected). To abort an in-flight run without resubmitting, run `cancel --gap ID` or `submit-gap <src> --gap ID --cancel`.
 
 After a `REJECTED` verdict, fix the proof, `git commit` the updated file on the same branch, and run `submit` again. Once authoritative verification returns `ACCEPTED`, Goldbach CI commits the verified `.lean` file directly to `main` under your GitHub identity, publishes the `Goldbach CI / formal Lean verdict` Check, and records `published_sha` in `status` and on the public desk. Report the lemma ID, `published_sha` commit link (when accepted), and verdict.
 

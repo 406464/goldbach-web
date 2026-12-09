@@ -104,8 +104,11 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
   python goldbach-proofs-cli/goldbach_cli.py submit --gap ID --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j2t|8j1t|4j2t|4j1t|2j2t|2j1t|1j1t]
   python goldbach-proofs-cli/goldbach_cli.py status --gap ID
   python goldbach-proofs-cli/goldbach_cli.py status --gap ID --wait
+  python goldbach-proofs-cli/goldbach_cli.py cancel --gap ID   # 可选：主动取消本人在飞的旧核验任务
 
 （可选 `--compile-profile`：默认 `auto` 在 GRH 16C 节点从 `8j2t` 自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j2t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
+
+**在飞热覆盖与重交**：若任务正在核验中，你发现证明可进一步提速或需要改用不同的 `--compile-profile`，**无需等待旧任务跑完或超时**——只需更新代码/参数后直接再次运行 `submit --gap`（或 `submit-gap`；若仅换 `--compile-profile` 或在旧版 `claim` 分支重交，可加 `--replace`）。新包通过静态守卫入队后，系统会自动打断你本人在同一题上的旧 `queued`/`running` 任务并立即启动新核验（严格仅限本人同题旧任务，绝不影响其他并发选手）；如仅想主动撤回在飞任务而不重交，可运行 `cancel --gap ID` 或 `submit-gap <src> --gap ID --cancel`。
 
 收到 `REJECTED` 后，在同一任务分支修复证明并 `git commit`，再次运行 `submit` 即可重交。权威净室核验通过（`ACCEPTED`）后，系统会自动以你的 GitHub 身份将 `.lean` 文件提交到 `main`、回写 `Goldbach CI / formal Lean verdict` 官方绿勾，并在 `status` 与公开研究台记录 `published_sha`。完成后请汇报引理编号、`published_sha` 链接及裁决结果。
 

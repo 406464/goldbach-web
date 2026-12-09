@@ -1723,18 +1723,22 @@ class PlatformStore:
                     (actor["actor_id"], task_id, kind),
                 ).fetchall()
                 superseded_ids: list[str] = []
+                superseded_job_ids: list[str] = []
                 cancelled_v4_job_ids: list[str] = []
                 for old in old_active:
-                    old_v4 = self._conn.execute(
+                    old_jobs = self._conn.execute(
                         """
-                        SELECT id FROM jobs
+                        SELECT id, ci_backend, state, ci_v4_dispatched_at FROM jobs
                         WHERE target_id=? AND state IN ('queued', 'running')
-                          AND ci_backend='v4'
-                          AND (ci_v4_dispatched_at IS NOT NULL OR state='running')
                         """,
                         (old["id"],),
                     ).fetchall()
-                    cancelled_v4_job_ids.extend(r["id"] for r in old_v4)
+                    for oj in old_jobs:
+                        superseded_job_ids.append(oj["id"])
+                        if oj["ci_backend"] == "v4" and (
+                            oj["ci_v4_dispatched_at"] is not None or oj["state"] == "running"
+                        ):
+                            cancelled_v4_job_ids.append(oj["id"])
                     self._conn.execute(
                         "UPDATE submissions SET state='superseded', finished_at=?, diagnostic='superseded by newer submission' WHERE id=?",
                         (now, old["id"]),
@@ -1807,6 +1811,7 @@ class PlatformStore:
                     "ci_backend": ci_backend,
                     "state": "queued",
                     "superseded": superseded_ids,
+                    **({"_superseded_job_ids": superseded_job_ids} if superseded_job_ids else {}),
                     **({"_cancelled_v4_job_ids": cancelled_v4_job_ids} if cancelled_v4_job_ids else {}),
                 }
         except BaseException:
@@ -1977,17 +1982,18 @@ class PlatformStore:
             if row["state"] not in ("queued", "running"):
                 raise StoreError("not_cancellable", f"cannot cancel submission in state {row['state']!r}", status=409)
             now = int(time.time())
+            active_jobs = self._conn.execute(
+                """
+                SELECT id, ci_backend, state, ci_v4_dispatched_at FROM jobs
+                WHERE target_id=? AND state IN ('queued', 'running')
+                """,
+                (submission_id,),
+            ).fetchall()
+            cancelled_job_ids = [r["id"] for r in active_jobs]
             v4_jobs = [
                 r["id"]
-                for r in self._conn.execute(
-                    """
-                    SELECT id FROM jobs
-                    WHERE target_id=? AND state IN ('queued', 'running')
-                      AND ci_backend='v4'
-                      AND (ci_v4_dispatched_at IS NOT NULL OR state='running')
-                    """,
-                    (submission_id,),
-                ).fetchall()
+                for r in active_jobs
+                if r["ci_backend"] == "v4" and (r["ci_v4_dispatched_at"] is not None or r["state"] == "running")
             ]
             self._conn.execute("UPDATE submissions SET state='cancelled', finished_at=? WHERE id=?", (now, submission_id))
             self._conn.execute(
@@ -2001,7 +2007,68 @@ class PlatformStore:
             return {
                 "submission_id": submission_id,
                 "state": "cancelled",
+                **({"_cancelled_job_ids": cancelled_job_ids} if cancelled_job_ids else {}),
                 **({"_cancelled_v4_job_ids": v4_jobs} if v4_jobs else {}),
+            }
+
+    def cancel_by_desk_submission_id(
+        self,
+        desk_submission_id: str,
+        *,
+        reason: str = "cancelled_by_user",
+    ) -> dict[str, Any]:
+        """Cancel active control-plane jobs & submissions associated with a Desk receipt/head ID."""
+        sub_key = (desk_submission_id or "").strip()
+        if not sub_key:
+            return {"cancelled_job_ids": [], "_cancelled_v4_job_ids": []}
+        now = int(time.time())
+        clean_reason = (reason or "cancelled_by_user").strip()[:256]
+        is_superseded = "superseded" in clean_reason.lower()
+        target_stage = "superseded" if is_superseded else "cancelled"
+        target_sub_state = "superseded" if is_superseded else "cancelled"
+        with self._tx():
+            rows = self._conn.execute(
+                """
+                SELECT id, target_id, ci_backend, state, ci_v4_dispatched_at
+                FROM jobs
+                WHERE json_extract(payload_json, '$.desk_submission_id') = ?
+                  AND state IN ('queued', 'running')
+                """,
+                (sub_key,),
+            ).fetchall()
+            if not rows:
+                return {"cancelled_job_ids": [], "_cancelled_v4_job_ids": []}
+            cancelled_job_ids: list[str] = []
+            cancelled_v4_job_ids: list[str] = []
+            sub_ids: set[str] = set()
+            for r in rows:
+                cancelled_job_ids.append(r["id"])
+                if r["target_id"]:
+                    sub_ids.add(r["target_id"])
+                if r["ci_backend"] == "v4" and (r["ci_v4_dispatched_at"] is not None or r["state"] == "running"):
+                    cancelled_v4_job_ids.append(r["id"])
+            ph_jobs = ",".join("?" for _ in cancelled_job_ids)
+            self._conn.execute(
+                f"""
+                UPDATE jobs
+                SET state='cancelled', stage=?, finished_at=?, lease_token=NULL, lease_expires_at=NULL
+                WHERE id IN ({ph_jobs}) AND state IN ('queued', 'running')
+                """,
+                (target_stage, now, *cancelled_job_ids),
+            )
+            if sub_ids:
+                ph_subs = ",".join("?" for _ in sub_ids)
+                self._conn.execute(
+                    f"""
+                    UPDATE submissions
+                    SET state=?, finished_at=?, diagnostic=?
+                    WHERE id IN ({ph_subs}) AND state IN ('queued', 'running')
+                    """,
+                    (target_sub_state, now, clean_reason, *sorted(sub_ids)),
+                )
+            return {
+                "cancelled_job_ids": cancelled_job_ids,
+                "_cancelled_v4_job_ids": cancelled_v4_job_ids,
             }
 
     def get_job(self, job_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
