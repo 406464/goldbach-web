@@ -877,6 +877,9 @@ class ControlPlane:
                     entries = res.get("entries") or []
                     if self.app_view is not None and entries and not res.get("duplicate"):
                         bridge.sync_archived_to_desk(self.app_view, self.store, entries)
+                        queued_asms = bridge.enqueue_ready_legacy_assemblies(self.app_view, self.store)
+                        if queued_asms:
+                            self.ci_v4_dispatcher.wake()
                     self._send_json(handler, 200, res)
                     return
 

@@ -1136,6 +1136,146 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(st_can2, 200)
             self.assertTrue(res_can2.get("already_cancelled"))
 
+    def test_legacy_desk_reduction_auto_assembles_via_ci_v4(self) -> None:
+        """Completed legacy Desk reductions must auto-queue CI v4 assembly and settle via reductions.complete()."""
+        import hashlib
+        import desk as desk_mod
+        import reductions as red_mod
+        from web.control_plane import bridge as cp_bridge
+        from web.desk.schema import ensure_verdicts_table
+
+        desk_db = Path(self._tmp.name) / "desk-legacy-asm.sqlite3"
+        parent_stmt = "1 + 1 = 2"
+        child1_stmt = "1 = 1"
+        child2_stmt = "2 = 2"
+        desk_obj = desk_mod.Desk(
+            str(desk_db),
+            [
+                {
+                    "id": "L-goldbach-dual-a",
+                    "module": "Conjectures.Goldbach.DualA",
+                    "file": "lean/Conjectures/Goldbach/DualA.lean",
+                    "statement": parent_stmt,
+                    "imports": [],
+                    "points": 5000,
+                }
+            ],
+            b"test-secret-legacy-asm",
+            slug="goldbach",
+        )
+
+        # Register a legacy cut and prove both children directly in legacy Desk verdicts
+        cut_mod = "Conjectures.Cuts.Cut" + "a" * 24
+        cut_run = 1795872811796348
+        cut_sha = hashlib.sha256(b"cut source").hexdigest()
+        with desk_obj.transaction(write=True) as conn:
+            ensure_verdicts_table(conn, desk_obj.db_path)
+            conn.execute(
+                "INSERT INTO verdicts VALUES (?, 1, ?)",
+                (
+                    cut_run,
+                    json.dumps(
+                        {
+                            "lemma_id": "L-goldbach-dual-a",
+                            "verdict": "ACCEPTED",
+                            "kind": "cut",
+                            "module": cut_mod,
+                            "run_id": cut_run,
+                            "manifest": {
+                                "rests_on": [{"module": cut_mod, "sha256": cut_sha}],
+                                "children": [child1_stmt, child2_stmt],
+                            },
+                        }
+                    ).encode("utf-8"),
+                ),
+            )
+            kids = []
+            for idx, cstmt in enumerate([child1_stmt, child2_stmt]):
+                ckey = red_mod.digest("goldbach\n" + cstmt)[:24]
+                cid = f"L-goldbach-cut-{ckey}"
+                cmod = f"Conjectures.Cuts.Task{ckey}"
+                desc = {
+                    "id": cid,
+                    "module": cmod,
+                    "file": f"lean/Conjectures/Cuts/Task{ckey}.lean",
+                    "statement": cstmt,
+                    "imports": [],
+                    "parallel": True,
+                }
+                conn.execute("INSERT INTO cut_tasks(id, descriptor) VALUES (?, ?)", (cid, json.dumps(desc)))
+                kids.append((cid, cmod))
+            conn.execute(
+                "INSERT INTO reductions(run, parent, module, state, reason) VALUES (?, ?, ?, 'live', NULL)",
+                (cut_run, "L-goldbach-dual-a", cut_mod),
+            )
+            for idx, (cid, cmod) in enumerate(kids):
+                conn.execute("INSERT INTO cut_premises(run, position, child) VALUES (?, ?, ?)", (cut_run, idx, cid))
+                csha = hashlib.sha256(f"child-{idx}".encode()).hexdigest()
+                crun = cut_run + 100 + idx
+                conn.execute(
+                    "INSERT INTO verdicts VALUES (?, 1, ?)",
+                    (
+                        crun,
+                        json.dumps(
+                            {
+                                "lemma_id": cid,
+                                "verdict": "ACCEPTED",
+                                "kind": "prove",
+                                "module": cmod,
+                                "run_id": crun,
+                                "manifest": {"rests_on": [{"module": cmod, "sha256": csha}]},
+                            }
+                        ).encode("utf-8"),
+                    ),
+                )
+
+        class _FakeBoardCache:
+            def invalidate_claim_counts(self, _d: Any) -> None:
+                pass
+
+        class _FakeAppView:
+            def __init__(self, d: Any) -> None:
+                self.DESKS = {"goldbach": d}
+                self.BOARD_CACHE = _FakeBoardCache()
+                self.invalidated = 0
+
+            def invalidate_desk_cache(self, _d: Any, verdicts: bool = False) -> None:
+                self.invalidated += 1
+
+        app_view = _FakeAppView(desk_obj)
+        self.cp.app_view = app_view
+
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            queued = cp_bridge.enqueue_ready_legacy_assemblies(app_view, self.store)
+            self.assertEqual(len(queued), 1)
+            # Second scan is strictly idempotent
+            self.assertEqual(cp_bridge.enqueue_ready_legacy_assemblies(app_view, self.store), [])
+
+            asm_job_id = queued[0]
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+            pushed_meta, _ = self.fake_client.submitted[-1]
+            self.assertEqual(pushed_meta["job_id"], asm_job_id)
+            self.assertEqual(pushed_meta["submitter"], "goldbach-assembly")
+            self.assertEqual(pushed_meta["tier"], "grh")
+            self.assertTrue(pushed_meta["module"].startswith("Conjectures.Cuts.Assembly"))
+
+            # Simulate CI v4 ACCEPTED webhook -> completes legacy reduction via reductions.complete()
+            h_acc = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-legacy-asm-acc", "event_type": "completed", "job_id": asm_job_id, "verdict": "accepted"},
+            )
+            self.assertEqual(h_acc.status, 200, h_acc.resp_body)
+            self.assertEqual(self.store.get_task("L-goldbach-dual-a")["status"], "proved")
+            with desk_obj.transaction(write=False) as conn:
+                asm_row = conn.execute(
+                    "SELECT gap, run FROM assembled_proofs WHERE gap='L-goldbach-dual-a'"
+                ).fetchone()
+                self.assertIsNotNone(asm_row)
+                self.assertEqual(asm_row["run"], cut_run)
+                red_row = conn.execute("SELECT state FROM reductions WHERE run=?", (cut_run,)).fetchone()
+                self.assertEqual(red_row["state"], "completed")
+                self.assertIn("L-goldbach-dual-a", desk_obj.resolved_gaps(conn))
+
 
 if __name__ == "__main__":
     unittest.main()
