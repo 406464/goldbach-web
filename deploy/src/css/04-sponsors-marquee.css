@@ -113,6 +113,16 @@ main > .sponsor-wall + .sponsor-wall { margin-top: .5rem; padding-top: 1rem; bor
 }
 .participation-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .48rem .78rem; margin-top: .62rem; }
 .participation-prompt-details { margin-top: .48rem; }
+.participation-github-image {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 1.1rem auto 0;
+  box-sizing: border-box;
+  max-width: min(100%, 60rem);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
 @media (max-width: 725px) {
   .participation-steps { grid-template-columns: minmax(0, 1fr); }
 }

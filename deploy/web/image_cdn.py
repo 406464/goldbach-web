@@ -16,7 +16,8 @@ ORIGIN = "https://static.goldbach.tech"
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPT = Path(__file__).with_name("published-images.json")
 PUBLIC_FILES = {"goldbach-icon.svg": "image/svg+xml", "wechat.svg": "image/svg+xml",
-                "stage-results.png": "image/png", "agent-icons.svg": "image/svg+xml", "site.css": "text/css"}
+                "stage-results.png": "image/png", "participation-github-star.jpg": "image/jpeg",
+                "agent-icons.svg": "image/svg+xml", "site.css": "text/css"}
 
 
 def enabled():
