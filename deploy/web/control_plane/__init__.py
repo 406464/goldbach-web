@@ -27,7 +27,15 @@ def init_control_plane(
         catalogue_docs=catalogue_docs,
         verified_imports_map=verified_imports_map,
     )
-    return ControlPlane(store, public_origin=public_origin, app_view=app_view)
+    cp = ControlPlane(store, public_origin=public_origin, app_view=app_view)
+    if app_view is not None and cp.dispatch_mode() == "v4" and cp.ci_v4_configured():
+        try:
+            queued_asms = bridge.enqueue_ready_legacy_assemblies(app_view, store)
+            if queued_asms:
+                cp.ci_v4_dispatcher.wake()
+        except Exception:
+            pass
+    return cp
 
 
 __all__ = [
