@@ -169,35 +169,8 @@ TWIN_PRIME_CUT_CLAIMS_EXPLICIT = frozenset({
     "L-twin-primes-cut-37f3e636d2e8eeb1ebf7d2d4",
     "L-twin-primes-cut-3d694079f6ca95a5f8df60d0",
 })
-# Unsolved cut tasks closed on 2026-12-05 because their submissions keep failing verification
-# (at least two failed verifications and no accepted proof).
-FAILING_CUT_CLAIMS_CLOSED = frozenset({
-    "L-goldbach-cut-04053f397f27a918475d3cf7",
-    "L-goldbach-cut-046def37b33e6508da8b7c2f",
-    "L-goldbach-cut-06dcbd3963a8741c19660af3",
-    "L-goldbach-cut-23f45784cd5bd1d5849dceef",
-    "L-goldbach-cut-27305a17163572cfdaf1ad79",
-    "L-goldbach-cut-310babaafab1119669c9f29b",
-    "L-goldbach-cut-3537015d38d362618b8d74fe",
-    "L-goldbach-cut-4a6a74cea6a44b6b11720817",
-    "L-goldbach-cut-667935a6d7527be3ee921f31",
-    "L-goldbach-cut-6d87ee809bbf383799992c4c",
-    "L-goldbach-cut-792bba92cd6ba2aa675ab0a4",
-    "L-goldbach-cut-7c492909635718c9eca0ecc7",
-    "L-goldbach-cut-85008696dacdbb297f3a27f7",
-    "L-goldbach-cut-851df565b283c77a90379bca",
-    "L-goldbach-cut-8db46434cc03d5f1c40587a3",
-    "L-goldbach-cut-8f9df0999f9efb43c5202775",
-    "L-goldbach-cut-a93fcf8a93e9313dbf51d2a3",
-    "L-goldbach-cut-ac21cbfc6b3ea0da898faa58",
-    "L-goldbach-cut-b0ff81cb33d2ffeff9994238",
-    "L-goldbach-cut-b6957f6301c6d1967fb7545f",
-    "L-goldbach-cut-c354deaafbc0fa38d65bf988",
-    "L-goldbach-cut-ccf7b5ffa2a528df92f758d9",
-    "L-goldbach-cut-ce5a87307131e600322e7ba4",
-    "L-goldbach-cut-e3eb66cc0faa223b633988fa",
-    "L-goldbach-cut-fffb7eb7e6eec207cada90da",
-})
+# Reopened under CI v4 (128 GiB zram ceiling + 90m/270m budgets); kept as an empty set for compatibility.
+FAILING_CUT_CLAIMS_CLOSED = frozenset()
 # Cut tasks closed on 2026-12-05 because no cut task in their family (same route parent)
 # has been proved since 2026-12-02 00:00 +08:00.
 STALLED_CUT_CLAIMS_CLOSED = frozenset({
