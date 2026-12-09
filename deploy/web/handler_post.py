@@ -3,6 +3,7 @@
 from contextlib import closing
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 import sqlite3
@@ -12,9 +13,11 @@ from urllib.parse import urlsplit
 try:
     import donations
     import reductions
+    from presence import origin_allowed
     from zhihu_oauth import BASE as ZHIHU_PATH
 except ImportError:
     from .. import donations, reductions
+    from ..presence import origin_allowed
     from ..zhihu_oauth import BASE as ZHIHU_PATH
 
 from .desk.protocol import submission_files_digest, verify_upload_ticket
@@ -23,6 +26,33 @@ from .logging_util import emit_event
 
 
 class PostRoutesMixin:
+    def public_network_key(self):
+        """Coarse network identity for the public counter quota: one IPv4 address or one IPv6 /64,
+        the same grouping the desk-side rate limits use."""
+        addr = self.client_ip()
+        if addr.version == 4:
+            return str(addr)
+        return str(ipaddress.IPv6Network((addr, 64), strict=False))
+
+    def public_write_gate(self, bucket, limit, *, charge=True):
+        """Same-site origin check plus a per-network quota for the unauthenticated counters.
+
+        Returns a reply when the write must not proceed, None when it may. ``charge=False`` keeps the
+        origin check but leaves the quota untouched — presence heartbeats for a visitor identifier
+        already inside the window are free. A request with no Origin header is not rejected here
+        (curl, monitors and the CLI never send one); the quota still bounds what it can do.
+        """
+        app = self.APP
+        if not origin_allowed(self.headers.get("Origin"), app.SITE_WRITE_HOSTS):
+            return self.reply(403, b'{"error":"cross-origin public write"}')
+        if not charge:
+            return None
+        network = self.public_network_key()
+        if not app.PUBLIC_WRITE_BUDGET.allow(f"{bucket}:{network}", limit):
+            return self.reply(429, b'{"error":"public write quota exceeded"}',
+                              retry_after=app.PUBLIC_WRITE_BUDGET.window)
+        return None
+
     def track_post(self):
         app = self.APP
         try:
@@ -39,6 +69,9 @@ class PostRoutesMixin:
             body = json.loads(self.rfile.read(max(size, 0)))
             if not isinstance(body, dict) or not isinstance(body.get("key"), str) or body["key"] not in app.TRACK_KEYS:
                 raise ValueError()
+            blocked = self.public_write_gate("track", app.TRACK_WRITE_LIMIT)
+            if blocked is not None:
+                return blocked
             app.record_link_click(body["key"])
             if body["key"] == "js-error":
                 emit_event("frontend_js_error", level="WARN")
@@ -384,6 +417,12 @@ class PostRoutesMixin:
             visitor = self.headers.get("X-Goldbach-Visit", "")
             if not re.fullmatch(r"[0-9a-f]{32}", visitor):
                 return self.reply(400, b'{"error":"invalid presence identifier"}')
+            blocked = self.public_write_gate(
+                "presence", self.APP.PRESENCE_VISITOR_LIMIT,
+                charge=not self.APP.PRESENCE.knows_visitor(visitor),
+            )
+            if blocked is not None:
+                return blocked
             return self.reply_presence(visitor)
         if url.path == "/api/track":
             return self.track_post()

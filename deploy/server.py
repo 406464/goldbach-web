@@ -31,7 +31,7 @@ from desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_ca
 import donations
 from github_identity import GithubDeviceAuth, GithubProofError
 from landau import BASELINE, exponent_record
-from presence import SitePresence
+from presence import PublicWriteBudget, SitePresence, write_hosts
 import qr
 import reductions
 import sponsors
@@ -199,6 +199,14 @@ def gap_desk(gap):
 
 
 PRESENCE = SitePresence(DESKS.values())
+# Quota for the unauthenticated counter writes: how many distinct visitors one network may register
+# per window, and how many link clicks it may record. Repeat heartbeats from a known visitor
+# identifier are free, so a normal browsing session stays far below these figures.
+PUBLIC_WRITE_BUDGET = PublicWriteBudget()
+PRESENCE_VISITOR_LIMIT = 8
+TRACK_WRITE_LIMIT = 20
+SITE_WRITE_HOSTS = write_hosts(PUBLIC_SITE)
+
 PAGE_VIEWS_DB, IP_KEY_PATH, IP_KEY, LINK_CLICKS_DB = _storage.init_telemetry_stores(DB)
 record_link_click = lambda key: _storage.record_link_click(LINK_CLICKS_DB, key)
 read_link_clicks = lambda: _storage.read_link_clicks(LINK_CLICKS_DB, TRACK_KEYS)

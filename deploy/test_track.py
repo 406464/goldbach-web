@@ -13,9 +13,11 @@ from deploy.test_desk_scale import DeskServerTestCase
 
 
 class LinkClickTrackingTest(DeskServerTestCase):
-    def raw(self, method, path, payload=None):
+    def raw(self, method, path, payload=None, headers=None):
+        request_headers = {"Content-Type": "application/json"}
+        request_headers.update(headers or {})
         with closing(HTTPSConnection("127.0.0.1", self.port, timeout=45, context=self.context)) as conn:
-            conn.request(method, path, body=payload, headers={"Content-Type": "application/json"})
+            conn.request(method, path, body=payload, headers=request_headers)
             response = conn.getresponse()
             body = response.read()
             return response.status, dict(response.getheaders()), body
@@ -85,6 +87,42 @@ with Server(('127.0.0.1', 0), FixtureHandler) as server:
         status, _, _ = self.raw("POST", "/api/track", payload)
         self.assertEqual(status, 413)
         self.assertEqual(self.clicks(), before)
+
+    def test_foreign_origin_cannot_write_either_counter(self):
+        before = self.clicks()
+        status, _, _ = self.raw("POST", "/api/track", json.dumps({"key": "zhihu-question"}).encode(),
+                                {"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        status, _, _ = self.raw("POST", "/api/presence", b"",
+                                {"Origin": "https://evil.example", "X-Goldbach-Visit": "e" * 32})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.clicks(), before)
+
+    def test_same_site_origin_still_writes(self):
+        status, _, _ = self.raw("POST", "/api/track", json.dumps({"key": "github-outbound"}).encode(),
+                                {"Origin": "https://www.goldbach.tech"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.clicks()["github-outbound"], 1)
+
+    def test_one_network_registers_only_a_handful_of_new_visitors(self):
+        # 8 mirrors server.PRESENCE_VISITOR_LIMIT; the budget is keyed by network, so a probe
+        # address keeps this case independent of the loopback traffic other tests generate.
+        limit = 8
+        network = {"X-Goldbach-Client-IP": "198.51.100.77"}
+        for index in range(limit):
+            status, _, _ = self.raw("POST", "/api/presence", b"",
+                                    {**network, "X-Goldbach-Visit": format(index, "032x")})
+            self.assertEqual(status, 200, index)
+        status, _, _ = self.raw("POST", "/api/presence", b"",
+                                {**network, "X-Goldbach-Visit": format(limit, "032x")})
+        self.assertEqual(status, 429)
+        for note in ("0" * 31 + "0", "0" * 31 + "1"):
+            status, _, _ = self.raw("POST", "/api/presence", b"", {**network, "X-Goldbach-Visit": note})
+            self.assertEqual(status, 200, note)
+        status, _, _ = self.raw("POST", "/api/presence", b"",
+                                {"X-Goldbach-Client-IP": "198.51.100.78",
+                                 "X-Goldbach-Visit": format(limit, "032x")})
+        self.assertEqual(status, 200)
 
     def test_counts_survive_a_restart(self):
         for _ in range(3):

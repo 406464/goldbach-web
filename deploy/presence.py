@@ -5,6 +5,7 @@ import sqlite3
 import time
 from collections import OrderedDict
 from threading import Lock
+from urllib.parse import urlsplit
 
 
 class SitePresence:
@@ -31,6 +32,12 @@ class SitePresence:
                 if len(self.visitors) > self.capacity:
                     self.visitors.popitem(last=False)
             return len(self.visitors)
+
+    def knows_visitor(self, visitor):
+        """Whether this identifier is still inside the visible window (a repeat heartbeat)."""
+        with self.lock:
+            stamp = self.visitors.get(visitor)
+            return stamp is not None and stamp > time.monotonic() - self.window
 
     def snapshot(self, visitor=None):
         visitors = self.visitor_count(visitor)
@@ -72,3 +79,61 @@ class SitePresence:
                 "reported_agents": self.reported_count,
                 "window_seconds": self.window,
             }
+
+
+class PublicWriteBudget:
+    """Windowed per-network quota for the two unauthenticated counter writes.
+
+    Both write faces key their state on caller-supplied values — a client-chosen 32-hex visitor
+    identifier and a whitelisted link key — so without a bound on what one network may contribute,
+    any host can grow the visitor window and the click table without limit. This counts
+    contributions per ``bucket:network`` inside one window; the read side and the meaning of the
+    counters stay untouched.
+    """
+
+    def __init__(self, window=60, capacity=8192):
+        self.window = window
+        self.capacity = capacity
+        self.used = OrderedDict()
+        self.lock = Lock()
+
+    def allow(self, key, limit, now=None):
+        """Record one contribution and report whether it fit. Repeat calls cost nothing once the
+        limit is reached, so an over-quota caller cannot push the accounting further."""
+        with self.lock:
+            now = time.monotonic() if now is None else now
+            cutoff = now - self.window
+            while self.used and next(iter(self.used.values()))[0] <= cutoff:
+                self.used.popitem(last=False)
+            entry = self.used.get(key)
+            if entry is None:
+                if len(self.used) >= self.capacity:
+                    self.used.popitem(last=False)
+                self.used[key] = [now, 1]
+                return True
+            if entry[1] >= limit:
+                return False
+            entry[1] += 1
+            self.used.move_to_end(key)
+            return True
+
+
+def write_hosts(public_site):
+    """Hosts a browser may write the public counters from: the configured site origin, plus its
+    apex when the site is served under ``www.`` (subdomains of those are accepted as well)."""
+    host = (urlsplit(public_site).hostname or "").lower()
+    hosts = {host} if host else set()
+    if host.startswith("www."):
+        hosts.add(host[len("www."):])
+    return hosts
+
+
+def origin_allowed(origin, hosts):
+    """Same-site check for browser traffic. A request that carries no Origin at all is not
+    rejected here — curl, monitors and the CLI never send one — it is still bound by the budget."""
+    if not origin:
+        return True
+    host = (urlsplit(origin).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == allowed or host.endswith("." + allowed) for allowed in hosts)
