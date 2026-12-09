@@ -1,3 +1,4 @@
+import hashlib
 import os
 from collections import OrderedDict
 from email.message import Message
@@ -9,7 +10,13 @@ from deploy.web import community, image_cdn, storage
 
 class PublicImageTests(unittest.TestCase):
     def test_production_and_nested_pages_use_direct_published_images(self):
-        with patch.dict(os.environ, {"WEB_ENV": "production", "PUBLIC_ORIGIN": "https://www.goldbach.tech"}, clear=True):
+        hashes = {name: hashlib.sha256(content).hexdigest()
+                  for name, _, content in image_cdn.asset_files()}
+        image_cdn.published_assets.cache_clear()
+        self.addCleanup(image_cdn.published_assets.cache_clear)
+        with patch.dict(os.environ, {"WEB_ENV": "production", "PUBLIC_ORIGIN": "https://www.goldbach.tech"}, clear=True), \
+             patch.object(image_cdn, "publication", return_value=("test-bundle", hashes, {"1-0.png"})), \
+             patch.object(image_cdn, "_receipt_fresh_until", float("inf")):
             for prefix in ("", "../", "../../"):
                 page = (f'<link rel="icon" href="{prefix}goldbach-icon.svg"><link rel="stylesheet" href="{prefix}site.css">'
                         f'<img src="{prefix}wechat.svg"><section data-brand-sprite="{prefix}agent-icons.svg">'
@@ -70,3 +77,20 @@ class PublicImageTests(unittest.TestCase):
         self.assertNotIn("goldbach-icon.svg", urls)
         self.assertNotIn("site.css", urls)
         self.assertIn("wechat.svg", urls)
+
+    def test_changed_css_and_unpublished_screenshot_use_versioned_origin_urls(self):
+        assets = {name: content for name, _, content in image_cdn.asset_files()}
+        icon_hash = hashlib.sha256(assets["goldbach-icon.svg"]).hexdigest()
+        stale_receipt = ("old-bundle", {"goldbach-icon.svg": icon_hash, "site.css": "stale"}, set())
+        image_cdn.published_assets.cache_clear()
+        self.addCleanup(image_cdn.published_assets.cache_clear)
+        with patch.dict(os.environ, {"WEB_ENV": "production"}, clear=True), \
+             patch.object(image_cdn, "publication", return_value=stale_receipt):
+            page = (image_cdn.ROOT / "zh.html").read_text(encoding="utf-8")
+            versions = storage.build_asset_versions(image_cdn.ROOT)
+            rendered = storage.version_assets(versions, page, "", "www.goldbach.tech")
+            for name in ("site.css", "participation-github-star.jpg"):
+                self.assertIsNone(image_cdn.asset_url(name))
+                version = hashlib.sha256(assets[name]).hexdigest()[:8]
+                self.assertIn(f'"{name}?v={version}"', rendered)
+            self.assertIn(f'{image_cdn.ORIGIN}/assets/site/old-bundle/goldbach-icon.svg', rendered)
