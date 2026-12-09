@@ -373,6 +373,14 @@ class ClaimMixin:
             if err is not None:
                 return err
 
+            # #178 invariant: refuse claims on tasks whose assembly is active, using the
+            # server-selected task key (the body gap may be absent or spoofed).
+            lock_fn = getattr(self, "assembly_lock_fn", None)
+            if lock_fn is not None:
+                lock = lock_fn(self.slug, selected)
+                if lock:
+                    return 409, lock
+
             token = supplied_token or secrets.token_urlsafe(32)
             expires = absolute = NO_RESEARCH_DEADLINE
             gap = gaps[selected]

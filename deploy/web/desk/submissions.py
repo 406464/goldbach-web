@@ -509,6 +509,15 @@ class SubmissionsMixin:
             if lease["expires_at"] <= now:
                 return error(410, "lease_expired")
 
+            if action == "submit":
+                # #178 invariant: refuse submissions on tasks whose assembly is active,
+                # resolved from the lease (the mutation's task key), not the client body.
+                lock_fn = getattr(self, "assembly_lock_fn", None)
+                if lock_fn is not None:
+                    lock = lock_fn(self.slug, lease["gap"])
+                    if lock:
+                        return 409, lock
+
             if action == "beat":
                 return 200, self.lease_times(lease)
             if action in {"workbench-poll", "workbench-close"}:

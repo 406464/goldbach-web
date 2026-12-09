@@ -1060,3 +1060,37 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_assembly_lock_blocks_claim_and_submit_before_mutation(self):
+        """#178 invariant: legacy desk claim/submit must refuse tasks whose assembly is
+        active, resolving the task key server-side (selected gap / lease gap) rather than
+        the client body; the refusal must land before any lease mutation."""
+        lock = {"error": "task_assembling", "assembling_parent": "L-goldbach-priv-1",
+                "message": "task is currently being auto-assembled"}
+        self.desk.assembly_lock_fn = (
+            lambda slug, task_id: lock if task_id == "L-goldbach-priv-1" else None
+        )
+        now = 2000
+        status, result = self.desk.claim(
+            {"handle": "alice", "gap": "L-goldbach-priv-1"}, "198.51.100.10", now
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(result, lock)
+        with self.desk.transaction() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM goldbach_leases").fetchone()[0], 0)
+        token = "a" * 43
+        with self.desk.transaction(write=True) as conn:
+            conn.execute(
+                """INSERT INTO goldbach_leases(token_hash,gap,statement_sha256,handle,github_uid,ip_key,
+                    claimed_at,expires_at,absolute_expires_at,kind,target_module,direct_submission)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,0)""",
+                (self.desk.token_hash(token), "L-goldbach-priv-1", "1" * 64, "alice", None,
+                 self.desk.network_key("198.51.100.10"), now - 10, now + 3600, now + 7200,
+                 "prove", "Conjectures.Goldbach.PrivOne"),
+            )
+        status, result = self.desk.update_lease("submit", {}, "Bearer " + token, now)
+        self.assertEqual(status, 409)
+        self.assertEqual(result, lock)
+        with self.desk.transaction() as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT submitted_at FROM goldbach_leases").fetchone()[0])
