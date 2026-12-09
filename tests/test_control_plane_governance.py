@@ -837,6 +837,54 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(st_d, 409, derr)
         self.assertEqual(derr["error"], "task_has_dependents")
 
+    def test_seed_tasks_reopens_seed_claims_closed_but_preserves_manual_close(self):
+        gap_auto = {
+            "id": "L-goldbach-seed-reopen",
+            "module": "Conjectures.Goldbach.SeedReopen",
+            "file": "lean/Conjectures/Goldbach/SeedReopen.lean",
+            "statement": "∀ n : Nat, n + 5 = 5 + n",
+            "claims_closed": True,
+            "depends_on": [],
+            "imports": [],
+        }
+        gap_manual = {
+            "id": "L-goldbach-seed-manual-close",
+            "module": "Conjectures.Goldbach.SeedManualClose",
+            "file": "lean/Conjectures/Goldbach/SeedManualClose.lean",
+            "statement": "∀ n : Nat, n + 6 = 6 + n",
+            "depends_on": [],
+            "imports": [],
+        }
+        gb_closed = _FakeDesk("goldbach")
+        gb_closed.gaps = {gap_auto["id"]: dict(gap_auto), gap_manual["id"]: dict(gap_manual)}
+        bridge.seed_tasks_from_desks(self.store, {"goldbach": gb_closed})
+        self.assertEqual(self.store.get_task("L-goldbach-seed-reopen")["status"], "closed")
+        self.assertEqual(self.store.get_task("L-goldbach-seed-reopen")["closed_reason"], "seed_claims_closed")
+
+        self.store.set_task_closed(
+            "L-goldbach-seed-manual-close",
+            closed=True,
+            reason="manual_review",
+            actor_handle="admin",
+            is_admin=True,
+        )
+
+        # Simulate reopening gap_auto in the seed/reductions catalogue across restart.
+        gb_reopened = _FakeDesk("goldbach")
+        gb_reopened.gaps = {
+            gap_auto["id"]: {**gap_auto, "claims_closed": False},
+            gap_manual["id"]: dict(gap_manual),
+        }
+        bridge.seed_tasks_from_desks(self.store, {"goldbach": gb_reopened})
+
+        reopened = self.store.get_task("L-goldbach-seed-reopen")
+        self.assertEqual(reopened["status"], "open")
+        self.assertEqual(reopened["closed_reason"], "")
+
+        manual = self.store.get_task("L-goldbach-seed-manual-close")
+        self.assertEqual(manual["status"], "closed")
+        self.assertEqual(manual["closed_reason"], "manual_review")
+
 
 if __name__ == "__main__":
     unittest.main()
