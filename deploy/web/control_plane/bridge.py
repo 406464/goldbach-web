@@ -504,6 +504,14 @@ def seed_tasks_from_desks(
                 else:
                     if status != "open":
                         close_if_open(tid, slug, mod, status)
+                    else:
+                        store._conn.execute(
+                            """
+                            UPDATE tasks SET status='open', closed_reason='', updated_at=?
+                            WHERE id=? AND origin='seed' AND status='closed' AND closed_reason='seed_claims_closed'
+                            """,
+                            (now, tid),
+                        )
                     existing_row = store._conn.execute(
                         "SELECT origin, depends_on_json, metadata_json FROM tasks WHERE id=?",
                         (tid,),
