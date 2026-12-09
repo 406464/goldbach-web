@@ -619,6 +619,41 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
     if not sha or len(sha) != 64:
         return False
 
+    if job.get("kind") == "assembly" and payload.get("legacy_assembly"):
+        legacy_run = payload.get("legacy_run")
+        phash = str(payload.get("plan_hash") or "")
+        asm_file = str(payload.get("entry_file") or "")
+        asm_source = str((payload.get("sources") or {}).get(asm_file) or "")
+        if not isinstance(legacy_run, int) or legacy_run <= 0 or not phash or not asm_source:
+            return False
+        if _reductions is None:
+            return False
+        try:
+            with desk_obj.transaction(write=True) as conn:
+                ok = _reductions.complete(
+                    conn,
+                    desk_obj,
+                    {
+                        "run": legacy_run,
+                        "parent": task_id,
+                        "plan_hash": phash,
+                        "source": asm_source,
+                        "manifest": {
+                            "rests_on": [{"module": module, "sha256": sha}],
+                            "defs": [],
+                        },
+                    },
+                )
+            if ok:
+                board_cache = getattr(app, "BOARD_CACHE", None)
+                if board_cache is not None and hasattr(board_cache, "invalidate_claim_counts"):
+                    board_cache.invalidate_claim_counts(desk_obj)
+                if hasattr(app, "invalidate_desk_cache"):
+                    app.invalidate_desk_cache(desk_obj, verdicts=True)
+            return bool(ok)
+        except (sqlite3.Error, ValueError):
+            return False
+
     run_id = _deterministic_run_id(
         f"v3:{job_id}:{task_id}:{module}:{sha}",
         timestamp=_job_timestamp(job),
@@ -854,6 +889,92 @@ def sync_cancelled_to_desk(
         return updated
     except (sqlite3.Error, ValueError):
         return False
+
+
+def enqueue_ready_legacy_assemblies(
+    app: Any,
+    store: PlatformStore,
+    *,
+    desk_slugs: set[str] | None = None,
+) -> list[str]:
+    """Scan legacy Desk `reductions.assembly_plans()` and queue CI assembly jobs for ready parents."""
+    if not app or _reductions is None:
+        return []
+    desks = getattr(app, "DESKS", None) or {}
+    queued: list[str] = []
+    for slug, desk_obj in desks.items():
+        if desk_slugs is not None and slug not in desk_slugs:
+            continue
+        try:
+            with desk_obj.transaction(write=False) as conn:
+                if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reductions'"
+                ).fetchone():
+                    continue
+                cat = _reductions.catalogue(conn, desk_obj.gaps)
+                plans = list(_reductions.assembly_plans(conn, desk_obj.gaps))
+        except (sqlite3.Error, ValueError, AttributeError):
+            continue
+
+        for plan in plans:
+            parent_id = str(plan.get("parent") or "")
+            legacy_run = plan.get("run")
+            proof = plan.get("proof") or {}
+            cut_mod = str(proof.get("module") or "").strip()
+            premises = proof.get("premises") or []
+            statement = str(plan.get("statement") or "").strip()
+            if not parent_id or not isinstance(legacy_run, int) or not cut_mod or not premises or not statement:
+                continue
+            premise_mods = [str(p.get("module") or "").strip() for p in premises]
+            if any(not m for m in premise_mods):
+                continue
+
+            if not store.task_exists(parent_id):
+                ensure_legacy_cut_task_seeded(store, slug, desk_obj, parent_id)
+            if not store.task_exists(parent_id):
+                continue
+
+            phash = _reductions.plan_hash(plan)
+            asm_mod = "Conjectures.Cuts.Assembly" + phash[:24]
+            asm_file = f"lean/Conjectures/Cuts/Assembly{phash[:24]}.lean"
+
+            ordered_imports: list[str] = []
+            parent_desc = cat.get(parent_id) or {}
+            for imp in parent_desc.get("imports") or ():
+                s_imp = str(imp).strip()
+                if s_imp and s_imp != "Mathlib" and s_imp not in ordered_imports:
+                    ordered_imports.append(s_imp)
+            for mod in [cut_mod, *premise_mods]:
+                if mod not in ordered_imports:
+                    ordered_imports.append(mod)
+
+            imports_block = "\n".join(["import Mathlib"] + [f"import {m}" for m in ordered_imports])
+            asm_source = (
+                f"{imports_block}\n\n"
+                f"-- Auto-assembled from {cut_mod} and {len(premise_mods)} verified premises\n"
+                f"theorem {asm_mod} : ({statement}) :=\n"
+                f"  {cut_mod} {' '.join(premise_mods)}\n"
+            )
+            job_id = store.enqueue_legacy_assembly_job(
+                desk=slug,
+                parent_id=parent_id,
+                legacy_run=legacy_run,
+                plan_hash=phash,
+                module=asm_mod,
+                entry_file=asm_file,
+                statement=statement,
+                statement_sha256=_reductions.digest(statement),
+                cut_module=cut_mod,
+                premises=[
+                    {"id": str(p.get("gap") or ""), "module": str(p.get("module") or ""), "sha256": str(p.get("sha256") or "")}
+                    for p in premises
+                ],
+                imports=ordered_imports,
+                source=asm_source,
+            )
+            if job_id:
+                queued.append(job_id)
+    return queued
 
 
 def sync_archived_to_desk(app: Any, store: PlatformStore, entries: list[dict[str, Any]]) -> int:

@@ -2514,12 +2514,20 @@ class PlatformStore:
         # -------------------- 3. assembly --------------------
         elif job["kind"] == "assembly":
             red_id = job["target_id"]
-            red = self._conn.execute("SELECT * FROM reductions WHERE id = ?", (red_id,)).fetchone()
-            parent = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (red["parent_id"],)).fetchone() if red else None
+            is_legacy_asm = bool(payload.get("legacy_assembly"))
+            red = None if is_legacy_asm else self._conn.execute("SELECT * FROM reductions WHERE id = ?", (red_id,)).fetchone()
+            parent_id = str(payload.get("parent_id") or payload.get("task_id") or (red["parent_id"] if red else ""))
+            parent = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (parent_id,)).fetchone() if parent_id else None
             final_verdict = verdict
             final_diag = diagnostic
 
-            if final_verdict == "accepted" and red and parent and red["state"] == "live" and parent["status"] == "open":
+            can_accept = (
+                final_verdict == "accepted"
+                and parent is not None
+                and parent["status"] == "open"
+                and (is_legacy_asm or (red is not None and red["state"] == "live"))
+            )
+            if can_accept:
                 asm_mod = payload["module"]
                 asm_file = payload["entry_file"]
                 asm_src_text = (payload.get("sources") or {}).get(asm_file, "")
@@ -2531,25 +2539,28 @@ class PlatformStore:
                     asm_dest = policy.safe_join(self.proofs_dir, asm_file)
                     sha = policy.sha256_bytes(asm_src)
                     decl = policy.extract_theorem_name(asm_src_text, asm_mod)
+                    asm_desk = str(payload.get("desk") or (red["desk"] if red else parent["desk"]))
+                    sub_ref = f"legacy_asm:{payload.get('legacy_run', red_id)}" if is_legacy_asm else f"asm:{red_id}"
                     self._conn.execute(
                         """
-                        INSERT INTO verified_proofs(
+                        INSERT OR REPLACE INTO verified_proofs(
                             module, desk, task_id, submission_id, entry_file, entry_sha256,
                             decl_name, files_json, manifest_json, verified_at, ci_backend
                         ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                         """,
                         (
-                            asm_mod, red["desk"], red["parent_id"], f"asm:{red_id}", asm_file, sha,
+                            asm_mod, asm_desk, parent_id, sub_ref, asm_file, sha,
                             decl,
                             json.dumps([{"path": asm_file, "sha256": sha, "bytes": len(asm_src)}]),
                             json.dumps(manifest, ensure_ascii=False), now, job_ci_backend,
                         ),
                     )
-                    self._conn.execute("UPDATE reductions SET state='completed', completed_at=? WHERE id=?", (now, red_id))
-                    self._conn.execute(
-                        "UPDATE reductions SET state='superseded' WHERE parent_id=? AND id!=? AND state='live'",
-                        (red["parent_id"], red_id),
-                    )
+                    if red is not None:
+                        self._conn.execute("UPDATE reductions SET state='completed', completed_at=? WHERE id=?", (now, red_id))
+                        self._conn.execute(
+                            "UPDATE reductions SET state='superseded' WHERE parent_id=? AND id!=? AND state='live'",
+                            (parent_id, red_id),
+                        )
                     self._conn.execute(
                         """
                         UPDATE tasks
@@ -2557,13 +2568,15 @@ class PlatformStore:
                             resolved_decl=?, canonical_submission_id=?, updated_at=?
                         WHERE id=? AND status='open'
                         """,
-                        (asm_mod, sha, decl, f"asm:{red_id}", now, red["parent_id"]),
+                        (asm_mod, sha, decl, sub_ref, now, parent_id),
                     )
-                    outcome["parent_id"] = red["parent_id"]
-                    outcome["affected_parents"] = [red["parent_id"]]
+                    outcome["parent_id"] = parent_id
+                    outcome["affected_parents"] = [parent_id]
+                    if is_legacy_asm:
+                        outcome["legacy_assembly"] = True
                     post_commit_writes.append((asm_dest, asm_src))
                     rebuild_index = True
-                    self._check_ready_assemblies_locked(red["parent_id"], now)
+                    self._check_ready_assemblies_locked(parent_id, now)
 
             final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
             job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
@@ -2804,6 +2817,76 @@ class PlatformStore:
                     json.dumps(payload, ensure_ascii=False), "queued", "queued", now,
                 ),
             )
+
+    def enqueue_legacy_assembly_job(
+        self,
+        *,
+        desk: str,
+        parent_id: str,
+        legacy_run: int,
+        plan_hash: str,
+        module: str,
+        entry_file: str,
+        statement: str,
+        statement_sha256: str,
+        cut_module: str,
+        premises: list[dict[str, Any]],
+        imports: list[str],
+        source: str,
+    ) -> str | None:
+        """Idempotently queue a CI assembly job for a completed legacy Desk reduction."""
+        target_key = f"legacy_asm:{desk}:{legacy_run}:{plan_hash[:16]}"
+        now = int(time.time())
+        with self._tx():
+            parent = self._conn.execute("SELECT status FROM tasks WHERE id = ?", (parent_id,)).fetchone()
+            if not parent or parent["status"] != "open":
+                return None
+            existing = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE kind='assembly' AND target_id=? AND state IN ('queued','running','completed')",
+                (target_key,),
+            ).fetchone()
+            if existing:
+                return None
+            job_id = "job_" + secrets.token_hex(12)
+            payload = {
+                "legacy_assembly": True,
+                "legacy_run": int(legacy_run),
+                "plan_hash": plan_hash,
+                "desk": desk,
+                "task_id": parent_id,
+                "parent_id": parent_id,
+                "kind": "prove",
+                "module": module,
+                "entry_file": entry_file,
+                "cut_module": cut_module,
+                "imports": imports,
+                "premises": premises,
+                "statement": statement,
+                "statement_sha256": statement_sha256,
+                "sources": {entry_file: source},
+            }
+            asm_backend = self.current_dispatch_mode()
+            self._conn.execute(
+                """
+                INSERT INTO jobs(
+                    id, kind, desk, target_id, capability, ci_backend,
+                    payload_json, state, stage, created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    job_id,
+                    "assembly",
+                    desk,
+                    target_key,
+                    "grh",
+                    asm_backend,
+                    json.dumps(payload, ensure_ascii=False),
+                    "queued",
+                    "queued",
+                    now,
+                ),
+            )
+            return job_id
 
     # ------------------------------------------------------------------
     # Proof Vault & Authoritative verified-imports.json
