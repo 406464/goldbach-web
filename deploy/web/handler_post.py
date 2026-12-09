@@ -138,6 +138,7 @@ class PostRoutesMixin:
                         "/api/desk/supersede",
                         "/api/desk/moderation-event",
                         "/api/desk/published",
+                        "/api/desk/cancel",
                     }
                     and slug == "goldbach"
                 ):
@@ -161,10 +162,32 @@ class PostRoutesMixin:
                     "/api/desk/submit",
                     "/api/desk/submit-direct",
                     "/api/desk/release",
+                    "/api/desk/cancel",
                     "/api/desk/authorize",
                     "/api/desk/recover",
                 }:
                     app.BOARD_CACHE.invalidate_claim_counts(desk)
+                if (
+                    path == "/api/desk/cancel"
+                    and status == 200
+                    and isinstance(result, dict)
+                    and result.get("submission_id")
+                ):
+                    cp = getattr(app, "CONTROL_PLANE", None)
+                    if cp is not None:
+                        try:
+                            cancel_reason = (
+                                "superseded_by_new_submission"
+                                if result.get("reason") == "superseded"
+                                else "cancelled_by_user"
+                            )
+                            cancelled_jobs = cp.cancel_desk_submission(
+                                str(result["submission_id"]),
+                                reason=cancel_reason,
+                            )
+                            result["ci_cancelled_jobs"] = cancelled_jobs
+                        except Exception:
+                            pass
                 if path == "/api/desk/claim" and status == 201:
                     task = result["gap"]
                     result["route_id"] = app.TASK_ROUTE.get(task.get("route_parent", task["id"]), "unclassified")

@@ -800,6 +800,62 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
         return False
 
 
+def sync_cancelled_to_desk(
+    app: Any,
+    store: PlatformStore,
+    job_id: str,
+    *,
+    reason: str = "cancelled",
+    diagnostic: str = "",
+) -> bool:
+    """Close an unfinished Desk lease when its control-plane / CI v4 job is cancelled or superseded."""
+    if not app or not job_id:
+        return False
+    job = store.get_job(job_id, viewer={"actor_id": 0, "scopes": ["admin"]})
+    if not job or job.get("kind") != "verify":
+        return False
+    payload = job.get("payload") or {}
+    desk_sub_id = str(payload.get("desk_submission_id") or "").strip()
+    if not desk_sub_id:
+        return False
+    task_id = str(payload.get("task_id") or "")
+    desk_slug = str(payload.get("desk") or "")
+    if not desk_slug and task_id:
+        task = store.get_task(task_id)
+        desk_slug = str(task.get("desk") or "") if task else ""
+    desks = getattr(app, "DESKS", None) or {}
+    desk_obj = desks.get(desk_slug)
+    if desk_obj is None:
+        return False
+    combined = f"{reason} {diagnostic}".lower()
+    release_reason = "superseded" if ("superseded" in combined or "task_already_resolved" in combined) else "abandoned"
+    diag_text = (diagnostic or reason or "Cancelled").strip()[:4000]
+    now = int(time.time())
+    updated = False
+    try:
+        with desk_obj.transaction(write=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE goldbach_leases
+                SET released_at = COALESCE(released_at, ?),
+                    release_reason = COALESCE(release_reason, ?),
+                    private_diagnostic = COALESCE(NULLIF(?, ''), private_diagnostic)
+                WHERE pr = 0 AND head = ? AND verdict IS NULL AND finished_at IS NULL
+                """,
+                (now, release_reason, diag_text, desk_sub_id),
+            )
+            updated = cur.rowcount > 0
+        if updated:
+            board_cache = getattr(app, "BOARD_CACHE", None)
+            if board_cache is not None and hasattr(board_cache, "invalidate_claim_counts"):
+                board_cache.invalidate_claim_counts(desk_obj)
+            if hasattr(app, "invalidate_desk_cache"):
+                app.invalidate_desk_cache(desk_obj, verdicts=False)
+        return updated
+    except (sqlite3.Error, ValueError):
+        return False
+
+
 def sync_archived_to_desk(app: Any, store: PlatformStore, entries: list[dict[str, Any]]) -> int:
     """Propagate merge-train commit SHA into legacy goldbach_leases.published_sha."""
     if not app or not entries:

@@ -294,6 +294,14 @@ class Desk(
             return self.record_published(body, headers.get("X-Goldbach-Signature", ""), raw_body, now)
         if path == "/api/desk/status":
             return self.lease_status(headers.get("Authorization", ""), now)
+        if path == "/api/desk/cancel":
+            return self.cancel_submission_lease(
+                body,
+                headers.get("Authorization", ""),
+                now,
+                auth=headers.get("X-Goldbach-Auth"),
+                fleet=headers.get("X-Goldbach-Fleet"),
+            )
         if path in {
             "/api/desk/beat",
             "/api/desk/release",

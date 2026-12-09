@@ -245,6 +245,13 @@ class ControlPlane:
     def ci_v4_configured(self) -> bool:
         return bool(self.ci_v4_dispatcher.client.token)
 
+    def cancel_desk_submission(self, desk_submission_id: str, *, reason: str = "cancelled_by_user") -> list[str]:
+        """Cancel active control-plane & CI v4 jobs tied to a Desk submission receipt/head ID."""
+        res = self.store.cancel_by_desk_submission_id(desk_submission_id, reason=reason)
+        for v4_id in res.get("_cancelled_v4_job_ids", ()):
+            self.ci_v4_dispatcher.cancel_remote_async(v4_id, reason=reason)
+        return list(res.get("cancelled_job_ids") or ())
+
     def fetch_ci_v4_log_fields(
         self,
         *,
@@ -783,6 +790,14 @@ class ControlPlane:
                         harness_version=str(meta.get("harness_version", "")),
                         compile_profile=str(meta.get("compile_profile", "")),
                     )
+                    for old_jid in res.pop("_superseded_job_ids", ()):
+                        bridge.sync_cancelled_to_desk(
+                            self.app_view,
+                            self.store,
+                            old_jid,
+                            reason="superseded_by_new_submission",
+                            diagnostic="Superseded by newer submission.",
+                        )
                     for old_v4_id in res.pop("_cancelled_v4_job_ids", ()):
                         self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
                     if res.get("ci_backend") == "v4":
@@ -795,6 +810,14 @@ class ControlPlane:
                     actor = require_auth("submit")
                     self._read_body(handler)
                     res = self.store.cancel_submission(m.group(1), actor=actor)
+                    for jid in res.pop("_cancelled_job_ids", ()):
+                        bridge.sync_cancelled_to_desk(
+                            self.app_view,
+                            self.store,
+                            jid,
+                            reason="cancelled_by_user",
+                            diagnostic="Cancelled by submitter.",
+                        )
                     for v4_id in res.pop("_cancelled_v4_job_ids", ()):
                         self.ci_v4_dispatcher.cancel_remote_async(v4_id, reason="cancelled_by_user")
                     self._send_json(handler, 200, res)
@@ -820,6 +843,14 @@ class ControlPlane:
                     if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
                         if res.get("verdict") in ("accepted", "rejected", "error"):
                             self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
+                        elif res.get("event_type") == "cancelled":
+                            bridge.sync_cancelled_to_desk(
+                                self.app_view,
+                                self.store,
+                                str(res.get("job_id") or body.get("job_id") or ""),
+                                reason=str(body.get("diagnostic") or "cancelled"),
+                                diagnostic=str(body.get("diagnostic") or ""),
+                            )
                         if res.get("verdict") == "accepted":
                             # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job
                             self.ci_v4_dispatcher.wake()
@@ -1176,6 +1207,14 @@ class ControlPlane:
                     "checking_at = COALESCE(checking_at, ?) WHERE pr = 0 AND head = ?",
                     (now, now, desk_sub_id),
                 )
+        for old_jid in sub.pop("_superseded_job_ids", ()):
+            bridge.sync_cancelled_to_desk(
+                self.app_view,
+                self.store,
+                old_jid,
+                reason="superseded_by_new_submission",
+                diagnostic="Superseded by newer submission.",
+            )
         for old_v4_id in sub.pop("_cancelled_v4_job_ids", ()):
             self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
         if sub.get("ci_backend") == "v4":
@@ -1189,6 +1228,7 @@ class ControlPlane:
                 "control_plane_submission_id": sub["submission_id"],
                 "job_id": sub["job_id"],
                 "ci_backend": sub.get("ci_backend", "v3"),
+                "superseded": sub.get("superseded") or [],
                 "fast_track": False,
             },
         )
