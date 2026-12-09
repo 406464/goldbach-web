@@ -194,6 +194,63 @@ class SubmissionsMixin:
         )
         return 200, {"released": True}
 
+    def cancel_submission_lease(self, body, authorization, now, *, auth=None, fleet=None):
+        """Cancel an active in-flight submission lease (direct or claimed) before a final verdict."""
+        token = TOKEN.fullmatch(authorization)
+        if token is None:
+            return error(401, "invalid_lease")
+        digest = self.token_hash(token[1])
+        reason = body.get("reason", "abandoned")
+        if not isinstance(reason, str) or reason not in {"abandoned", "superseded"}:
+            return error(400, "invalid_cancel_reason")
+        with self.transaction(write=True) as conn:
+            lease = conn.execute("SELECT * FROM goldbach_leases WHERE token_hash = ?", (digest,)).fetchone()
+            if lease is None:
+                return error(401, "invalid_lease")
+            handle = lease["handle"]
+            if auth is not None:
+                verified = verify_contributor_pass(self.secret, auth, now)
+                if verified is None or verified[1] != handle:
+                    return error(401, "invalid_contributor_pass")
+            elif fleet is not None:
+                match = re.fullmatch(r"v1\.([0-9]{1,12})\.[a-f0-9]{64}", fleet)
+                if (
+                    not match
+                    or int(match[1]) <= now
+                    or not hmac.compare_digest(fleet, fleet_pass(self.secret, handle, int(match[1])))
+                ):
+                    return error(401, "invalid_fleet_pass")
+            if lease["verdict"] is not None or lease["finished_at"] is not None:
+                return error(409, "already_finished")
+            submission_id = (lease["receipt_id"] or lease["head"]) if lease["pr"] == 0 else None
+            if lease["released_at"] is not None:
+                return 200, {
+                    "cancelled": True,
+                    "already_cancelled": True,
+                    "gap": lease["gap"],
+                    "kind": lease["kind"],
+                    "submission_id": submission_id,
+                    "reason": lease["release_reason"] or reason,
+                }
+            diag = "Superseded by newer submission." if reason == "superseded" else "Cancelled by submitter."
+            conn.execute(
+                """
+                UPDATE goldbach_leases
+                SET released_at = ?,
+                    release_reason = ?,
+                    private_diagnostic = COALESCE(private_diagnostic, ?)
+                WHERE token_hash = ?
+                """,
+                (now, reason, diag, digest),
+            )
+        return 200, {
+            "cancelled": True,
+            "gap": lease["gap"],
+            "kind": lease["kind"],
+            "submission_id": submission_id,
+            "reason": reason,
+        }
+
     def _handle_private_submit(self, conn, body, digest, lease, github_uid, handle, auth, fleet, now):
         if auth is None and fleet is None:
             return error(401, "contributor_auth_required")

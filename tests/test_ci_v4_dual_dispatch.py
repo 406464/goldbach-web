@@ -978,6 +978,164 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(pushed_meta["job_id"], sub["job_id"])
             self.assertEqual(pushed_meta["compile_profile"], "2j1t")
 
+    def test_desk_cancel_and_inflight_resubmit_syncs_leases(self) -> None:
+        """Desk /api/desk/cancel and in-flight resubmit must cancel CI v4 jobs and close old Desk leases."""
+        import hashlib
+        import desk as desk_mod
+        from web.control_plane import bridge as cp_bridge
+
+        desk_db = Path(self._tmp.name) / "desk-cancel.sqlite3"
+        desk_obj = desk_mod.Desk(
+            str(desk_db),
+            [
+                {
+                    "id": "L-goldbach-dual-a",
+                    "module": "Conjectures.Goldbach.DualA",
+                    "file": "lean/Conjectures/Goldbach/DualA.lean",
+                    "statement": "1 + 1 = 2",
+                    "imports": [],
+                    "points": 100,
+                }
+            ],
+            b"test-secret-bytes-for-desk-cancel",
+            slug="goldbach",
+        )
+
+        class _FakeBoardCache:
+            def __init__(self) -> None:
+                self.invalidated = 0
+
+            def invalidate_claim_counts(self, _d: Any) -> None:
+                self.invalidated += 1
+
+        class _FakeAppView:
+            def __init__(self, d: Any) -> None:
+                self.DESKS = {"goldbach": d}
+                self.BOARD_CACHE = _FakeBoardCache()
+                self.cache_invalidations = 0
+
+            def invalidate_desk_cache(self, _d: Any, verdicts: bool = False) -> None:
+                self.cache_invalidations += 1
+
+        app_view = _FakeAppView(desk_obj)
+        self.cp.app_view = app_view
+
+        now = int(time.time())
+        cpass = desk_mod.contributor_pass(desk_obj.secret, 4242, "alice", now + 3600)
+        src1 = b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"
+        src2 = b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := by rfl\n"
+        sha1 = hashlib.sha256(src1).hexdigest()
+        sha2 = hashlib.sha256(src2).hexdigest()
+        stmt_sha = hashlib.sha256(b"1 + 1 = 2").hexdigest()
+
+        def _submit_direct(tok: str, sha: str, profile: str = "auto") -> dict[str, Any]:
+            body = {
+                "gap": "L-goldbach-dual-a",
+                "kind": "prove",
+                "module": "Conjectures.Goldbach.DualA",
+                "statement_sha256": stmt_sha,
+                "source_sha256": sha,
+                "kproof_sha256": None,
+                "agent": {"model": "test-model", "harness": "codex", "harness_version": "1.0"},
+                **({"compile_profile": profile} if profile != "auto" else {}),
+            }
+            st, res = desk_obj.dispatch(
+                "/api/desk/submit-direct",
+                body,
+                {"Authorization": f"Bearer {tok}", "X-Goldbach-Auth": cpass},
+                "127.0.0.1",
+                b"{}",
+            )
+            self.assertEqual(st, 200, res)
+            return res
+
+        def _wait_cancelled(job_id: str, expected_reason: str) -> None:
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if any(jid == job_id and reason == expected_reason for jid, reason in self.fake_client.cancelled):
+                    return
+                time.sleep(0.02)
+            self.fail(f"expected remote cancel ({job_id}, {expected_reason}), got {self.fake_client.cancelled}")
+
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            # 1. Submit #1 via Desk + upload -> running on CI v4
+            tok1 = "a" * 43
+            rec1 = _submit_direct(tok1, sha1, profile="8j2t")
+            sub1 = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": src1},
+                actor=self.alice,
+                desk_submission_id=rec1["submission_id"],
+                compile_profile="8j2t",
+            )
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+            self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-desk-run-1", "event_type": "running", "job_id": sub1["job_id"], "phase": "compiling", "worker_id": "grh-1"},
+            )
+
+            # 2. Submit #2 via Desk with a fresh token (new optimization / profile) -> supersedes #1 in store & Desk!
+            tok2 = "b" * 43
+            rec2 = _submit_direct(tok2, sha2, profile="2j1t")
+            sub2 = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": src2},
+                actor=self.alice,
+                desk_submission_id=rec2["submission_id"],
+                compile_profile="2j1t",
+            )
+            for old_jid in sub2.pop("_superseded_job_ids", ()):
+                cp_bridge.sync_cancelled_to_desk(
+                    app_view,
+                    self.store,
+                    old_jid,
+                    reason="superseded_by_new_submission",
+                    diagnostic="Superseded by newer submission.",
+                )
+            for old_v4 in sub2.pop("_cancelled_v4_job_ids", ()):
+                self.cp.ci_v4_dispatcher.cancel_remote_async(old_v4, reason="superseded_by_new_submission")
+            _wait_cancelled(sub1["job_id"], "superseded_by_new_submission")
+
+            # Old Desk lease #1 must now be released with reason='superseded' (no ghost pending count)
+            st1, status1 = desk_obj.dispatch("/api/desk/status", {}, {"Authorization": f"Bearer {tok1}"}, "127.0.0.1", b"{}")
+            self.assertEqual(st1, 200)
+            self.assertEqual(status1["state"], "released")
+            self.assertEqual(status1["release_reason"], "superseded")
+
+            # 3. Dispatch #2 to CI v4, then explicitly cancel via /api/desk/cancel + cp.cancel_desk_submission
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+            self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-desk-run-2", "event_type": "running", "job_id": sub2["job_id"], "phase": "compiling", "worker_id": "grh-2"},
+            )
+            st_can, res_can = desk_obj.dispatch(
+                "/api/desk/cancel",
+                {"reason": "abandoned"},
+                {"Authorization": f"Bearer {tok2}", "X-Goldbach-Auth": cpass},
+                "127.0.0.1",
+                b"{}",
+            )
+            self.assertEqual(st_can, 200, res_can)
+            self.assertTrue(res_can["cancelled"])
+            self.assertEqual(res_can["submission_id"], rec2["submission_id"])
+            cancelled_ids = self.cp.cancel_desk_submission(res_can["submission_id"], reason="cancelled_by_user")
+            self.assertEqual(cancelled_ids, [sub2["job_id"]])
+            _wait_cancelled(sub2["job_id"], "cancelled_by_user")
+            self.assertEqual(self.store.get_submission(sub2["submission_id"], viewer=self.alice)["state"], "cancelled")
+
+            # Idempotent second cancel returns 200 already_cancelled
+            st_can2, res_can2 = desk_obj.dispatch(
+                "/api/desk/cancel",
+                {"reason": "abandoned"},
+                {"Authorization": f"Bearer {tok2}", "X-Goldbach-Auth": cpass},
+                "127.0.0.1",
+                b"{}",
+            )
+            self.assertEqual(st_can2, 200)
+            self.assertTrue(res_can2.get("already_cancelled"))
+
 
 if __name__ == "__main__":
     unittest.main()
