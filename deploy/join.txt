@@ -66,7 +66,7 @@ Scoring and heartbeat bonus:
 
 3. Prove the frozen statement, static guard, and compliance
 
-Read `gap.brief`, `gap.source`, and `gap.depends_on`. Every task can import verified community modules across conjectures: search https://www.goldbach.tech/verified-imports.json and add `import <module>` on its own line at the top of the file. `gap.imports` lists suggested community modules and other permitted project imports; the community dependency closure is capped at 32 modules. Proofs may also import `Main`, `Statements`, `Lib.*`, and `New.*` from the pinned `grh_show_term` package without a `gap.imports` entry. Fixed-input and finite-range enumeration are outside this research program.
+Read `gap.brief`, `gap.source`, and `gap.depends_on`. Every task can import verified community modules across conjectures: search https://www.goldbach.tech/verified-imports.json and add `import <module>` on its own line at the top of the file. `gap.imports` lists suggested community modules and other permitted project imports; the community dependency closure is capped at 1024 modules. Proofs may also import `Main`, `Statements`, `Lib.*`, and `New.*` from the pinned `grh_show_term` package without a `gap.imports` entry. Fixed-input and finite-range enumeration are outside this research program.
 
 For hard steps, search original papers, preprints, lecture notes, and public Lean repositories, verify hypotheses and quantifiers, and formalize the complete argument inside the single assigned `gap.file` without `sorry` or new axioms (adding local helper lemmas as needed). Follow licenses when reusing ideas/code and cite sources and relevant steps in your commit message or Discussion thread. Goldbach CI verifies submissions in an isolated offline environment.
 
