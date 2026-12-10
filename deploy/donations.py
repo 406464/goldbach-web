@@ -529,7 +529,7 @@ def _anon_group(count, T):
 
 def _empty_state(title, text, T):
     return (f'<div class="donations-empty"><strong>{escape(title)}</strong><p>{escape(text)} '
-            f'<a href="{AFDIAN_URL}" target="_blank" rel="noopener noreferrer">{escape(T["cta"])}</a></p></div>')
+            f'<a href="{AFDIAN_URL}" target="_blank" rel="noopener" data-partner-id="afdian" data-placement-id="donations_board" data-destination-id="donate">{escape(T["cta"])}</a></p></div>')
 
 
 def _orders_total(db, since):
@@ -632,7 +632,7 @@ def _panel_html(data, T, *, tab, search=""):
         f'<div class="donations-empty" data-donations-empty{" hidden" if not data["empty"] else ""}>'
         f'<strong data-donations-empty-title>{escape(data["empty_title"])}</strong>'
         f'<p data-donations-empty-text>{escape(data["empty_text"])} '
-        f'<a href="{AFDIAN_URL}" target="_blank" rel="noopener noreferrer">{escape(T["cta"])}</a></p></div></div>'
+        f'<a href="{AFDIAN_URL}" target="_blank" rel="noopener" data-partner-id="afdian" data-placement-id="donations_board" data-destination-id="donate">{escape(T["cta"])}</a></p></div></div>'
         f'<div class="donations-panel-foot"><span class="donations-total" data-donations-count>'
         f'{escape(data["count_label"])}</span>{more}</div></div>'
     )
@@ -672,8 +672,8 @@ def board(path, lang, *, now=None, size=PAGE_SIZE, prefix=""):
         f'data-donations-api="{prefix}api/donations">'
         f'<div class="donations-head"><div><h2 id="donations-title">{T["title"]}</h2>'
         f'<p class="donations-sub">{T["sub"]}<span class="sep">/</span>'
-        f'<a href="{AFDIAN_URL}" target="_blank" rel="noopener noreferrer">{T["source"]}</a></p></div>'
-        f'<a class="donations-cta" href="{AFDIAN_URL}" target="_blank" rel="noopener noreferrer">{_logo()}'
+        f'<a href="{AFDIAN_URL}" target="_blank" rel="noopener" data-partner-id="afdian" data-placement-id="donations_board" data-destination-id="donate">{T["source"]}</a></p></div>'
+        f'<a class="donations-cta" href="{AFDIAN_URL}" target="_blank" rel="noopener" data-partner-id="afdian" data-placement-id="donations_board" data-destination-id="donate">{_logo()}'
         f'<span>{T["cta"]}</span><span class="arrow" aria-hidden="true">↗</span></a></div>'
         f'<div class="donations-usage"><h3>{T["usage_title"]}</h3><p>{T["usage"]}</p></div>'
         f'<div class="donations-toolbar"><div class="donations-tabs" role="group" aria-label="{escape(T["tabs_label"])}">{tabs}</div>'

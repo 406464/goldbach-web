@@ -23,6 +23,7 @@ def check_candidate(connect, sha, *, stylesheet=None, headers=None):
     hosts = ("www.goldbach.tech", "www.movan.tech") if stylesheet is not None else (None,)
     for host in hosts:
         request_headers = dict(headers or {})
+        request_headers["User-Agent"] = "Goldbach-HealthBot/1.0"
         if host:
             request_headers["Host"] = host
         with closing(connect()) as conn:

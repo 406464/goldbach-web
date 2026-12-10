@@ -7,7 +7,7 @@
  */
 
 import { lang, topic } from './config.mjs';
-import { bindPromptCopy, setTrackEndpoint, trackEvent } from './dom.mjs';
+import { bindPromptCopy, setTrackEndpoint, trackAnalytics, trackEvent } from './dom.mjs';
 import { motionOK, placePill } from './motion.mjs';
 import { appState, dom } from './state.mjs';
 
@@ -262,6 +262,7 @@ export function initClickTracker() {
   const siteScript = script?.dataset?.siteScript || script?.src;
   if (siteScript) setTrackEndpoint(new URL('api/track', new URL(siteScript, document.baseURI)));
   document.addEventListener('click', event => {
+    if (event.button === 0) outbound(event);
     const shareBtn = event.target.closest?.('#share-card-download, [data-share-export]');
     if (shareBtn) {
       trackEvent('share-card-export');
@@ -281,6 +282,21 @@ export function initClickTracker() {
       trackEvent('github-outbound');
     }
   }, true);
+  function outbound(event) {
+    const link = event.target.closest?.('a[href]');
+    if (!link) return;
+    const { partnerId, placementId, destinationId } = link.dataset;
+    if (partnerId && placementId && destinationId) {
+      trackAnalytics('outbound_click', partnerId, placementId, destinationId);
+    } else {
+      const url = new URL(link.href, window.location?.href || document.baseURI);
+      if (['http:', 'https:'].includes(url.protocol) &&
+          (url.hostname === 'zhihu.com' || url.hostname.endsWith('.zhihu.com'))) {
+        trackAnalytics('outbound_click', 'zhihu', 'untagged', 'zhihu_other');
+      }
+    }
+  }
+  document.addEventListener('auxclick', event => { if (event.button === 1) outbound(event); }, true);
   document.addEventListener('toggle', event => {
     const details = event.target;
     if (details?.tagName === 'DETAILS' && details.open && details.querySelector?.('.qr-grid, .discussion-qr, .qr-tile')) {

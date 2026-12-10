@@ -64,10 +64,17 @@ def connect_to(path):
 
 
 def serve_slot(path):
-    request_handler()
     candidate = path.with_name(f".site-{uuid4().hex}.sock")
+    route_fd = None
     try:
         with Gateway(str(candidate), None) as server:
+            if (os.getenv("WEB_ENV") in ("staging", "production") and os.getenv("GOLDBACH_ANALYTICS_DSN")
+                    and os.path.isdir("/routing")):
+                import runtime
+
+                route_fd = os.open(candidate, os.O_PATH | os.O_NOFOLLOW)
+                runtime.analytics_route = ("/routing/active.sock", route_fd)
+            request_handler()
             server.server_name = "localhost"
             server.server_port = 0
             worker = Thread(target=server.serve_forever, daemon=True)
@@ -86,6 +93,11 @@ def serve_slot(path):
                 server.shutdown()
                 worker.join()
     finally:
+        if route_fd is not None:
+            runtime.analytics_route = None
+            os.close(route_fd)
+            if runtime.current_app is not None:
+                runtime.current_app.ANALYTICS.close(2)
         candidate.unlink(missing_ok=True)
 
 
