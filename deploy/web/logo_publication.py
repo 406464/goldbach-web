@@ -1,9 +1,10 @@
 """Reconcile moderated SQLite logo revisions with their project-owned public objects."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import logging
 import os
 import sqlite3
+from .three_db_guard import connect_service
 from threading import Thread
 from urllib.error import HTTPError
 import time
@@ -161,18 +162,27 @@ def sync_one(db, ident, revision, render, publish, drain):
         retire(db, ident, revision, "uploaded", key)
 
 
+@contextmanager
+def _publication_lock(path):
+    # A file lock coordinates the two slots without creating a fourth database.
+    import fcntl
+    with open(f"{path}.logo-sync.lock", "a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
 def sync_batch(path, render):
     if os.getenv("WEB_ENV") != "production":
         return 0
     # Blue and green share state. Lock a separate file so uploads never block moderation writes.
-    with closing(sqlite3.connect(f"{path}.logo-sync", timeout=0)) as lease:
-        try:
-            lease.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as exc:
-            if "locked" in str(exc):
-                return 0
-            raise
-        with closing(sqlite3.connect(path)) as db:
+    with _publication_lock(path) as acquired:
+        if not acquired:
+            return 0
+        with closing(connect_service(path)) as db:
             publish, drain = enabled(), draining()
             if publish or drain:
                 oss_cdn.check_target()
@@ -210,7 +220,7 @@ def start(path, render, stop):
     if os.getenv("WEB_ENV") != "production":
         return None
     if not (enabled() or draining()):
-        with closing(sqlite3.connect(path)) as db:
+        with closing(connect_service(path)) as db:
             if not db.execute("SELECT 1 FROM logo_publications LIMIT 1").fetchone():
                 return None
 

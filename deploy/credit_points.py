@@ -3,18 +3,20 @@
 
 import argparse
 import json
-import os
 import sqlite3
 import sys
 import time
-from contextlib import closing
-from pathlib import Path
 
-from desk import canonical_handle
+if __package__:
+    from . import admin_db
+    from .desk import canonical_handle
+else:
+    import admin_db
+    from desk import canonical_handle
 
 
 def open_verdicts(db_path):
-    conn = sqlite3.connect(Path(db_path), timeout=15)
+    conn = sqlite3.connect(admin_db.legacy_path(db_path), timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript("""
@@ -105,12 +107,7 @@ def existing_credit_reason(conn, run_id, now):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--db",
-        default=str(Path(os.environ["STATE_DIRECTORY"]) / "verdicts.sqlite3") if "STATE_DIRECTORY" in os.environ else None,
-        required="STATE_DIRECTORY" not in os.environ,
-        help="path to the desk SQLite database",
-    )
+    admin_db.options(parser)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--list", action="store_true", help="list all recorded point adjustments")
     group.add_argument("--credit", action="store_true", help="add an auditable point adjustment")
@@ -131,7 +128,7 @@ def main():
     args = parser.parse_args()
 
     now = int(time.time())
-    with closing(open_verdicts(args.db)) as conn:
+    with admin_db.connection(args, parser, open_verdicts) as conn:
         if args.list:
             rows = [dict(r) for r in conn.execute("SELECT * FROM point_adjustments ORDER BY id DESC")]
             print(json.dumps({"adjustments": rows}, ensure_ascii=False, indent=2))
@@ -140,7 +137,7 @@ def main():
         if args.revoke:
             if args.id is None and args.run_id is None:
                 parser.error("--revoke requires --id or --run-id")
-            with conn:
+            with admin_db.mutation(conn):
                 if args.id is not None:
                     removed = conn.execute("DELETE FROM point_adjustments WHERE id = ?", (args.id,)).rowcount
                 else:
@@ -161,6 +158,12 @@ def main():
                 "SELECT handle, github_uid, gap, points, finished_at, submitted_at FROM goldbach_leases WHERE run_id = ?",
                 (args.run_id,),
             ).fetchone()
+            if args.environment:
+                if lease is None:
+                    parser.error("--run-id 不属于所选研究桌")
+                for key, value in (("handle", handle), ("github_uid", uid), ("gap", gap)):
+                    if value is not None and lease[key] is not None and value != lease[key]:
+                        parser.error(f"{key} 与所选研究桌的原记录不一致")
             if lease is not None:
                 if handle is None:
                     handle = lease["handle"]
@@ -199,7 +202,7 @@ def main():
             raise SystemExit(1)
 
         try:
-            with conn:
+            with admin_db.mutation(conn):
                 cur = conn.execute(
                     """
                     INSERT INTO point_adjustments (
@@ -210,7 +213,7 @@ def main():
                 )
             print(json.dumps({
                 "credited": True,
-                "id": cur.lastrowid,
+                "id": admin_db.assigned_id(conn, cur, "point_adjustments"),
                 "handle": handle,
                 "github_uid": uid,
                 "points": points,
@@ -221,9 +224,15 @@ def main():
                 "created_at": now,
             }, ensure_ascii=False))
         except sqlite3.IntegrityError:
-            existing = dict(conn.execute("SELECT * FROM point_adjustments WHERE run_id = ?", (args.run_id,)).fetchone())
+            existing = conn.execute("SELECT * FROM point_adjustments WHERE run_id = ?", (args.run_id,)).fetchone()
+            if existing is None:
+                raise
+            existing = dict(existing)
             print(json.dumps({"credited": False, "duplicate": True, "existing": existing}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise SystemExit(str(exc)) from exc

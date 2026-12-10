@@ -97,6 +97,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         })
 
         self.rt = _load_runtime_module()
+        self.rt.request_handler = self.rt.legacy_request_handler
         self.rt.request_handler()
         self.server = self.rt.Server(("127.0.0.1", 0), None)
         self.port = self.server.server_port

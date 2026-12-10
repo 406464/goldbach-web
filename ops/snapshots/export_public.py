@@ -1,20 +1,18 @@
 """Run on the production host. Only a new allowlisted public document leaves this process."""
 import contextlib
 import gzip
-import hashlib
 import importlib.util
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-SOURCE=Path(os.environ['PRODUCTION_STATE'])
-CAT=Path(os.environ['PRODUCTION_CATALOGUE'])
-APP=Path(os.environ['PRODUCTION_APP'])
+ORIGIN = 'https://www.goldbach.tech'
 SLUG=re.compile(r'[a-z]+(?:-[a-z]+)*')
 def pick(d,keys):return {k:d[k] for k in keys.split() if k in d}
 def rank(r):
@@ -37,51 +35,143 @@ def sanitize_overview(x):
     if 'totals' in ag:d['agent_rankings']['totals']={k:v for k,v in ag['totals'].items() if type(v) is int}
     o['desk']=d
     return o
-def backup(src,dst):
-    deadline=time.monotonic()+50
-    def poll(status,remaining,total):
-        if time.monotonic()>deadline:raise TimeoutError("snapshot budget exceeded")
-    with contextlib.closing(sqlite3.connect(src.as_uri()+'?mode=ro',uri=True,timeout=.3)) as a, contextlib.closing(sqlite3.connect(dst)) as b:
-        a.execute('pragma query_only=on');a.backup(b,pages=96,progress=poll,sleep=.04)
+
+def copy_database(db, schema, dst):
+    deadline = time.monotonic() + 50
+
+    def poll(status, remaining, total):
+        if time.monotonic() > deadline:
+            raise TimeoutError("snapshot budget exceeded")
+
+    with contextlib.closing(sqlite3.connect(dst)) as target:
+        db.backup(target, name=schema, pages=96, progress=poll, sleep=.04)
+
+
+def backup_pair(source, dest):
+    # Start both WAL read snapshots before copying either database. Never use
+    # immutable=1 on live files or copy only a main file and miss its WAL.
+    core = (source / 'goldbach.sqlite3').as_uri() + '?mode=ro'
+    activity = (source / 'activity.sqlite3').as_uri() + '?mode=ro'
+    with contextlib.closing(sqlite3.connect(core, uri=True, timeout=.3)) as db:
+        db.execute('ATTACH DATABASE ? AS activity', (activity,))
+        db.execute('PRAGMA query_only=ON')
+        db.execute('BEGIN')
+        db.execute('SELECT (SELECT count(*) FROM main.sqlite_schema), '
+                   '(SELECT count(*) FROM activity.sqlite_schema)').fetchone()
+        copy_database(db, 'main', dest / 'goldbach.sqlite3')
+        copy_database(db, 'activity', dest / 'activity.sqlite3')
+
+
+def views(server, desks, projection, *, hidden=None):
+    output = {}
+    for slug in desks:
+        desk = server.DESKS[slug]
+        board = server.board_snapshot(desk)
+        overview = sanitize_overview(server.board_overview(desk, board))
+        ranks, agents = server.rankings_snapshot(desk)
+        rankings = {k: [rank(r) for r in ranks[k]] for k in ('all_time', 'hour')}
+        rankings.update({k: [rank(r) for r in agents.get(k, [])]
+                         for k in ('providers', 'models', 'harnesses')})
+        compact = server.catalogue_status(desk, board, {'view': 'compact'})
+        tasks = pick(compact, 'manifest_sha256 manifest proved resolved refuted claims_closed catalogue_revision')
+        assignments = compact['desk']['assignments']
+        if hidden is not None:
+            # Public verdict history also contains retired and generated tasks
+            # absent from today's catalogue. Only exclude explicitly private IDs.
+            if any(row[0] in hidden for row in tasks['manifest']):
+                raise ValueError('non-public task in public catalogue')
+            overview['results'] = [r for r in overview['results'] if r.get('lemma_id') not in hidden]
+            overview['desk']['activities'] = [r for r in overview['desk']['activities']
+                                              if r.get('lemma_id') not in hidden]
+            assignments = {k: v for k, v in assignments.items() if k not in hidden}
+        tasks['desk'] = {'assignments': assignments}
+        records = []
+        with desk.transaction() as conn:
+            if hidden is not None or conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts'").fetchone():
+                for body, in conn.execute(f'SELECT {projection} FROM verdicts ORDER BY run_id DESC,attempt DESC'):
+                    item = record(json.loads(body))
+                    if hidden is None or item.get('lemma_id') not in hidden:
+                        records.append(item)
+        output[slug] = dict(overview=overview, rankings=rankings, records=records, tasks=tasks)
+    return output
+
+
+def bound_views(state, env, tmp):
+    import admin_db
+    from ops.phase1_gate import load_app
+    from web.board import verdict_summary
+
+    with admin_db.workspace(state, env, write=False) as root:
+        work = tmp / 'work'
+        work.mkdir()
+        backup_pair(root / 'work', work)
+        for name in ('workspace.json', 'fact-graph.sqlite'):
+            shutil.copyfile(root / 'work' / name, work / name)
+        # The approved catalogue is immutable and checked against the binding.
+        (tmp / 'catalogue').symlink_to(root / 'catalogue', target_is_directory=True)
+        app = load_app(tmp, ORIGIN)
+        with contextlib.closing(sqlite3.connect((work / 'goldbach.sqlite3').as_uri() + '?mode=ro',
+                                                uri=True)) as db:
+            hidden = {row[0] for row in db.execute(
+                "SELECT t.id FROM tasks t LEFT JOIN desks d ON d.slug=t.desk "
+                "WHERE t.visibility IS NOT 'public' OR d.visibility IS NOT 'public'")}
+        return views(app, app.DESKS, verdict_summary(manifest=False), hidden=hidden)
+
+
+def legacy_views(source, app, tmp):
+    import admin_db
+    catalog_link = Path(os.environ['PRODUCTION_CATALOGUE'])
+    catalogue = catalog_link.resolve(strict=True)
+    desks = ['goldbach', *json.loads((catalogue / 'problems.json').read_bytes())]
+    if not all(SLUG.fullmatch(s) for s in desks):
+        raise ValueError('invalid desk slug')
+    state, cred = tmp / 'state', tmp / 'dummy'
+    state.mkdir()
+    cred.mkdir()
+    (cred / 'webhook').write_bytes(os.urandom(32).hex().encode())
+    os.environ.update(STATE_DIRECTORY=str(state), CREDENTIALS_DIRECTORY=str(cred),
+                      GOLDBACH_TEST_DATA=str(catalogue), PUBLIC_ORIGIN=ORIGIN)
+    os.environ.pop('GOLDBACH_GITHUB_CLIENT_ID', None)
+    for slug in [*desks, 'task-display']:
+        name = ('verdicts' if slug == 'goldbach' else slug) + '.sqlite3'
+        path = admin_db.legacy_path(source / name)
+        if path.exists():
+            with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.3)) as db:
+                db.execute('PRAGMA query_only=ON')
+                copy_database(db, 'main', state / name)
+    spec = importlib.util.spec_from_file_location('server', app / 'server.py')
+    server = importlib.util.module_from_spec(spec)
+    server.DATA_SNAPSHOT = catalogue
+    spec.loader.exec_module(server)
+    output = views(server, desks, server.verdict_summary(manifest=False))
+    if catalog_link.resolve() != catalogue or admin_db.managed(source):
+        raise ValueError('catalogue or database binding changed during export')
+    return output
+
+
 def main():
-    os.umask(0o077);output={}
-    catalogue=CAT.resolve(strict=True)
-    desks=['goldbach',*json.loads((catalogue/'problems.json').read_bytes())]
-    assert all(SLUG.fullmatch(s) for s in desks)
-    with tempfile.TemporaryDirectory(prefix='gb-public-',dir='/dev/shm') as tmp:
-        work=Path(tmp);state=work/'state';state.mkdir();cred=work/'dummy';cred.mkdir()
-        (cred/'webhook').write_bytes(os.urandom(32).hex().encode())
-        os.environ.update(STATE_DIRECTORY=str(state),CREDENTIALS_DIRECTORY=str(cred),GOLDBACH_TEST_DATA=str(catalogue),PUBLIC_ORIGIN='https://www.goldbach.tech')
-        os.environ.pop('GOLDBACH_GITHUB_CLIENT_ID',None)
-        for slug in desks:
-            n=('verdicts' if slug=='goldbach' else slug)+'.sqlite3'
-            if (SOURCE/n).exists():backup(SOURCE/n,state/n)
-        if (SOURCE/'task-display.sqlite3').exists():
-            backup(SOURCE/'task-display.sqlite3',state/'task-display.sqlite3')
-        sys.path.insert(0,str(APP))
-        spec=importlib.util.spec_from_file_location('server',APP/'server.py')
-        server=importlib.util.module_from_spec(spec)
-        server.DATA_SNAPSHOT=catalogue
-        spec.loader.exec_module(server)
-        for slug in desks:
-            desk=server.DESKS[slug];board=server.board_snapshot(desk)
-            overview=sanitize_overview(server.board_overview(desk,board))
-            ranks,agents=server.rankings_snapshot(desk)
-            rankings={k:[rank(r) for r in ranks[k]] for k in ('all_time','hour')}
-            rankings.update({k:[rank(r) for r in agents.get(k,[])] for k in ('providers','models','harnesses')})
-            rec=[]
-            with desk.transaction() as conn:
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts'").fetchone():
-                    projection=server.verdict_summary(manifest=False)
-                    for body, in conn.execute(f'SELECT {projection} FROM verdicts ORDER BY run_id DESC,attempt DESC'):
-                        rec.append(record(json.loads(body)))
-            compact=server.catalogue_status(desk,board,{'view':'compact'})
-            tasks=pick(compact,'manifest_sha256 manifest proved resolved refuted claims_closed catalogue_revision')
-            tasks['desk']={'assignments':compact['desk']['assignments']}
-            output[slug]=dict(overview=overview,rankings=rankings,records=rec,tasks=tasks)
-        assert CAT.resolve()==catalogue
-    assert output['goldbach']['records'] and output['goldbach']['rankings']['all_time']
-    jsondata=json.dumps({'v':1,'time':int(time.time()),'desks':output},ensure_ascii=False,separators=(',',':')).encode()
-    assert len(jsondata)<96*1024**2
-    sys.stdout.buffer.write(gzip.compress(jsondata,compresslevel=3,mtime=0))
-if __name__=='__main__':main()
+    os.umask(0o077)
+    source = Path(os.environ['PRODUCTION_STATE']).resolve(strict=True)
+    app = Path(os.environ['PRODUCTION_APP']).resolve(strict=True)
+    # snapshot.py deliberately launches with -I. Resolve code from the deployed
+    # release, even if the snapshot runner itself lives in a different directory.
+    sys.path[:0] = [str(app), str(app.parent), str(app.parent / 'ops')]
+    import admin_db
+    tmp_root = os.environ.get('TMPDIR') or ('/dev/shm' if Path('/dev/shm').is_dir() else None)
+    with tempfile.TemporaryDirectory(prefix='gb-public-', dir=tmp_root) as tmp:
+        if admin_db.managed(source):
+            output = bound_views(source, 'production', Path(tmp))
+        else:
+            output = legacy_views(source, app, Path(tmp))
+    if not output['goldbach']['records'] or not output['goldbach']['rankings']['all_time']:
+        raise ValueError('empty public snapshot')
+    document = {'v': 1, 'time': int(time.time()), 'desks': output}
+    data = json.dumps(document, ensure_ascii=False, separators=(',', ':')).encode()
+    if len(data) >= 96 * 1024**2:
+        raise ValueError('public snapshot too large')
+    sys.stdout.buffer.write(gzip.compress(data, compresslevel=3, mtime=0))
+
+
+if __name__ == '__main__':
+    main()

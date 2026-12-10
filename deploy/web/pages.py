@@ -320,7 +320,8 @@ def directory_page(app, lang):
         for slug, data in {"goldbach": main, **app.PROBLEMS}.items()
         if slug not in hidden_desks
     )
-    if TWIN_PRIMES_SLUG not in app.PROBLEMS and TWIN_PRIMES_SLUG not in hidden_desks:
+    if (not getattr(app, "THREE_DB_DIR", None) and TWIN_PRIMES_SLUG not in app.PROBLEMS
+            and TWIN_PRIMES_SLUG not in hidden_desks):
         title, question, *_ = TWIN_PRIMES_COPY[lang]
         cards += (
             f'<a class="problem-card" href="{TWIN_PRIMES_SLUG}/?lang={lang}">'

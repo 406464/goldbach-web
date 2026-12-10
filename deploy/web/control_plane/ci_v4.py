@@ -376,7 +376,7 @@ class CiV4Dispatcher:
         self._thread = threading.Thread(target=self._run_loop, name="ci-v4-dispatcher", daemon=True)
         self._thread.start()
 
-    def stop(self, timeout: float = 2.0) -> None:
+    def stop(self, timeout: float | None = 2.0) -> None:
         self._stop.set()
         self._wake.set()
         if self._thread is not None and self._thread.is_alive():

@@ -195,6 +195,21 @@ class WorkerCountTests(GatewayTestCase):
 
 
 class ConcurrencyTests(GatewayTestCase):
+    def test_queued_request_uses_maintenance_handler_after_hold(self):
+        active, maintenance = Recorder(block=True), Recorder()
+        server = self.start_server(active.serve, max_workers=1, max_queued=1)
+        self.addCleanup(active.release)
+        # Accept both connections explicitly so the second is in the worker queue.
+        self.connect(server)
+        server.handle_request()
+        self.assertEqual(active.wait_for(lambda r: r.started == 1)[2], 1)
+        self.connect(server)
+        server.handle_request()
+        with patch.object(socket_server, "request_handler", return_value=maintenance.serve):
+            active.release()
+            self.assertEqual(maintenance.wait_for(lambda r: r.finished == 1)[3], 1)
+        self.assertEqual(active.state()[2:], (1, 1))
+
     def test_bounded_workers_queue_extra_requests_and_close_cleanly(self):
         recorder = Recorder(block=True)
         server = self.start_server(recorder.serve, max_workers=2)

@@ -15,8 +15,12 @@ import sqlite3
 import ssl
 import sys
 from threading import BoundedSemaphore, Event, Thread
+from types import SimpleNamespace
 import time
 from urllib.parse import parse_qs
+
+if __name__ == "__main__" and os.getenv("WEB_ENV") in ("production", "staging"):
+    raise SystemExit("Phase one requires ops/runtime.py, direct legacy startup is disabled")
 
 try:
     import resource as _resource
@@ -149,23 +153,33 @@ SITE_REVISION_FILE = ROOT / ".site-revision"
 SITE_REVISION = SITE_REVISION_FILE.read_text(encoding="ascii").strip() if SITE_REVISION_FILE.is_file() else None
 CREDS = Path(os.environ["CREDENTIALS_DIRECTORY"])
 SECRET = (CREDS / "webhook").read_bytes().strip()
-DB = Path(os.environ["STATE_DIRECTORY"]) / "verdicts.sqlite3"
+STATE_ROOT = Path(os.environ["STATE_DIRECTORY"])
+# Only the approved runtime injects an initialized, paired workspace.
+THREE_DB_DIR = globals().get("THREE_DB_DIR")
+DB = THREE_DB_DIR / "goldbach.sqlite3" if THREE_DB_DIR else STATE_ROOT / "verdicts.sqlite3"
 oauth_credential = CREDS / "zhihu-oauth"
 github_client_id = os.environ.get("GOLDBACH_GITHUB_CLIENT_ID")
-GITHUB_DEVICE = GithubDeviceAuth(DB.with_name("github-device.sqlite3"), github_client_id) if github_client_id else None
+GITHUB_DEVICE = GithubDeviceAuth(
+    DB if THREE_DB_DIR else DB.with_name("github-device.sqlite3"),
+    github_client_id, prepared=bool(THREE_DB_DIR),
+) if github_client_id else None
 ZHIHU = ZhihuOAuth(
-    DB.with_name("contributor-links.sqlite3"),
+    DB if THREE_DB_DIR else DB.with_name("contributor-links.sqlite3"),
     json.loads(oauth_credential.read_bytes()) if oauth_credential.is_file() else None,
-    github_device=GITHUB_DEVICE,
+    github_device=GITHUB_DEVICE, prepared=bool(THREE_DB_DIR),
 )
 CATALOGUE_ROOT = globals().get("DATA_SNAPSHOT", ROOT)
 RELEASE_SHA = (CATALOGUE_ROOT / "revision").read_text() if CATALOGUE_ROOT != ROOT else None
 
 catalogue_openings = lambda: _storage.catalogue_openings(CATALOGUE_ROOT, RELEASE_SHA)
 OPENINGS = catalogue_openings()
-GOLDBACH_CATALOGUE = json.loads((CATALOGUE_ROOT / "gaps.json").read_text(encoding="utf-8"))
 PROBLEM_FILE = CATALOGUE_ROOT / "problems.json"
-PROBLEMS = json.loads(PROBLEM_FILE.read_text(encoding="utf-8")) if PROBLEM_FILE.exists() else {}
+if THREE_DB_DIR:
+    GOLDBACH_CATALOGUE = MERGED_CATALOGUES["goldbach"]
+    PROBLEMS = {slug: doc for slug, doc in MERGED_CATALOGUES.items() if slug != "goldbach"}
+else:
+    GOLDBACH_CATALOGUE = json.loads((CATALOGUE_ROOT / "gaps.json").read_text(encoding="utf-8"))
+    PROBLEMS = json.loads(PROBLEM_FILE.read_text(encoding="utf-8")) if PROBLEM_FILE.exists() else {}
 DEPENDENCY_OVERLAY = globals().get("DEPENDENCY_OVERLAY_OVERRIDE")
 if DEPENDENCY_OVERLAY is None:
     DEPENDENCY_OVERLAY = _dep_overlay.load_dependency_overlay(CATALOGUE_ROOT)
@@ -173,27 +187,37 @@ GOLDBACH_CATALOGUE, PROBLEMS = _dep_overlay.apply_dependency_overlay(
     GOLDBACH_CATALOGUE, PROBLEMS, DEPENDENCY_OVERLAY
 )
 GAPS = GOLDBACH_CATALOGUE["gaps"]
-DESK = Desk(DB, GAPS, SECRET, OPENINGS)
+
+
+def _make_desk(slug, gaps):
+    if THREE_DB_DIR:
+        return Desk.from_three_db(THREE_DB_DIR, gaps, SECRET, slug=slug, openings=OPENINGS, sync_catalogue=True)
+    path = DB if slug == "goldbach" else DB.with_name(slug + ".sqlite3")
+    return Desk(path, gaps, SECRET, OPENINGS, slug=slug)
+
+
+DESK = _make_desk("goldbach", GAPS)
 PUBLIC_SITE = os.getenv("PUBLIC_ORIGIN", "http://localhost").rstrip("/") + "/"
 problem_ids = {gap["id"] for gap in GAPS}
 for slug, problem in PROBLEMS.items():
     if slug in {"goldbach", DB.stem} or not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", slug):
         raise ValueError(f"Invalid problem slug: {slug}")
     for gap in problem["gaps"]:
-        if gap["id"] in problem_ids or not gap["id"].startswith(f"L-{slug}-"):
+        if gap["id"] in problem_ids or (not THREE_DB_DIR and not gap["id"].startswith(f"L-{slug}-")):
             raise ValueError(f"Invalid or duplicate task: {gap['id']}")
         problem_ids.add(gap["id"])
 DESKS = {
     "goldbach": DESK,
     **{
-        slug: Desk(DB.with_name(slug + ".sqlite3"), problem["gaps"], SECRET, OPENINGS, slug=slug)
+        slug: _make_desk(slug, problem["gaps"])
         for slug, problem in PROBLEMS.items()
     },
 }
 GAP_DESKS = {gap_id: slug for slug, desk in DESKS.items() for gap_id in desk.gaps}
 
 CONTROL_PLANE = _control_plane.init_control_plane(
-    DB.parent,
+    STATE_ROOT,
+    three_db_dir=THREE_DB_DIR,
     desks=DESKS,
     public_origin=PUBLIC_SITE.rstrip("/"),
     catalogue_docs={"goldbach": GOLDBACH_CATALOGUE, **PROBLEMS},
@@ -211,7 +235,10 @@ def gap_desk(gap):
 
 
 PRESENCE = SitePresence(DESKS.values())
-PAGE_VIEWS_DB, IP_KEY_PATH, IP_KEY, LINK_CLICKS_DB = _storage.init_telemetry_stores(DB)
+PAGE_VIEWS_DB, IP_KEY_PATH, IP_KEY, LINK_CLICKS_DB = _storage.init_telemetry_stores(
+    DB, activity=THREE_DB_DIR / "activity.sqlite3" if THREE_DB_DIR else None,
+    key_path=STATE_ROOT / "ip-count.key",
+)
 record_link_click = lambda key, target=None: _storage.record_link_click(LINK_CLICKS_DB, key, target)
 read_link_clicks = lambda: _storage.read_link_clicks(LINK_CLICKS_DB, TRACK_KEYS)
 read_presence_counts = lambda visitor=None: _storage.read_presence_counts(PRESENCE, PAGE_VIEWS_DB, visitor)
@@ -228,16 +255,22 @@ def refresh_presence_counts():
 
 
 _PRESENCE_THREAD = Thread(target=refresh_presence_counts, name="presence-counts", daemon=True)
-_PRESENCE_THREAD.start()
-_LOGO_THREAD = sponsors.logo_publication.start(ZHIHU.db, sponsors.render_public_logo, _PRESENCE_STOP)
-_DONATIONS_THREAD = donations.start(ZHIHU.db, _PRESENCE_STOP)
+_LOGO_THREAD = _DONATIONS_THREAD = None
 ANALYTICS = globals().get('SHARED_ANALYTICS')
 if ANALYTICS is None:
     _ANALYTICS_DSN = os.getenv('GOLDBACH_ANALYTICS_DSN')
     _ANALYTICS_ROUTE = globals().get('ANALYTICS_ROUTE')
     ANALYTICS = _analytics.Analytics(_ANALYTICS_DSN, os.getenv('WEB_ENV'), active=(
         _analytics.ActiveSocket(*_ANALYTICS_ROUTE) if _ANALYTICS_DSN and _ANALYTICS_ROUTE else None))
-    ANALYTICS.start()
+
+
+def start_background_threads():
+    global _LOGO_THREAD, _DONATIONS_THREAD
+    _PRESENCE_THREAD.start()
+    _LOGO_THREAD = sponsors.logo_publication.start(ZHIHU.db, sponsors.render_public_logo, _PRESENCE_STOP)
+    _DONATIONS_THREAD = donations.start(ZHIHU.db, _PRESENCE_STOP)
+    if not globals().get('SHARED_ANALYTICS'):
+        ANALYTICS.start()
 
 
 def stop_background_threads(timeout=2.0, *, close_analytics=True):
@@ -277,19 +310,87 @@ def site_dock(lang, prefix, *, inline=False):
 
 
 # Encapsulated per-snapshot board cache & thin state-bound wrappers.
-BOARD_CACHE = _board.BoardCache()
-for _slug, _desk in DESKS.items():
-    _desk.external_resolved_fn = _board.external_resolved_for(BOARD_CACHE, DESKS, _desk)
-    _desk.external_refuted_fn = _board.external_refuted_for(BOARD_CACHE, DESKS, _desk)
-    _desk.external_pending_fn = (lambda s=_slug: CONTROL_PLANE.store.pending_v3_only_counts(s))
-    _desk.global_graph_fn = lambda: _board.global_graph_snapshot(BOARD_CACHE, DESKS)
-DETAIL_SLOTS = BOARD_CACHE.detail_slots
-STATUS_BUILD = BOARD_CACHE.status_build
-WEB_SNAPSHOTS = BOARD_CACHE.snapshots
-CLAIM_COUNTS_CACHE = BOARD_CACHE.claim_counts
-RANKINGS_SNAPSHOTS = BOARD_CACHE.rankings_snapshots
-TASK_ROUTE = _board.build_task_routes(DESKS, GAPS, PROBLEMS, GOLDBACH_CATALOGUE)
+def _publish_desks(desks, problems, routes):
+    # Swap collections, so requests already iterating the previous view can finish.
+    # A fresh cache also drops cross-desk graph edges, rankings and cached claims.
+    cache = _board.BoardCache()
+    for slug, desk in desks.items():
+        desk.external_resolved_fn = _board.external_resolved_for(cache, desks, desk)
+        desk.external_refuted_fn = _board.external_refuted_for(cache, desks, desk)
+        desk.external_pending_fn = lambda s=slug: CONTROL_PLANE.store.pending_v3_only_counts(s)
+        desk.global_graph_fn = lambda: _board.global_graph_snapshot(cache, desks)
+    globals().update(
+        DESKS=desks, PROBLEMS=problems, TASK_ROUTE=routes,
+        GAP_DESKS={gid: slug for slug, desk in desks.items() for gid in desk.gaps},
+        BOARD_CACHE=cache, DETAIL_SLOTS=cache.detail_slots, STATUS_BUILD=cache.status_build,
+        WEB_SNAPSHOTS=cache.snapshots, CLAIM_COUNTS_CACHE=cache.claim_counts,
+        RANKINGS_SNAPSHOTS=cache.rankings_snapshots,
+    )
+    with PRESENCE.agent_lock:
+        PRESENCE.desks = tuple(desks.values())
+        PRESENCE.refresh_at = 0
+
+
+def _seed_projection():
+    """Restore hidden seed rows from the approved catalogue, including route and order."""
+    docs = DESK_CATALOGUE(CONTROL_PLANE.store._conn, "goldbach")
+    gold, problems = _dep_overlay.apply_dependency_overlay(docs.pop("goldbach"), docs, DEPENDENCY_OVERLAY)
+    rows = {slug: {gap["id"]: gap for gap in doc["gaps"]} for slug, doc in {"goldbach": gold, **problems}.items()}
+    desks = {slug: SimpleNamespace(gaps=gaps) for slug, gaps in rows.items()}
+    return rows, _board.build_task_routes(desks, gold["gaps"], problems, gold)
+
+
+def _stage_desk_visibility(slug, visibility):
+    desks = dict(DESKS)
+    problems = dict(PROBLEMS)
+    routes = dict(TASK_ROUTE)
+    if visibility == "public":
+        try:
+            if not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", slug) or slug == DB.stem:
+                raise ValueError("invalid desk slug")
+            # Use the same pinned catalogue and overlay as cold startup. This is a
+            # read-only preflight; failed promotion must not create legacy files.
+            docs = DESK_CATALOGUE(CONTROL_PLANE.store._conn, slug)
+            _, enriched = _dep_overlay.apply_dependency_overlay({}, {slug: docs[slug]}, DEPENDENCY_OVERLAY)
+            doc = enriched[slug]
+            fields = ["title", "question", "summary"]
+            if doc.get("materials"):
+                fields.append("background")
+            if not isinstance(doc["formula"], str) or not all(
+                isinstance(doc[field][lang], str) for field in fields for lang in ("zh", "en")
+            ) or not all(isinstance(item[field], str) for item in doc.get("materials", [])
+                         for field in ("zh", "en", "url")):
+                raise ValueError("invalid problem page")
+            candidate = Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
+            if candidate.gaps.keys() & GAP_DESKS.keys():
+                raise ValueError("duplicate public task")
+            problems[slug] = doc
+            desks[slug] = candidate
+            problems = {key: problems[key] for key in docs if key != "goldbach"}
+            desks = {key: desks[key] for key in docs}
+            for lang in ("zh", "en"):
+                for key, _, _, tasks, _ in _board.desk_routes(
+                    slug, lang, desks=desks, gaps=GAPS, problems=problems, goldbach_catalogue=GOLDBACH_CATALOGUE,
+                ):
+                    routes.update(dict.fromkeys(tasks, key))
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+            raise _control_plane.StoreError(
+                "catalogue_unavailable", "desk requires a matching approved problem catalogue", status=409,
+            ) from error
+    else:
+        if slug not in desks:
+            return None
+        for tid in desks.pop(slug).gaps:
+            routes.pop(tid, None)
+        problems.pop(slug, None)
+    return lambda: _publish_desks(desks, problems, routes)
+
+
+_publish_desks(DESKS, PROBLEMS, _board.build_task_routes(DESKS, GAPS, PROBLEMS, GOLDBACH_CATALOGUE))
 CONTROL_PLANE.hydrate_dynamic_tasks()
+if THREE_DB_DIR:
+    CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
+
 
 attach_zhihu_profiles = lambda rows: _share.attach_zhihu_profiles(ZHIHU, rows)
 rankings_snapshot = lambda desk: _share.rankings_snapshot(BOARD_CACHE, desk)
@@ -499,6 +600,11 @@ class Handler(
         return self.reply(200, body, content_type, encoding=encoding, cache=cache, etag=etag, vary=vary)
 
     def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
+        # Keep ETag revalidation without allowing a cached public page to outlive a hide.
+        if THREE_DB_DIR and self.path.partition("?")[0].rsplit("/", 1)[-1] in {
+            "overview", "task", "tasks", "task-page", "task-search", "catalogue-status", "record-manifest",
+        }:
+            cache = "public, no-cache"
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
         if compress:
@@ -614,6 +720,10 @@ class Server(ThreadingHTTPServer):
         if isinstance(exc, (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError, TimeoutError)):
             return
         super().handle_error(request, client_address)
+
+
+if not THREE_DB_DIR:
+    start_background_threads()
 
 
 if __name__ == "__main__":

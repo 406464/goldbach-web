@@ -92,10 +92,11 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             public_origin="https://www.goldbach.tech",
             cli_path=Path(self.tmp.name) / "gb.py",
             app_view=self.app,
+            start_ci_v4_dispatcher=False,
         )
 
     def tearDown(self):
-        self.store.close()
+        self.router.close()
         self.tmp.cleanup()
 
     def _call(self, method: str, path: str, body: dict | None = None, token: str = "") -> tuple[int, dict]:
@@ -418,7 +419,8 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             BOARD_CACHE=None,
         )
         bridge.seed_tasks_from_desks(self.store, app2.DESKS)
-        router2 = ControlPlane(self.store, public_origin="https://www.goldbach.tech", cli_path=Path(self.tmp.name) / "gb.py", app_view=app2)
+        router2 = ControlPlane(self.store, public_origin="https://www.goldbach.tech",
+                               cli_path=Path(self.tmp.name) / "gb.py", app_view=app2, start_ci_v4_dispatcher=False)
 
         def call2(method, path, body, tok):
             h = _FakeHandler(method, path, body=body, token=tok)

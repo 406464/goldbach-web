@@ -1738,6 +1738,9 @@ def invalidate_catalogue_cache(db_file: str | None = None):
 
 
 def _cached_cut_tasks(conn):
+    if getattr(conn, "desk_slug", None):
+        # All desks share a filename. Do not reuse another desk's catalogue.
+        return {key: cut_descriptor(data) for key, data in conn.ordered_cut_tasks()}
     try:
         db_row = conn.execute("PRAGMA database_list").fetchone()
         db_file = str(db_row[2] or "") if db_row else ""
@@ -1778,6 +1781,8 @@ def validate_children(children):
 
 def register(conn, parent, lease, children, gaps, slug, refuted, proved, descriptions=None):
     validate_children(children)
+    if getattr(conn, "desk_slug", slug) != slug:
+        raise ValueError("Cut belongs to a different desk")
     run = lease["run_id"]
     if conn.execute("SELECT 1 FROM reductions WHERE run=?", (run,)).fetchone():
         return
@@ -1864,6 +1869,8 @@ def register(conn, parent, lease, children, gaps, slug, refuted, proved, descrip
             conn.execute("INSERT INTO goldbach_task_openings VALUES (?,?)", (task["id"], lease["finished_at"]))
             conn.execute("INSERT INTO cut_tasks VALUES (?,?)",
                          (task["id"], json.dumps(task, ensure_ascii=False)))
+            if getattr(conn, "desk_slug", None):
+                conn.bind_cut(task["id"], digest(task["statement"]))
         conn.execute("INSERT INTO cut_premises VALUES (?,?,?)", (run, pos, task["id"]))
 
 

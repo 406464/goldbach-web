@@ -75,6 +75,57 @@ class RewardsMixin:
                 )
         return 200, {"stored": True}
 
+    @staticmethod
+    def _settle_pool(conn, pool, now):
+        pool_id, points = pool["id"], pool["points"]
+        cutoff = pool["intake_closes_at"] if pool["intake_closes_at"] is not None else pool["closes_at"]
+        # A second acceptance by the opener's UID may be its earliest receipt.
+        # Verify the opener independently of which submission represents that UID.
+        representatives = {}
+        found_opener = False
+        for receipt, uid, received in conn.execute(
+            """SELECT receipt_id, github_uid, received_at FROM goldbach_leases
+               WHERE reward_pool_id=? AND verdict='ACCEPTED'
+                 AND (received_at<? OR receipt_id=? OR received_at IS NULL)
+               ORDER BY received_at, receipt_id""",
+            (pool_id, cutoff, pool["opener"]),
+        ):
+            if not receipt or not positive_id(uid) or not positive_id(received):
+                raise ValueError("invalid accepted reward receipt")
+            found_opener |= receipt == pool["opener"]
+            representatives.setdefault(uid, receipt)
+        if not found_opener or not positive_id(points):
+            raise ValueError("missing accepted opener or invalid locked points")
+
+        count = len(representatives)
+        conn.executemany(
+            """INSERT INTO reward_shares(pool_id,github_uid,submission,numerator,denominator)
+               VALUES (?,?,?,?,?)""",
+            [(pool_id, uid, receipt, points, count) for uid, receipt in representatives.items()],
+        )
+        updated = conn.execute(
+            "UPDATE reward_pools SET finalized_at=? WHERE id=? AND finalized_at IS NULL", (now, pool_id)
+        )
+        if updated.rowcount != 1:
+            raise ValueError("reward pool was not finalized exactly once")
+
+        # A pool FK alone cannot detect a receipt from another user or pool.
+        # Checking every exact fraction against the distinct UID count guarantees
+        # their total equals the locked points, without floating-point rounding.
+        shares = conn.execute(
+            """SELECT s.github_uid, s.submission, s.numerator, s.denominator,
+                      l.github_uid, l.reward_pool_id, l.verdict
+               FROM reward_shares s LEFT JOIN goldbach_leases l ON l.receipt_id=s.submission
+               WHERE s.pool_id=?""",
+            (pool_id,),
+        ).fetchall()
+        if len(shares) != count or any(
+            representatives.get(uid) != submission or (num, den) != (points, count)
+            or (actor, linked_pool, verdict) != (uid, pool_id, "ACCEPTED")
+            for uid, submission, num, den, actor, linked_pool, verdict in shares
+        ):
+            raise ValueError("reward shares do not match accepted representatives")
+
     def finalize_rewards(self, through, now):
         # CI has delivered every receipt with received_at < through.
         finalized = 0
@@ -91,20 +142,7 @@ class RewardsMixin:
             for pool in due:
                 conn.execute("SAVEPOINT finalize_pool")
                 try:
-                    conn.execute(
-                        """WITH representatives AS (
-                            SELECT receipt_id, github_uid, ROW_NUMBER() OVER (
-                                PARTITION BY github_uid ORDER BY received_at,receipt_id) AS position
-                            FROM goldbach_leases WHERE reward_pool_id=? AND (received_at<? OR receipt_id=?)
-                              AND verdict='ACCEPTED' AND github_uid IS NOT NULL
-                        ) INSERT INTO reward_shares(pool_id,github_uid,submission,numerator,denominator)
-                            SELECT ?,github_uid,receipt_id,?,COUNT(*) OVER () FROM representatives WHERE position=1
-                        """,
-                        (pool["id"], pool["intake_closes_at"] or pool["closes_at"], pool["opener"], pool["id"], pool["points"]),
-                    )
-                    if not conn.execute("SELECT changes()").fetchone()[0]:
-                        raise ValueError(f"reward pool {pool['id']} ({pool['target']}) has no accepted opener")
-                    conn.execute("UPDATE reward_pools SET finalized_at=? WHERE id=?", (now, pool["id"]))
+                    self._settle_pool(conn, pool, now)
                 except (ValueError, sqlite3.IntegrityError) as exc:
                     conn.execute("ROLLBACK TO finalize_pool")
                     conn.execute("RELEASE finalize_pool")

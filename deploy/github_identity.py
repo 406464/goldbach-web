@@ -6,6 +6,10 @@ import logging
 import re
 import secrets
 import sqlite3
+if __package__:
+    from .web.three_db_guard import connect_service
+else:
+    from web.three_db_guard import connect_service
 import time
 import urllib.error
 import urllib.request
@@ -30,9 +34,10 @@ def _device_lock(path):
 
 
 def _open_device_db(path):
-    db = sqlite3.connect(path, timeout=30)
+    db = connect_service(path, timeout=30)
     db.execute("PRAGMA busy_timeout=30000")
-    db.execute("PRAGMA synchronous=NORMAL")
+    if Path(path).name != "goldbach.sqlite3":
+        db.execute("PRAGMA synchronous=NORMAL")
     return db
 
 PROOF_FILENAME = "goldbach-identity.txt"
@@ -117,11 +122,13 @@ def github_json(url, *, form=None, token=None, attempts=3, timeout=10):
 class GithubDeviceAuth:
     """Exchange site-issued device codes and retain only the verified GitHub identity."""
 
-    def __init__(self, path, client_id):
+    def __init__(self, path, client_id, *, prepared=False):
         if not re.fullmatch(r"[A-Za-z0-9]{10,64}", client_id):
             raise ValueError("invalid_github_client_id")
         self.path = path
         self.client_id = client_id
+        if prepared:
+            return
         with _device_lock(path), closing(_open_device_db(path)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""

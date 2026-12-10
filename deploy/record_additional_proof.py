@@ -3,14 +3,16 @@
 
 import argparse
 import json
-import os
 import re
 import sqlite3
 import time
-from contextlib import closing
-from pathlib import Path
 
-from desk import canonical_handle
+if __package__:
+    from . import admin_db
+    from .desk import canonical_handle
+else:
+    import admin_db
+    from desk import canonical_handle
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -18,7 +20,7 @@ ARCHIVE_PATH = re.compile(r"^lean/Archive/[A-Za-z0-9_./-]+\.lean$")
 
 
 def open_verdicts(db_path):
-    conn = sqlite3.connect(Path(db_path), timeout=15)
+    conn = sqlite3.connect(admin_db.legacy_path(db_path), timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript("""
@@ -47,12 +49,7 @@ def open_verdicts(db_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--db",
-        default=str(Path(os.environ["STATE_DIRECTORY"]) / "verdicts.sqlite3") if "STATE_DIRECTORY" in os.environ else None,
-        required="STATE_DIRECTORY" not in os.environ,
-        help="path to the desk SQLite database",
-    )
+    admin_db.options(parser)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--list", action="store_true", help="list all recorded additional proofs")
     group.add_argument("--record", action="store_true", help="record an auditable re-verified additional proof")
@@ -72,7 +69,7 @@ def main():
     args = parser.parse_args()
 
     now = int(time.time())
-    with closing(open_verdicts(args.db)) as conn:
+    with admin_db.connection(args, parser, open_verdicts) as conn:
         if args.list:
             rows = [dict(r) for r in conn.execute("SELECT * FROM additional_proofs ORDER BY id DESC")]
             print(json.dumps({"additional_proofs": rows}, ensure_ascii=False, indent=2))
@@ -81,7 +78,7 @@ def main():
         if args.revoke:
             if args.id is None and args.run_id is None:
                 parser.error("--revoke requires --id or --run-id")
-            with conn:
+            with admin_db.mutation(conn):
                 if args.id is not None:
                     removed = conn.execute("DELETE FROM additional_proofs WHERE id = ?", (args.id,)).rowcount
                 else:
@@ -113,6 +110,8 @@ def main():
                 parser.error(f"--handle {handle} does not match lease handle {lease['handle']}")
             if uid is None and lease["github_uid"] is not None:
                 uid = int(lease["github_uid"])
+            elif args.environment and lease["github_uid"] is not None and uid != lease["github_uid"]:
+                parser.error("--uid 与所选研究桌的原记录不一致")
             if gap is None:
                 gap = lease["gap"]
             elif gap != lease["gap"]:
@@ -145,7 +144,7 @@ def main():
         counts_as_proof = 0 if args.no_count else 1
 
         try:
-            with conn:
+            with admin_db.mutation(conn):
                 cur = conn.execute(
                     """
                     INSERT INTO additional_proofs (
@@ -162,7 +161,7 @@ def main():
                 )
             print(json.dumps({
                 "recorded": True,
-                "id": cur.lastrowid,
+                "id": admin_db.assigned_id(conn, cur, "additional_proofs"),
                 "gap": gap,
                 "handle": handle,
                 "github_uid": uid,
@@ -177,11 +176,17 @@ def main():
                 "created_at": now,
             }, ensure_ascii=False))
         except sqlite3.IntegrityError:
-            existing = dict(
-                conn.execute("SELECT * FROM additional_proofs WHERE original_run_id = ?", (args.run_id,)).fetchone()
-            )
+            existing = conn.execute(
+                "SELECT * FROM additional_proofs WHERE original_run_id = ?", (args.run_id,)
+            ).fetchone()
+            if existing is None:
+                raise
+            existing = dict(existing)
             print(json.dumps({"recorded": False, "duplicate": True, "existing": existing}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise SystemExit(str(exc)) from exc

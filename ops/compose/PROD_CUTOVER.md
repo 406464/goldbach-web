@@ -1,5 +1,7 @@
 # Production Dual-Slot Cutover & 0.1s Rollback Runbook (`47.108.30.3`)
 
+> **Three-database cutover.** The slot and legacy rollback commands below only change code or routing. Once a writable three-database set is bound, stop automatic releases, drain writers with the [maintenance procedure](../../docs/phase1-maintenance.md) and [verify a full checkpoint](../../docs/phase1-recovery.md). Never switch directly to a legacy slot, legacy service or a pre-cutover snapshot. Confirm code and data compatibility before re-opening.
+
 ## Architecture
 - **Pre-warmed isolated directory**: `/opt/goldbach-web-compose/` (completely separate from legacy `/opt/goldbach-web/`).
 - **Image**: `goldbach-prod:runtime` (built from `Goldbach-Proofs/goldbach-web` `main`, `mem_limit: 1024m`, `read_only: true`, `network_mode: host` for loopback proxy `127.0.0.1:7890` to `github.com` OAuth while binding zero TCP ports — inbound enters solely via the bind-mounted Unix socket).

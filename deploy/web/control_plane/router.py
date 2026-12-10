@@ -384,13 +384,13 @@ class ControlPlane:
     def hydrate_dynamic_tasks(self) -> int:
         if self.app_view is None:
             return 0
-        return bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store)
+        count = bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store)
+        bridge.recover_bound_jobs(self.app_view, self.store)
+        return count
 
     def close(self) -> None:
-        try:
-            self.ci_v4_dispatcher.stop()
-        except Exception:
-            pass
+        # Drain any running dispatch before allowing maintenance to copy the database.
+        self.ci_v4_dispatcher.stop(timeout=None)
         self.store.close()
 
     @staticmethod
@@ -445,6 +445,10 @@ class ControlPlane:
         def optional_auth() -> dict[str, Any] | None:
             return self.store.try_authenticate_token(self._bearer_token(handler))
 
+        def task_access() -> dict[str, bool]:
+            scopes = set((optional_auth() or {}).get("scopes", ()))
+            return {"can_view_reserve": bool(scopes & {"admin", "publish"}), "can_view_deleted": "admin" in scopes}
+
         try:
             if method in ("GET", "HEAD"):
                 if path in ("/downloads/gb.py", "/downloads/goldbach-cli/gb.py"):
@@ -454,7 +458,7 @@ class ControlPlane:
                     self._send_json(handler, 200, policy.export_policy_document(self.store.verified_imports_sha256()))
                     return
                 if path == "/api/v1/overview":
-                    self._send_json(handler, 200, self.store.overview())
+                    self._send_json(handler, 200, self.store.overview(public_only=True))
                     return
                 if path == "/api/v1/whoami":
                     self._send_json(handler, 200, require_auth())
@@ -497,9 +501,8 @@ class ControlPlane:
                     self._send_json(handler, 200, {"routes": routes})
                     return
                 if path == "/api/v1/tasks":
-                    viewer = optional_auth()
-                    scopes = set(viewer.get("scopes", ())) if viewer else set()
-                    can_view_reserve = ("admin" in scopes) or ("publish" in scopes)
+                    access = task_access()
+                    can_view_reserve = access["can_view_reserve"]
                     req_vis = (q1("visibility", "public") or "public").strip().lower()
                     if req_vis != "public" and not can_view_reserve:
                         raise StoreError("forbidden", "viewing reserve-pool tasks requires publish or admin scope", status=403)
@@ -509,7 +512,7 @@ class ControlPlane:
                         ready_only=q1("ready_only") in ("1", "true", "yes"),
                         query=q1("q") or None,
                         visibility=req_vis if can_view_reserve else "public",
-                        can_view_reserve=can_view_reserve,
+                        **access,
                         limit=int(q1("limit", "50")),
                         offset=int(q1("offset", "0")),
                     )
@@ -517,13 +520,11 @@ class ControlPlane:
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:
-                    viewer = optional_auth()
-                    scopes = set(viewer.get("scopes", ())) if viewer else set()
-                    can_view_reserve = ("admin" in scopes) or ("publish" in scopes)
-                    self._send_json(handler, 200, self.store.get_task(m.group(1), can_view_reserve=can_view_reserve))
+                    self._send_json(handler, 200, self.store.get_task(m.group(1), **task_access()))
                     return
                 if path == "/api/v1/submissions":
                     subs = self.store.list_submissions(
+                        public_only="admin" not in (optional_auth() or {}).get("scopes", ()),
                         handle=q1("handle") or None,
                         task_id=q1("task_id") or None,
                         limit=int(q1("limit", "30")),
@@ -581,7 +582,9 @@ class ControlPlane:
                     kind = str(body.get("kind", "prove")).strip().lower()
                     if not task_id:
                         raise StoreError("missing_task_id", "task_id is required")
-                    self._send_json(handler, 200, self.store.prepare_task_target(task_id, kind=kind))
+                    self._send_json(handler, 200, self.store.prepare_task_target(
+                        task_id, kind=kind, **task_access(),
+                    ))
                     return
 
                 if path == "/api/v1/tasks":
@@ -793,8 +796,9 @@ class ControlPlane:
                     meta, files = _parse_submission_payload(handler.headers.get("Content-Type", ""), raw_body, qs)
                     sub_task_id = str(meta.get("task_id", "")).strip()
                     sub_desk = self.store.get_task_desk(sub_task_id)
-                    if sub_desk:
-                        self._enforce_assembly_lock(sub_desk, sub_task_id)
+                    if not sub_desk:
+                        raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)
+                    self._enforce_assembly_lock(sub_desk, sub_task_id)
                     res = self.store.create_submission(
                         task_id=sub_task_id,
                         kind=str(meta.get("kind", "prove")).strip().lower(),
@@ -855,6 +859,8 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_event(body)
+                    if res.get("duplicate") or res.get("ignored"):
+                        bridge.recover_bound_jobs(self.app_view, self.store)
                     if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
                         if res.get("verdict") in ("accepted", "rejected", "error"):
                             self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
@@ -891,7 +897,8 @@ class ControlPlane:
                     res = self.store.apply_ci_v4_archived(body)
                     entries = res.get("entries") or []
                     if self.app_view is not None and entries and not res.get("duplicate"):
-                        bridge.sync_archived_to_desk(self.app_view, self.store, entries)
+                        if self.store.three_db_lifecycle is None:
+                            bridge.sync_archived_to_desk(self.app_view, self.store, entries)
                         queued_asms = bridge.enqueue_ready_legacy_assemblies(self.app_view, self.store)
                         if queued_asms:
                             self.ci_v4_dispatcher.wake()
@@ -957,19 +964,20 @@ class ControlPlane:
                             reason=str(body.get("reason", "")),
                         )
                     else:
-                        existing = [d for d in self.store.list_desks(include_hidden=True) if d["slug"] == m.group(1)]
-                        if not existing:
-                            raise StoreError("unknown_desk", f"unknown desk: {m.group(1)!r}", status=404)
-                        cur = existing[0]
-                        res = self.store.upsert_desk(
-                            m.group(1),
-                            title_zh=str(body.get("title_zh", cur["title_zh"])),
-                            title_en=str(body.get("title_en", cur["title_en"])),
-                            desc_zh=str(body.get("description_zh", cur["description_zh"])),
-                            desc_en=str(body.get("description_en", cur["description_en"])),
-                            visibility=str(cur.get("visibility", "public")),
-                            actor_handle=actor["handle"],
-                        )
+                        with self.store._lock:
+                            existing = [d for d in self.store.list_desks(include_hidden=True) if d["slug"] == m.group(1)]
+                            if not existing:
+                                raise StoreError("unknown_desk", f"unknown desk: {m.group(1)!r}", status=404)
+                            cur = existing[0]
+                            res = self.store.upsert_desk(
+                                m.group(1),
+                                title_zh=str(body.get("title_zh", cur["title_zh"])),
+                                title_en=str(body.get("title_en", cur["title_en"])),
+                                desc_zh=str(body.get("description_zh", cur["description_zh"])),
+                                desc_en=str(body.get("description_en", cur["description_en"])),
+                                visibility=str(cur.get("visibility", "public")),
+                                actor_handle=actor["handle"],
+                            )
                     if self.app_view is not None:
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
                         bridge.invalidate_desk_views(self.app_view, {m.group(1)})
@@ -1170,7 +1178,8 @@ class ControlPlane:
             desk_submission_id=desk_sub_id,
             compile_profile=str(ticket.get("compile_profile") or ""),
         )
-        if desk_obj is not None and desk_sub_id and has_desk_lease:
+        if (desk_obj is not None and desk_sub_id and has_desk_lease
+                and self.store.three_db_lifecycle is None):
             with desk_obj.transaction(write=True) as dconn:
                 dconn.execute(
                     "UPDATE goldbach_leases SET received_at = COALESCE(received_at, ?), "

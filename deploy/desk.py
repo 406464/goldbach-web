@@ -21,7 +21,7 @@ import time
 
 if __package__:
     from . import github_identity, reductions
-    from .web.desk import auth_recover as _auth_recover
+    from .web.desk import auth_recover as _auth_recover, three_db as _three_db
     from .web.desk import claim as _claim
     from .web.desk import display as _display
     from .web.desk import models as _models
@@ -35,7 +35,7 @@ if __package__:
 else:
     import github_identity
     import reductions
-    from web.desk import auth_recover as _auth_recover
+    from web.desk import auth_recover as _auth_recover, three_db as _three_db
     from web.desk import claim as _claim
     from web.desk import display as _display
     from web.desk import models as _models
@@ -146,7 +146,26 @@ class Desk(
 ):
     _DESK_MOD = _DESK_MOD
 
-    def __init__(self, db_path, gaps, secret, openings=None, *, slug="goldbach", upload_url=None):
+    @classmethod
+    def from_three_db(cls, directory, gaps, secret, *, slug="goldbach", upload_url=None,
+                      openings=None, sync_catalogue=False):
+        """Bind this desk to a verified workspace. Read-only callers skip catalogue updates."""
+        if __package__:
+            from .web.desk.three_db_lifecycle import Lifecycle
+        else:
+            from web.desk.three_db_lifecycle import Lifecycle
+        lifecycle = Lifecycle(directory)
+        return cls(lifecycle.core_path, gaps, secret, openings, slug=slug, upload_url=upload_url,
+                   _lifecycle=lifecycle, _sync_catalogue=sync_catalogue)
+
+    def __init__(self, db_path, gaps, secret, openings=None, *, slug="goldbach", upload_url=None,
+                 _lifecycle=None, _sync_catalogue=False):
+        if _lifecycle is None:
+            if __package__:
+                from .web.three_db_guard import reject_three_db_target
+            else:
+                from web.three_db_guard import reject_three_db_target
+            reject_three_db_target(db_path)
         self.slug = slug
         self.db_path = db_path
         self.upload_url = upload_url or os.environ.get("GOLDBACH_UPLOAD_URL", DEFAULT_UPLOAD_URL)
@@ -170,6 +189,14 @@ class Desk(
         self.external_refuted_fn = None
         self.external_pending_fn = None
         self.global_graph_fn = None
+        self.three_db_lifecycle = _lifecycle
+        if _lifecycle is not None:
+            self.display_db = _lifecycle.activity_path
+            self.moderation_db = _lifecycle.core_path
+            self.openings, self.refutation_targets = _three_db.catalogue_bindings(
+                self, openings, sync=_sync_catalogue,
+            )
+            return
         self.display_db = Path(db_path).with_name("task-display.sqlite3")
         _schema.init_display_db(self.display_db)
         self.moderation_db = Path(db_path).with_name("actor-moderation.sqlite3")
@@ -220,6 +247,10 @@ class Desk(
 
     @contextmanager
     def transaction(self, write=False):
+        if self.three_db_lifecycle is not None:
+            with _three_db.transaction(self.three_db_lifecycle, self.slug, write=write) as conn:
+                yield conn
+            return
         lock = _schema.db_write_lock(self.db_path) if write else nullcontext()
         with lock, closing(sqlite3.connect(self.db_path, timeout=30)) as conn, conn:
             conn.row_factory = sqlite3.Row
@@ -230,6 +261,11 @@ class Desk(
     @contextmanager
     def moderation_tx(self, write=False):
         lock = _schema.db_write_lock(self.moderation_db) if write else nullcontext()
+        lifecycle = self.three_db_lifecycle
+        if lifecycle is not None:
+            with lock, lifecycle._db(lifecycle.core_path, "moderation" if write else None) as conn:
+                yield conn
+            return
         with lock, closing(sqlite3.connect(self.moderation_db, timeout=30)) as conn, conn:
             conn.row_factory = sqlite3.Row
             _schema.configure_connection(conn, timeout_ms=30000, write=write)
@@ -265,7 +301,8 @@ class Desk(
         if path == "/api/desk/submit-direct":
             return self.submit_direct(body, headers.get("Authorization", ""), headers.get("X-Goldbach-Auth"), client_ip, now)
         if path in {"/api/desk/display-register", "/api/desk/display-renew", "/api/desk/display-switch"}:
-            return self.display_lease(path.rsplit("-", 1)[1], body, headers.get("X-Goldbach-Auth"), now)
+            return self.display_lease(path.rsplit("-", 1)[1], body, headers.get("X-Goldbach-Auth"), now,
+                                      realtime=True)
         if path == "/api/desk/auth-challenge":
             return self.auth_challenge(body, client_ip, now)
         if path == "/api/desk/auth-verify":

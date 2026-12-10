@@ -8,6 +8,10 @@ import os
 import re
 import secrets
 import sqlite3
+if __package__:
+    from .web.three_db_guard import connect_service
+else:
+    from web.three_db_guard import connect_service
 import time
 from contextlib import closing
 from html import escape
@@ -111,16 +115,22 @@ def redirect(url, cookie=None, *, max_age=OAUTH_LIFETIME):
 
 class ZhihuOAuth:
     def _connect(self, *, timeout=15, write=False):
-        db = sqlite3.connect(self.db, timeout=timeout)
+        db = connect_service(self.db, timeout=timeout)
         db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-        if write:
+        if write and not self.prepared:
             db.execute("PRAGMA synchronous=NORMAL")
         return db
 
-    def __init__(self, db_path, config, *, github_device=None):
+    def __init__(self, db_path, config, *, github_device=None, prepared=False):
         self.db = db_path
+        self.prepared = prepared
         self.github_device = github_device
         self.config = {k: config[k] for k in ("app_id", "app_key")} if config else None
+        if prepared:
+            if os.getenv("WEB_ENV") == "staging":
+                with closing(self._connect(write=True)) as db, db:
+                    sponsors.logo_publication.setup_mirrored_cdn(db)
+            return
         with closing(self._connect(timeout=30, write=True)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
