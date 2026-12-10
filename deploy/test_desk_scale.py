@@ -498,22 +498,18 @@ class DeskScaleTest(DeskServerTestCase):
         path = f"/problems/{slug}"
         total = len(problem["gaps"])
         directory = self.request("/problems/?lang=en", text=True)
-        self.assertIn(f"Lean verified 0/{total} · {total} available", directory)
+        self.assertNotIn("Lean verified", directory)
         claim = self.request(path + "/api/desk/claim", {"handle": "reader", "gap": problem["gaps"][0]["id"]},
                              ip="192.0.2.11", expected=201)
         gap = next(g for g in self.request(path + "/fixture-status")["gaps"] if g["id"] == claim["gap"]["id"])
         self.assertEqual(claim["route_id"], gap["route_id"])
-        self.assertIn(f"Lean verified 0/{total} · {total} available",
-                      self.request("/problems/?lang=en", text=True))
-        self.assertIn(f"Lean 已核验 0/{total} · {total} 条可领取",
-                      self.request("/problems/?lang=zh", text=True))
+        # The directory cards are static: no live progress, so no board snapshot is built for them.
+        self.assertNotIn("Lean verified", self.request("/problems/?lang=en", text=True))
+        self.assertNotIn("Lean 已核验", self.request("/problems/?lang=zh", text=True))
         for lang, suffix in (("en", ""), ("zh", "-zh")):
             gap = problem["gaps"][0]["id"]
-            title = next((stage[lang][0] for stage in problem["roadmap"]
-                          if any(task["id"] == gap for task in stage["tasks"])),
-                         "未分路线的命题" if lang == "zh" else "Unassigned tasks")
             directory = self.request(f"/problems/?lang={lang}", text=True)
-            self.assertIn(("进行中 · " if lang == "zh" else "In progress · ") + title, directory)
+            self.assertNotIn("进行中 · " if lang == "zh" else "In progress · ", directory)
             page = self.request(f"{path}/?lang={lang}", text=True)
             self.assertIn('data-route-panel=', page)
             self.assertNotIn('data-roadmap-task=', page)
