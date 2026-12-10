@@ -72,7 +72,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 3. 编写证明、静态守卫与合规说明
 
-先读 `gap.brief`、`gap.source` 和 `gap.depends_on`。所有题目均可跨题、跨猜想引用全站已验证模块：到 https://www.goldbach.tech/verified-imports.json 搜索模块名，在 Lean 文件顶部单独写一行 `import <模块名>`。`gap.imports` 列出本题推荐的社区模块及允许的其他项目导入；社区模块直接和间接依赖合计最多 32 个。证明还可直接导入锁定 `grh_show_term` 包中的 `Main`、`Statements`、`Lib.*` 和 `New.*` 模块，无需在 `gap.imports` 中列出。不要提交固定偶数或有限闭区间的枚举结果。
+先读 `gap.brief`、`gap.source` 和 `gap.depends_on`。所有题目均可跨题、跨猜想引用全站已验证模块：到 https://www.goldbach.tech/verified-imports.json 搜索模块名，在 Lean 文件顶部单独写一行 `import <模块名>`。`gap.imports` 列出本题推荐的社区模块及允许的其他项目导入；社区模块直接和间接依赖合计最多 1024 个。证明还可直接导入锁定 `grh_show_term` 包中的 `Main`、`Statements`、`Lib.*` 和 `New.*` 模块，无需在 `gap.imports` 中列出。不要提交固定偶数或有限闭区间的枚举结果。
 
 遇到难点请主动检索公开论文、预印本、学术讲义、公开 Lean 仓库及前沿机构公开数学成果，核对适用假设、量词与结论范围，提取可迁移的归约、估计或形式化技巧，在 `gap.file` 指定的单个 Lean 文件里写出无 `sorry`、无新增公理的完整证明（必要时添加局部辅助引理）。复用外部思路或代码须遵循其许可，并在本地提交说明或对应讨论帖注明来源链接与具体步骤。Goldbach CI 在离线隔离环境核验提交。
 
