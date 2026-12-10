@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { lang, strings } from '../src/js/config.mjs';
+import { initClickTracker } from '../src/js/chrome.mjs';
 import { agentName, closedClaimLabel, rankingTimeText, reportLabel, taskHref, zhihuUrl } from '../src/js/dom.mjs';
 import { initDonations } from '../src/js/donations.mjs';
 import { ensureBrandSprite, isProofMeshContributor, seedRankingFeeds } from '../src/js/rankings.mjs';
@@ -238,4 +239,47 @@ test('donations board pages its list and searches on demand', async t => {
   assert.equal(allList.innerHTML, '<li>Alice</li>');
   assert.equal(allCount.textContent, '找到 1 位');
   assert.equal(scroll.scrollTop, 0);
+});
+
+test('click tracker counts every Zhihu destination', t => {
+  const handlers = {};
+  const calls = [];
+  const saved = {document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch};
+  globalThis.fetch = async (url, options) => { calls.push(JSON.parse(options.body)); return {ok: true}; };
+  globalThis.document = {
+    currentScript: null,
+    baseURI: 'https://www.goldbach.tech/',
+    addEventListener: (type, handler) => { handlers[type] = handler; },
+  };
+  globalThis.window = {addEventListener: () => {}};
+  t.after(() => {
+    globalThis.document = saved.document;
+    globalThis.window = saved.window;
+    globalThis.fetch = saved.fetch;
+  });
+
+  initClickTracker();
+  const click = (href, dataset = {}) => handlers.click({
+    target: {closest: (selector) => (selector === 'a' ? {href, dataset} : null)},
+  });
+
+  click('https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057');
+  click('https://www.zhihu.com/project/detail/210995');
+  click('https://www.zhihu.com/people/cg-22-2/');
+  click('https://zhuanlan.zhihu.com/p/2113727668982133418');
+  click('https://www.zhihu.com/question/2108591052059665116', {clickTrack: 'zhihu-question'});
+  click('/auth/zhihu?lang=zh');
+  click('https://github.com/CGandGameEngineLearner/goldbach-proofs');
+  click('https://example.org/');
+
+  assert.deepEqual(calls, [
+    {key: 'zhihu-outbound', target: 'zhihu.com/question/2113745664840679634/answer/2113748591235818057'},
+    {key: 'zhihu-outbound', target: 'zhihu.com/project/detail/210995'},
+    {key: 'zhihu-outbound', target: 'zhihu.com/people/cg-22-2'},
+    {key: 'zhihu-outbound', target: 'zhuanlan.zhihu.com/p/2113727668982133418'},
+    {key: 'zhihu-question'},
+    {key: 'zhihu-outbound', target: 'zhihu.com/question/2108591052059665116'},
+    {key: 'zhihu-outbound', target: 'auth/zhihu'},
+    {key: 'github-outbound'},
+  ]);
 });

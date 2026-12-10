@@ -49,8 +49,28 @@ with Server(('127.0.0.1', 0), FixtureHandler) as server:
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         clicks = json.loads(body)["clicks"]
         self.assertEqual(clicks["zhihu-question"], 0)
-        for key in ("github-outbound", "community-qr-open", "copy-home-prompt", "copy-lemma-prompt", "share-card-export", "js-error"):
+        for key in ("zhihu-outbound", "github-outbound", "community-qr-open", "copy-home-prompt", "copy-lemma-prompt", "share-card-export", "js-error"):
             self.assertEqual(clicks[key], 0)
+
+    def test_zhihu_outbound_records_each_destination(self):
+        for _ in range(2):
+            self.assertEqual(self.request("/api/track", {"key": "zhihu-outbound", "target": "zhihu.com/question/1"}), {"ok": True})
+        self.assertEqual(self.request("/api/track", {"key": "zhihu-outbound", "target": "zhihu.com/people/cg-22-2"}), {"ok": True})
+        self.assertEqual(self.request("/api/track", {"key": "zhihu-outbound"}), {"ok": True})
+        payload = self.request("/api/track")
+        self.assertEqual(payload["clicks"]["zhihu-outbound"], 4)
+        self.assertEqual(payload["targets"]["zhihu-outbound"], [
+            {"target": "zhihu.com/question/1", "total": 2},
+            {"target": "zhihu.com/people/cg-22-2", "total": 1},
+        ])
+        daily = self.request("/api/track?days=7")
+        self.assertEqual(sum(sum(day.values()) for day in daily["daily_targets"]["zhihu-outbound"].values()), 3)
+
+    def test_invalid_targets_are_rejected(self):
+        before = self.request("/api/track")
+        for target in ("", "https://zhihu.com/x", "a b", "x?y=1", "x#y", "a" * 401, 5, ["a"]):
+            self.request("/api/track", {"key": "zhihu-outbound", "target": target}, expected=400)
+        self.assertEqual(self.request("/api/track"), before)
 
     def test_valid_key_accumulates(self):
         self.assertEqual(self.request("/api/track", {"key": "zhihu-question"}), {"ok": True})

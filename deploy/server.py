@@ -73,6 +73,7 @@ except ImportError:
 # Re-exported constants and pure helpers for backward compatibility.
 ASSETS = _storage.ASSETS
 TRACK_KEYS = _storage.TRACK_KEYS
+TRACK_TARGET = _storage.TRACK_TARGET
 TRACK_BODY_LIMIT = _storage.TRACK_BODY_LIMIT
 compressed_asset = _storage.compressed_asset
 Metrics = _metrics.Metrics
@@ -200,7 +201,7 @@ def gap_desk(gap):
 
 PRESENCE = SitePresence(DESKS.values())
 PAGE_VIEWS_DB, IP_KEY_PATH, IP_KEY, LINK_CLICKS_DB = _storage.init_telemetry_stores(DB)
-record_link_click = lambda key: _storage.record_link_click(LINK_CLICKS_DB, key)
+record_link_click = lambda key, target=None: _storage.record_link_click(LINK_CLICKS_DB, key, target)
 read_link_clicks = lambda: _storage.read_link_clicks(LINK_CLICKS_DB, TRACK_KEYS)
 read_presence_counts = lambda visitor=None: _storage.read_presence_counts(PRESENCE, PAGE_VIEWS_DB, visitor)
 
@@ -450,7 +451,7 @@ class Handler(
     def reply_link_clicks(self):
         try:
             clicks = read_link_clicks()
-            payload = {"clicks": clicks}
+            payload = {"clicks": clicks, "targets": {"zhihu-outbound": _storage.read_link_click_targets(LINK_CLICKS_DB, "zhihu-outbound")}}
             query = parse_qs(self.path.partition("?")[2])
             if "days" in query:
                 raw_days = query["days"][0]
@@ -459,6 +460,9 @@ class Handler(
                 payload["daily"] = _storage.read_daily_telemetry(
                     PAGE_VIEWS_DB, LINK_CLICKS_DB, days=int(raw_days), track_keys=TRACK_KEYS
                 )
+                payload["daily_targets"] = {
+                    "zhihu-outbound": _storage.read_daily_link_targets(LINK_CLICKS_DB, "zhihu-outbound", days=int(raw_days))
+                }
         except (sqlite3.Error, OSError):
             METRICS.record_sqlite_error()
             _logging_util.emit_event("sqlite_error", level="ERROR", detail="link_click_read_unavailable")
