@@ -6,6 +6,10 @@ import io
 import json
 import re
 import sqlite3
+if __package__:
+    from .web.three_db_guard import connect_service
+else:
+    from web.three_db_guard import connect_service
 import time
 from collections import OrderedDict
 from contextlib import closing
@@ -267,7 +271,7 @@ def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
     avatar_url = INITIATOR_AVATAR_FALLBACK
     if path:
         try:
-            with closing(sqlite3.connect(path)) as db:
+            with closing(connect_service(path)) as db:
                 row = db.execute(
                     f"SELECT id, revision, website, owner, {logo_publication.published_column()} FROM sponsor_logos "
                     f"WHERE state='approved' AND participant_duplicate=0 AND name='知乎科学' "
@@ -338,7 +342,7 @@ def footer_credit(path, lang, prefix):
 
 
 def wall(path, lang, prefix):
-    with closing(sqlite3.connect(path)) as db:
+    with closing(connect_service(path)) as db:
         rows = db.execute(f"SELECT id,name,website,kind,revision,owner,{logo_publication.published_column()} FROM sponsor_logos "
                           f"WHERE state='approved' AND participant_duplicate=0 ORDER BY {DISPLAY_ORDER}").fetchall()
     zh = lang == "zh"
@@ -373,7 +377,7 @@ def public_logo(path, ident):
 
 
 def public_logo_record(path, ident, revision=None):
-    with closing(sqlite3.connect(path)) as db:
+    with closing(connect_service(path)) as db:
         row = db.execute("SELECT png, name FROM sponsor_logos WHERE id=? AND state='approved' "
                          "AND participant_duplicate=0 AND (? IS NULL OR revision=?)", (ident, revision, revision)).fetchone()
     return (row[0], row[1]) if row else None

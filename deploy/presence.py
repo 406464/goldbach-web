@@ -2,6 +2,10 @@
 
 from contextlib import closing
 import sqlite3
+if __package__:
+    from .web.three_db_guard import connect_service
+else:
+    from web.three_db_guard import connect_service
 import time
 from collections import OrderedDict
 from threading import Lock
@@ -65,7 +69,7 @@ class SitePresence:
                             key = str(display_db)
                             if key not in seen_display_dbs:
                                 seen_display_dbs.add(key)
-                                with closing(sqlite3.connect(display_db, timeout=5)) as dconn:
+                                with closing(connect_service(display_db, timeout=5)) as dconn:
                                     reported_count += dconn.execute(
                                         "SELECT COUNT(*) FROM task_display_leases WHERE expires_at > ?",
                                         (wall_time,),

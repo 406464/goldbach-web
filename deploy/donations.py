@@ -30,6 +30,11 @@ from pathlib import Path
 from threading import Thread
 from urllib.request import Request, urlopen
 
+if __package__:
+    from .web.three_db_guard import connect_service
+else:
+    from web.three_db_guard import connect_service
+
 # The board ships its own stylesheet inline: site.css is pinned by the CDN publication receipt
 # (deploy/web/published-images.json), so changing it would require a new upload before release.
 try:
@@ -358,7 +363,7 @@ def set_sync(db, key, value):
 
 
 def sync_state(path):
-    with closing(sqlite3.connect(path, timeout=30)) as db:
+    with closing(connect_service(path, timeout=30)) as db:
         db.row_factory = sqlite3.Row
         orders = db.execute("SELECT COUNT(*) AS orders, "
                             "COALESCE(SUM(CASE WHEN confirmed=1 AND status=2 THEN total_cents ELSE 0 END),0) AS cents, "
@@ -402,20 +407,42 @@ def sync(path, user_id, token, *, call=api_call, now=None):
     """Reconcile orders and supporters from the Afdian API. Returns a summary dict."""
     now = int(time.time()) if now is None else int(now)
     summary = {"orders": 0, "inserted": 0, "updated": 0, "sponsors": 0, "purged": 0}
-    with closing(sqlite3.connect(path, timeout=30)) as db, db:
-        setup(db)
+    with closing(connect_service(path, timeout=30)) as db, db:
+        merged = Path(path).name == "goldbach.sqlite3"
+        if not merged:
+            setup(db)
+        recovering = False
         page = 1
         while page <= MAX_PAGES:
             data = call("query-order", user_id, token, {"page": page, "per_page": PER_PAGE})
             items = data.get("list")
-            if not isinstance(items, list) or not items:
+            if merged:
+                total = data.get("total_page")
+                if (not isinstance(items, list) or type(total) is not int or not 0 <= total <= MAX_PAGES
+                        or (items and total < page)
+                        or (not items and (page > 1 or total > 1))):
+                    raise RuntimeError("afdian query-order returned incomplete pagination")
+            elif not isinstance(items, list) or not items:
                 break
             new, changed = store_orders(db, items, source="api", confirmed=True, now=now)
+            # A prior partial commit makes an unchanged first page inconclusive.
+            # Restart at page one because new orders can shift the page boundaries.
+            if merged and page == 1:
+                recovering = db.execute(
+                    "SELECT 1 FROM afdian_sync WHERE key='orders_incomplete'"
+                ).fetchone() is not None
+            done = page >= _pages(data) or (not recovering and new == 0 and changed == 0)
+            if merged:
+                # Persist progress atomically with this page, including the final one.
+                if done:
+                    db.execute("DELETE FROM afdian_sync WHERE key='orders_incomplete'")
+                else:
+                    set_sync(db, "orders_incomplete", 1)
+                db.commit()  # No core write lock while fetching the next page.
             summary["orders"] += len(items)
             summary["inserted"] += new
             summary["updated"] += changed
-            # Newest orders come first, so a page without changes ends the incremental walk.
-            if page >= _pages(data) or (new == 0 and changed == 0):
+            if done:
                 break
             page += 1
         page = 1
@@ -425,6 +452,8 @@ def sync(path, user_id, token, *, call=api_call, now=None):
             if not isinstance(items, list) or not items:
                 break
             summary["sponsors"] += store_sponsors(db, items)
+            if merged:
+                db.commit()
             if page >= _pages(data):
                 break
             page += 1
@@ -616,7 +645,7 @@ def panel(path, lang, tab="today", page=1, query="", *, now=None, size=PAGE_SIZE
     page = max(1, int(page))
     size = max(1, min(int(size), 50))
     query = (query or "").strip()[:40]
-    with closing(sqlite3.connect(path, timeout=30)) as db:
+    with closing(connect_service(path, timeout=30)) as db:
         db.row_factory = sqlite3.Row
         return _panel(db, T, tab, page, query, now, size)
 
@@ -659,7 +688,7 @@ def board(path, lang, *, now=None, size=PAGE_SIZE, prefix=""):
     search = (f'<div class="donations-search"><input type="search" id="donations-q" '
               f'placeholder="{escape(T["search_placeholder"])}" aria-label="{escape(T["search_label"])}" '
               f'autocomplete="off" maxlength="40"></div>')
-    with closing(sqlite3.connect(path, timeout=30)) as db:
+    with closing(connect_service(path, timeout=30)) as db:
         db.row_factory = sqlite3.Row
         panels = "".join(
             _panel_html(_panel(db, T, tab, 1, "", now, size), T, tab=tab, search=search if tab == "all" else "")

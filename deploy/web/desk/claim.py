@@ -168,6 +168,8 @@ class ClaimMixin:
             or (existing["released_at"] is not None and existing["release_reason"] != "superseded")
         ):
             return error(409, "lease_token_reused")
+        if getattr(conn, "desk_slug", None) and not conn.current_lease(existing["token_hash"]):
+            return error(409, "task_version_changed")
         gap = gaps.get(selected)
         if external_state is not None:
             ext_resolved, ext_refuted, ggraph = external_state
@@ -328,6 +330,8 @@ class ClaimMixin:
             inactive = reductions.inactive_tasks(conn, self.gaps)
             cut_depths = reductions.live_depths(conn)[0] if kind == "cut" else {}
 
+            bound = conn.open_tasks(requested_gap) if getattr(conn, "desk_slug", None) else None
+
             def unavailable(gap_id):
                 if gap_id in inactive:
                     return "cut_inactive"
@@ -339,6 +343,8 @@ class ClaimMixin:
                     return "refutation_" + refutation["status"]
                 if gap.get("claims_closed"):
                     return "claims_closed"
+                if bound is not None and bound.get(gap_id) != reductions.digest(gap["statement"]):
+                    return "task_closed"
                 if kind == "cut":
                     return reductions.cut_reason(gap, live.get(gap_id, 0), cut_depths.get(gap_id, 0))
                 return None

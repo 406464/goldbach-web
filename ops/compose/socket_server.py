@@ -107,6 +107,12 @@ def serve_slot(path):
     route_fd = None
     try:
         with Gateway(str(candidate), None) as server:
+            if os.getenv("WEB_ENV") in ("staging", "production"):
+                import runtime
+                from phase1_writer import owns_socket
+
+                own_socket = candidate.stat()
+                runtime.phase1.is_active = lambda: owns_socket("/routing/active.sock", own_socket)
             if (os.getenv("WEB_ENV") in ("staging", "production") and os.getenv("GOLDBACH_ANALYTICS_DSN")
                     and os.path.isdir("/routing")):
                 import runtime

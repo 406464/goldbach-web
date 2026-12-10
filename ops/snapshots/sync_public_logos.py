@@ -10,7 +10,6 @@ from html import unescape
 import http.client
 from pathlib import Path
 import re
-import sqlite3
 import sys
 import time
 from urllib.parse import urlsplit
@@ -19,6 +18,8 @@ DEPLOY_DIR = Path(__file__).resolve().parents[2] / "deploy"
 if str(DEPLOY_DIR) not in sys.path:
     sys.path.insert(0, str(DEPLOY_DIR))
 import sponsors
+import admin_db
+from web.three_db_guard import connect_service
 from web.image_cdn import ORIGIN as IMAGE_CDN
 
 SECTION_RE = re.compile(
@@ -108,6 +109,10 @@ class KeepAliveClient:
 
 
 def sync_from_origin(origin, db_path):
+    return _sync_from_origin(origin, admin_db.legacy_path(db_path), merged=False)
+
+
+def _sync_from_origin(origin, db_path, *, merged):
     client = KeepAliveClient(origin)
     try:
         html = client.get("/?lang=zh", accept="text/html").decode("utf-8", "replace")
@@ -115,9 +120,11 @@ def sync_from_origin(origin, db_path):
         if not items:
             raise RuntimeError(f"No public sponsor logos found at {origin}")
         db_path = Path(db_path)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(db_path, timeout=15)) as db:
-            sponsors.setup(db)
+        if not merged:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(connect_service(db_path, timeout=15)) as db:
+            if not merged:
+                sponsors.setup(db)
             existing = {
                 row[0]: (row[1], row[2])
                 for row in db.execute(
@@ -182,10 +189,19 @@ def sync_from_origin(origin, db_path):
 def main():
     parser = argparse.ArgumentParser(description="Sync public approved logos from production into staging DB.")
     parser.add_argument("--origin", default="https://www.goldbach.tech", help="Public production origin")
-    parser.add_argument("--db", required=True, help="Target staging contributor-links.sqlite3 path")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--db", help="Unbound legacy staging contributor-links.sqlite3 path")
+    group.add_argument("--state-dir", type=Path, help="Held staging state directory")
+    parser.add_argument("--environment", choices=["staging"])
     args = parser.parse_args()
-    total, downloaded = sync_from_origin(args.origin, args.db)
-    print(f"Synced {total} public logos into {args.db} ({downloaded} downloaded, {total - downloaded} cached).")
+    if bool(args.state_dir) != bool(args.environment):
+        parser.error("三库请同时指定 --state-dir 和 --environment staging")
+    if args.state_dir:
+        with admin_db.workspace(args.state_dir, "staging", write=True) as root:
+            total, downloaded = _sync_from_origin(args.origin, root / "work/goldbach.sqlite3", merged=True)
+    else:
+        total, downloaded = sync_from_origin(args.origin, args.db)
+    print(f"Synced {total} public logos ({downloaded} downloaded, {total - downloaded} cached).")
 
 
 if __name__ == "__main__":

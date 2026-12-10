@@ -14,6 +14,7 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 
 if __package__ and __package__.startswith("deploy."):
     from ... import github_identity, reductions
@@ -202,12 +203,16 @@ class AuthRecoverMixin:
         with self.transaction(write=True) as conn:
             conn.execute("DELETE FROM consumed_recover_challenges WHERE expires_at <= ?", (now,))
             inserted = conn.execute(
-                """INSERT OR IGNORE INTO consumed_recover_challenges(challenge_hash, expires_at, consumed_at)
-                   VALUES (?, ?, ?)""",
+                """INSERT INTO consumed_recover_challenges(challenge_hash, expires_at, consumed_at)
+                   VALUES (?, ?, ?) ON CONFLICT(challenge_hash) DO NOTHING""",
                 (challenge_hash, expires_at, now),
             )
-            if inserted.rowcount != 1:
+            if inserted.rowcount == 0 and conn.execute(
+                "SELECT 1 FROM consumed_recover_challenges WHERE challenge_hash = ?", (challenge_hash,)
+            ).fetchone():
                 return error(409, "challenge_already_used")
+            if inserted.rowcount != 1:
+                raise sqlite3.IntegrityError("recovery challenge was not recorded")
             issued_at = expires_at - RECOVER_CHALLENGE_SECONDS
             current = self._unsubmitted_leases(
                 conn, handle, now, gap=gap, kind=kind, claimed_before=issued_at
@@ -230,6 +235,8 @@ class AuthRecoverMixin:
                     WHERE token_hash = ? AND submitted_at IS NULL AND pr IS NULL
                       AND run_id IS NULL AND released_at IS NULL AND finished_at IS NULL
                 """, (now, reason, row["token_hash"]))
+                if cur.rowcount != 1:
+                    raise sqlite3.IntegrityError("recovery did not release exactly one selected lease")
                 updated += cur.rowcount
         return 200, {"released": True, "count": updated, "gaps": [r["gap"] for r in current]}
 

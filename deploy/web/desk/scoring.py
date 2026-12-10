@@ -285,16 +285,18 @@ class ScoringMixin:
                 FROM goldbach_leases
             """, (now,)).fetchone()
             assignments = self.active_assignments(conn, now)
+            # Preserve the seven UNION branches' historical order at second-resolution
+            # ties. The scoped connection exposes the old lease cursor as rowid.
             activities = [
                 {key: value for key, value in dict(row).items() if value is not None}
                 for row in conn.execute("""
                     WITH events AS (
                         SELECT claimed_at AS at, 'claimed' AS kind, gap AS lemma_id,
                                NULL AS handle, NULL AS pr, NULL AS run_id,
-                               NULL AS head_sha, NULL AS reason, 0 AS stage
+                               NULL AS head_sha, NULL AS reason, 0 AS stage, 0 AS branch, rowid AS event_seq
                         FROM goldbach_leases WHERE direct_submission=0
                         UNION ALL
-                        SELECT submitted_at, 'submitted', gap, NULL, NULL, NULL, NULL, NULL, 1
+                        SELECT submitted_at, 'submitted', gap, NULL, NULL, NULL, NULL, NULL, 1, 1, rowid
                         FROM goldbach_leases WHERE submitted_at IS NOT NULL
                         UNION ALL
                         SELECT checking_at, 'checking', gap,
@@ -302,10 +304,10 @@ class ScoringMixin:
                                CASE WHEN pr > 0 THEN pr END,
                                run_id,
                                CASE WHEN pr > 0 THEN head END,
-                               NULL, 2
+                               NULL, 2, 2, rowid
                         FROM goldbach_leases WHERE checking_at IS NOT NULL
                         UNION ALL
-                        SELECT released_at, 'released', gap, NULL, NULL, NULL, NULL, release_reason, 3
+                        SELECT released_at, 'released', gap, NULL, NULL, NULL, NULL, release_reason, 3, 3, rowid
                         FROM goldbach_leases WHERE released_at IS NOT NULL
                         UNION ALL
                         SELECT finished_at, lower(verdict), gap,
@@ -315,7 +317,7 @@ class ScoringMixin:
                                CASE WHEN pr > 0 THEN head
                                     WHEN verdict = 'ACCEPTED' AND published_sha IS NOT NULL THEN published_sha
                                END,
-                               NULL, 3
+                               NULL, 3, 4, rowid
                         FROM goldbach_leases WHERE verdict IS NOT NULL
                         UNION ALL
                         SELECT at, 'error', gap,
@@ -323,24 +325,28 @@ class ScoringMixin:
                                CASE WHEN pr > 0 THEN pr END,
                                run_id,
                                CASE WHEN pr > 0 THEN head END,
-                               NULL, 3 FROM goldbach_check_failures
+                               NULL, 3, 5, run_id FROM goldbach_check_failures
                         UNION ALL
                         SELECT expires_at, 'expired', gap,
                                CASE WHEN run_id IS NOT NULL AND pr > 0 THEN handle END,
                                CASE WHEN run_id IS NOT NULL AND pr > 0 THEN pr END,
                                run_id,
                                CASE WHEN run_id IS NOT NULL AND pr > 0 THEN head END,
-                               NULL, 3
+                               NULL, 3, 6, rowid
                         FROM goldbach_leases
                         WHERE expires_at <= ? AND released_at IS NULL AND finished_at IS NULL
                           AND NOT (reward_pool_id IS NOT NULL AND received_at IS NOT NULL)
                     )
                     SELECT at, kind, lemma_id, handle, pr, run_id, head_sha, reason FROM events
-                    ORDER BY at DESC, stage DESC, lemma_id LIMIT 30
+                    ORDER BY at DESC, stage DESC, lemma_id, branch, event_seq LIMIT 30
                 """, (now,))
             ]
-            first_acceptances = [
-                dict(row) for row in conn.execute(f"""
+            # The same qualified windows feed both the leaderboard and the
+            # duplicate-proof count. The aggregate always returns one row,
+            # even for an empty desk, so no second full window scan is needed.
+            first_acceptances = []
+            concurrent_extra = 0
+            for row in conn.execute(f"""
                     {self._QUALIFIED_ACCEPTANCES_CTE}
                     , contributions AS (
                         SELECT handle, finished_at, points, 1 AS proof, 0 AS cut
@@ -359,25 +365,27 @@ class ScoringMixin:
                         WHERE counts_as_proof = 1 AND reverified_at <= ? AND original_submitted_at <= ?
                     ), dated AS (
                         SELECT *, finished_at >= ? AS recent FROM contributions
+                    ), leaders AS (
+                        SELECT handle, SUM(proof) AS accepted, SUM(cut) AS cuts, SUM(points) AS points,
+                               SUM(recent * points) AS hour_points,
+                               MAX(finished_at) AS latest_accepted_at,
+                               SUM(recent * proof) AS hour_accepted,
+                               SUM(recent * cut) AS hour_cuts,
+                               MAX(CASE WHEN recent THEN finished_at END) AS hour_latest
+                        FROM dated GROUP BY handle
+                        HAVING SUM(points) > 0 OR SUM(proof) > 0 OR SUM(cut) > 0
+                    ), extras AS (
+                        SELECT COUNT(*) - COUNT(DISTINCT target_key) AS extra
+                        FROM qualified WHERE actor_pos = 1
                     )
-                    SELECT handle, SUM(proof) AS accepted, SUM(cut) AS cuts, SUM(points) AS points,
-                           SUM(recent * points) AS hour_points,
-                           MAX(finished_at) AS latest_accepted_at,
-                           SUM(recent * proof) AS hour_accepted,
-                           SUM(recent * cut) AS hour_cuts,
-                           MAX(CASE WHEN recent THEN finished_at END) AS hour_latest
-                    FROM dated GROUP BY handle
-                    HAVING SUM(points) > 0 OR SUM(proof) > 0 OR SUM(cut) > 0
+                    SELECT leaders.*, extras.extra
+                    FROM extras LEFT JOIN leaders ON 1
                     ORDER BY points DESC, accepted DESC, latest_accepted_at DESC, handle
-                """, (now, now, now, now, now, now, now - 3600))
-            ]
-            concurrent_extra = conn.execute(
-                f"""
-                {self._QUALIFIED_ACCEPTANCES_CTE}
-                SELECT COUNT(*) - COUNT(DISTINCT target_key) FROM qualified WHERE actor_pos = 1
-                """,
-                (now,),
-            ).fetchone()[0]
+                """, (now, now, now, now, now, now, now - 3600)):
+                entry = dict(row)
+                concurrent_extra = entry.pop("extra")
+                if entry["handle"] is not None:
+                    first_acceptances.append(entry)
             shared_extra = conn.execute(
                 """SELECT count(*)-count(DISTINCT reward_pool_id)
                    FROM posted_reward_shares WHERE credited_at<=?""",
