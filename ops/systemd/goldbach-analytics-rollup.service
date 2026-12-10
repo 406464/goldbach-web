@@ -1,0 +1,32 @@
+[Unit]
+Description=Refresh Goldbach analytics daily aggregates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+EnvironmentFile=/etc/goldbach-web/analytics-rollup.env
+LoadCredential=analytics-rollup.pgpass:/etc/goldbach-web/analytics-rollup.pgpass
+UnsetEnvironment=PGPASSWORD
+RuntimeDirectory=goldbach-analytics-rollup
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/install -m 0600 %d/analytics-rollup.pgpass %t/goldbach-analytics-rollup/pgpass
+ExecStart=/bin/sh -ec 'case "$${PGHOST:-}" in \
+    ""|*[!a-zA-Z0-9.-]*) echo "analytics rollup requires PGHOST to be a single TCP hostname or IPv4 address" >&2; exit 1;; \
+    esac; \
+    case "$${PGDATABASE:-}" in \
+    ""|*[!a-zA-Z0-9_.-]*) echo "analytics rollup requires a plain PGDATABASE name" >&2; exit 1;; \
+    esac; \
+    port="$${PGPORT:-5432}"; \
+    case "$$port" in 0*|*[!0-9]*|??????*) echo "analytics rollup requires one PGPORT in 1..65535" >&2; exit 1;; esac; \
+    [ "$$port" -le 65535 ] || { echo "analytics rollup requires one PGPORT in 1..65535" >&2; exit 1; }; \
+    exec /usr/bin/env -i PGHOST="$$PGHOST" PGPORT="$$port" \
+    PGDATABASE="$$PGDATABASE" PGUSER="$${PGUSER:-}" PGSSLROOTCERT="$${PGSSLROOTCERT:-}" \
+    PGPASSFILE="$$1" PGSSLMODE=verify-full PGGSSENCMODE=disable PGCONNECT_TIMEOUT=10 \
+    PGAPPNAME=goldbach-analytics-rollup PGOPTIONS="-c statement_timeout=10min" \
+    /usr/bin/psql --no-psqlrc --no-password --set=ON_ERROR_STOP=1 \
+    --command="SET ROLE analytics_rollup" --command="CALL mart.maintain_events()"' sh %t/goldbach-analytics-rollup/pgpass
+TimeoutStartSec=11min
+UMask=0077
+NoNewPrivileges=yes

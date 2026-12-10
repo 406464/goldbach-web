@@ -15,6 +15,9 @@ services:
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m"]
     environment:
       WEB_ENV: staging
+      GOLDBACH_ANALYTICS_DSN: ${STAGING_ANALYTICS_DSN:-}
+      PGPASSFILE: /analytics-credentials/analytics-staging.pgpass
+      PGSSLROOTCERT: /analytics-credentials/analytics-staging-ca.pem
       GOLDBACH_IMAGE_CDN: ${GOLDBACH_IMAGE_CDN:-1}
       GOLDBACH_STATIC_CDN: ${GOLDBACH_STATIC_CDN:-1}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?}
@@ -40,3 +43,5 @@ services:
       - ${STATE_DIRECTORY:?}:/state:rw
       - ${CREDENTIALS_DIRECTORY:?}:/credentials:ro
       - ${SLOT_PATH:?}:/socket:rw
+      - ${COMPOSE_ROOT:?}:/routing:ro
+      - ${STAGING_ANALYTICS_CREDENTIALS_DIRECTORY:-/run/goldbach-analytics-disabled}:/analytics-credentials:ro

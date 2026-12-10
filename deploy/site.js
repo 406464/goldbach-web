@@ -553,14 +553,30 @@ function trackEvent(key, target) {
   }).catch(() => {});
 }
 
+function trackAnalytics(event_type, partner_id, placement_id, destination_id) {
+  try {
+    const client_event_id = globalThis.crypto?.randomUUID?.();
+    if (!client_event_id) return;
+    const endpoint = new URL('/api/analytics/v2', window.location?.href || document.baseURI);
+    fetch(endpoint, {
+      method: 'POST', keepalive: true, cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_event_id, event_type, partner_id, placement_id, destination_id })
+    }).catch(() => {});
+  } catch {
+    // 统计不可用时不影响页面操作。
+  }
+}
+
 function bindPromptCopy(button, prompt, announcement, manualMessage = strings.copyManual, trackKey = null) {
   if (!button || !prompt) return;
   const label = [...button.childNodes].map(node => node.cloneNode(true));
   let reset;
   button.addEventListener('click', async () => {
-    if (trackKey) trackEvent(trackKey);
     try {
       await navigator.clipboard.writeText(prompt.textContent);
+      if (trackKey) trackEvent(trackKey);
+      trackAnalytics('clipboard_success', 'goldbach', 'copy', 'clipboard');
       if (!button.dataset.state) button.style.minWidth = button.getBoundingClientRect().width + 'px';
       button.dataset.state = 'copied';
       button.textContent = strings.copied;
@@ -2767,6 +2783,7 @@ function initClickTracker() {
   const siteScript = script?.dataset?.siteScript || script?.src;
   if (siteScript) setTrackEndpoint(new URL('api/track', new URL(siteScript, document.baseURI)));
   document.addEventListener('click', event => {
+    if (event.button === 0) outbound(event);
     const shareBtn = event.target.closest?.('#share-card-download, [data-share-export]');
     if (shareBtn) {
       trackEvent('share-card-export');
@@ -2786,6 +2803,21 @@ function initClickTracker() {
       trackEvent('github-outbound');
     }
   }, true);
+  function outbound(event) {
+    const link = event.target.closest?.('a[href]');
+    if (!link) return;
+    const { partnerId, placementId, destinationId } = link.dataset;
+    if (partnerId && placementId && destinationId) {
+      trackAnalytics('outbound_click', partnerId, placementId, destinationId);
+    } else {
+      const url = new URL(link.href, window.location?.href || document.baseURI);
+      if (['http:', 'https:'].includes(url.protocol) &&
+          (url.hostname === 'zhihu.com' || url.hostname.endsWith('.zhihu.com'))) {
+        trackAnalytics('outbound_click', 'zhihu', 'untagged', 'zhihu_other');
+      }
+    }
+  }
+  document.addEventListener('auxclick', event => { if (event.button === 1) outbound(event); }, true);
   document.addEventListener('toggle', event => {
     const details = event.target;
     if (details?.tagName === 'DETAILS' && details.open && details.querySelector?.('.qr-grid, .discussion-qr, .qr-tile')) {

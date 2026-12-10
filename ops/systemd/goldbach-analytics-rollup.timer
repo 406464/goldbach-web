@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh Goldbach analytics daily aggregates hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
