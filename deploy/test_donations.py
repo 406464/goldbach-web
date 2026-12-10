@@ -207,12 +207,10 @@ class DonationTests(unittest.TestCase):
         self.assertIn("¥7", html)
 
     def test_board_empty_state_and_switch(self):
-        # Hidden by default when GOLDBACH_DONATIONS is unset or "0".
-        self.assertEqual(donations.board(self.path, "zh", now=self.now), "")
+        # Shown by default; GOLDBACH_DONATIONS=0 hides the whole section.
+        html = donations.board(self.path, "zh", now=self.now)
         with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
             self.assertEqual(donations.board(self.path, "zh", now=self.now), "")
-        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
-            html = donations.board(self.path, "zh", now=self.now)
         self.assertIn("今天还没有捐赠", html)
         self.assertIn("共 0 位支持者", html)
         self.assertNotIn("donations-figures", html)
@@ -275,19 +273,16 @@ class DonationTests(unittest.TestCase):
                 return self.response
 
         handler = Handler()
-        # Disabled by default -> 404.
-        handler._get_api_donations(urlsplit("/api/donations?tab=all"))
-        self.assertEqual(handler.response[0], 404)
-        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
-            handler._get_api_donations(urlsplit("/api/donations?tab=all&page=1&lang=zh"))
-            self.assertEqual(handler.response[0], 200)
-            self.assertEqual(handler.response[1]["count_label"], "共 1 位支持者")
-            self.assertIn("Alice", handler.response[1]["html"])
-            for broken in ("/api/donations?tab=all&page=0", "/api/donations?tab=all&evil=1",
-                           "/api/donations?tab=nope", "/api/donations?tab=all&q=" + "x" * 41,
-                           "/api/donations?tab=all&page=1&page=2"):
-                handler._get_api_donations(urlsplit(broken))
-                self.assertEqual(handler.response[0], 400, broken)
+        # Enabled by default; GOLDBACH_DONATIONS=0 turns the endpoint off.
+        handler._get_api_donations(urlsplit("/api/donations?tab=all&page=1&lang=zh"))
+        self.assertEqual(handler.response[0], 200)
+        self.assertEqual(handler.response[1]["count_label"], "共 1 位支持者")
+        self.assertIn("Alice", handler.response[1]["html"])
+        for broken in ("/api/donations?tab=all&page=0", "/api/donations?tab=all&evil=1",
+                       "/api/donations?tab=nope", "/api/donations?tab=all&q=" + "x" * 41,
+                       "/api/donations?tab=all&page=1&page=2"):
+            handler._get_api_donations(urlsplit(broken))
+            self.assertEqual(handler.response[0], 400, broken)
         with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
             handler._get_api_donations(urlsplit("/api/donations?tab=all"))
             self.assertEqual(handler.response[0], 404)

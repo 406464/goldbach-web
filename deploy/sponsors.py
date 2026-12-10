@@ -418,8 +418,8 @@ def upload_notice(status, lang, text, kind="participant"):
 
 
 def tip_notice(lang):
-    """Afdian tip shown just above the logo submission button (hidden unless GOLDBACH_DONATIONS=1)."""
-    if os.getenv("GOLDBACH_DONATIONS", "0") != "1":
+    """Afdian tip shown just above the logo submission button (hidden when GOLDBACH_DONATIONS=0)."""
+    if os.getenv("GOLDBACH_DONATIONS", "1") == "0":
         return ""
     heading = ("Support on Afdian (for server operating costs)" if lang == "en"
                else "爱发电赞助（用于服务器运营成本）")
