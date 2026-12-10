@@ -147,14 +147,14 @@ export function setTrackEndpoint(url) {
   trackEndpoint = url || null;
 }
 
-export function trackEvent(key) {
+export function trackEvent(key, target) {
   if (!key || typeof fetch !== 'function') return;
   const endpoint = trackEndpoint || (typeof document !== 'undefined' && document.baseURI ? new URL('api/track', document.baseURI) : null);
   if (!endpoint) return;
   fetch(endpoint, {
     method: 'POST', keepalive: true, cache: 'no-store',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key })
+    body: JSON.stringify(target ? { key, target } : { key })
   }).catch(() => {});
 }
 

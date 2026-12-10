@@ -39,7 +39,10 @@ class PostRoutesMixin:
             body = json.loads(self.rfile.read(max(size, 0)))
             if not isinstance(body, dict) or not isinstance(body.get("key"), str) or body["key"] not in app.TRACK_KEYS:
                 raise ValueError()
-            app.record_link_click(body["key"])
+            target = body.get("target")
+            if target is not None and (not isinstance(target, str) or len(target) > 400 or not app.TRACK_TARGET.fullmatch(target)):
+                raise ValueError()
+            app.record_link_click(body["key"], target)
             if body["key"] == "js-error":
                 emit_event("frontend_js_error", level="WARN")
         except (ValueError, TypeError, KeyError, OSError, RecursionError):
