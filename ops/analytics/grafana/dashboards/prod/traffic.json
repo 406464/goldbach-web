@@ -1,0 +1,46 @@
+{
+  "uid": "goldbach-traffic-prod",
+  "title": "Goldbach · 合作导流（生产）",
+  "schemaVersion": 39,
+  "timezone": "Asia/Shanghai",
+  "time": { "from": "now-30d/d", "to": "now" },
+  "editable": false,
+  "panels": [
+    {
+      "id": 1,
+      "title": "每日行为总量",
+      "description": "按上海自然日汇总通过限流并入库的去重事件。限流是预先过滤，不计入总量。complete 表示全天采集链路覆盖，不代表所有访问均被统计；无记录为 0。partial 只显示实收量；missing 不出数。出站点击不代表到达或成交。",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 24, "h": 9 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "goldbach-analytics-prod" },
+      "fieldConfig": { "defaults": { "custom": { "spanNulls": false } }, "overrides": [] },
+      "targets": [{ "refId": "A", "editorMode": "code", "rawQuery": true, "format": "time_series", "rawSql": "SELECT day_start AS time, page_views, outbound_clicks, clipboard_successes FROM mart.prod_event_days WHERE $__timeFilter(day_start) ORDER BY 1" }]
+    },
+    {
+      "id": 2,
+      "title": "入站页面访问（按来源与已知内容）",
+      "description": "知乎 App、知乎 Web、微信、其他；未知帖子不估算。表格只列观测到的组合。",
+      "type": "table",
+      "gridPos": { "x": 0, "y": 9, "w": 12, "h": 10 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "goldbach-analytics-prod" },
+      "targets": [{ "refId": "A", "editorMode": "code", "rawQuery": true, "format": "table", "rawSql": "SELECT day::text AS day, status, source, referrer_content_id, sum(event_count)::bigint AS page_views FROM mart.prod_traffic_daily WHERE event_type = 'page_view' AND $__timeFilter(day_start) GROUP BY day, status, source, referrer_content_id ORDER BY day DESC, page_views DESC, source, referrer_content_id" }]
+    },
+    {
+      "id": 3,
+      "title": "官网出站点击（按合作方、入口位、目标）",
+      "type": "table",
+      "gridPos": { "x": 12, "y": 9, "w": 12, "h": 10 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "goldbach-analytics-prod" },
+      "targets": [{ "refId": "A", "editorMode": "code", "rawQuery": true, "format": "table", "rawSql": "SELECT day::text AS day, status, partner_id, placement_id, destination_id, sum(event_count)::bigint AS outbound_clicks FROM mart.prod_traffic_daily WHERE event_type = 'outbound_click' AND $__timeFilter(day_start) GROUP BY day, status, partner_id, placement_id, destination_id ORDER BY day DESC, outbound_clicks DESC, partner_id, placement_id, destination_id" }]
+    },
+    {
+      "id": 4,
+      "title": "覆盖率与快照",
+      "description": "限流丢弃量单独见 /api/metrics → analytics_v2.rate_limited。它是当前采集进程的累计值，重启或切槽后可能重置，不是日报日合计；队列溢出和数据库失败不是设计过滤。",
+      "type": "table",
+      "gridPos": { "x": 0, "y": 19, "w": 24, "h": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "goldbach-analytics-prod" },
+      "targets": [{ "refId": "A", "editorMode": "code", "rawQuery": true, "format": "table", "rawSql": "SELECT day::text AS day, status, snapshot_at, metric_version FROM mart.prod_event_days WHERE $__timeFilter(day_start) ORDER BY day DESC" }]
+    }
+  ]
+}

@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,7 @@ class RuntimeVerifiedImports(unittest.TestCase):
                 STATE_DIRECTORY=str(state),
                 CREDENTIALS_DIRECTORY=str(creds),
                 WEB_ENV="staging",
+                GOLDBACH_ANALYTICS_DSN="",
                 PUBLIC_ORIGIN="https://staging.goldbach.tech",
                 SITE_SHA="b" * 40,
             )
@@ -163,6 +165,14 @@ class RuntimeVerifiedImports(unittest.TestCase):
                     self.assertEqual(resp_metrics.status, 200)
                     self.assertGreaterEqual(metrics["requests"]["total"], 6)
                     self.assertGreaterEqual(metrics["errors"]["client"], 1)
+                    self.assertFalse(metrics["analytics_v2"]["enabled"])
+                    conn.request("POST", "/api/analytics/v2", body=b"{}", headers={
+                        "Authorization": auth, "Origin": env["PUBLIC_ORIGIN"],
+                        "Content-Type": "application/json",
+                    })
+                    analytics_disabled = conn.getresponse()
+                    self.assertEqual(analytics_disabled.status, 404)
+                    analytics_disabled.read()
 
                     conn.request("GET", "/release-status", headers={"Authorization": auth})
                     resp_rel = conn.getresponse()
@@ -237,6 +247,269 @@ class RuntimeVerifiedImports(unittest.TestCase):
                     proc.stdout.close()
                 if proc.stderr:
                     proc.stderr.close()
+
+    def test_twin_primes_http_collects_only_successful_page_views(self):
+        probe = """
+from contextlib import closing
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, 'deploy')
+from web.analytics import Analytics
+
+
+class TwinPrimesHTTPTest(unittest.TestCase):
+    def test_page_views(self):
+        rows = []
+
+        def sink(batch, slot):
+            rows.extend(batch)
+            return len(batch)
+
+        spec = importlib.util.spec_from_file_location('goldbach_site', 'deploy/server.py')
+        app = importlib.util.module_from_spec(spec)
+        app.DATA_SNAPSHOT = Path(os.environ['STATE_DIRECTORY']) / 'current'
+        with patch.object(Analytics, '_submit', side_effect=sink):
+            spec.loader.exec_module(app)
+            try:
+                with ThreadingHTTPServer(('127.0.0.1', 0), app.Handler) as server:
+                    worker = Thread(target=server.serve_forever, daemon=True)
+                    worker.start()
+                    try:
+                        with closing(HTTPConnection('127.0.0.1', server.server_port, timeout=5)) as conn:
+                            self.check_requests(conn)
+                    finally:
+                        server.shutdown()
+                        worker.join()
+            finally:
+                app.stop_background_threads()
+        self.assertEqual([(row[2], row[10]) for row in rows], [('page_view', 'problem')])
+
+    def check_requests(self, conn):
+        def get(path):
+            conn.request('GET', path, headers={'User-Agent': 'Mozilla/5.0'})
+            response = conn.getresponse()
+            return response, response.read()
+
+        def queued():
+            response, body = get('/api/metrics')
+            self.assertEqual(response.status, 200)
+            analytics = json.loads(body)['analytics_v2']
+            self.assertTrue(analytics['enabled'])
+            return analytics['queued']
+
+        path = '/problems/twin-primes'
+        for target, status, increment in ((path + '/?lang=en', 200, 1),
+                                           (path + '?lang=en', 308, 0),
+                                           (path + '/missing/', 404, 0)):
+            with self.subTest(target=target):
+                before = queued()
+                response, body = get(target)
+                self.assertEqual(response.status, status)
+                if status == 200:
+                    self.assertIn(('<title>' + expected_title + '</title>').encode(), body)
+                elif status == 308:
+                    self.assertEqual(response.getheader('Location'), 'twin-primes/?lang=en')
+                self.assertEqual(queued() - before, increment)
+
+
+expected_title = sys.argv.pop()
+unittest.main()
+"""
+        registered_title = "Registered twin prime conjecture"
+        registered_problem = {
+            "gaps": [], "roadmap": [], "formula": "p, p + 2", "title": {"en": registered_title},
+            "question": {"en": "Are there infinitely many twin primes?"},
+            "summary": {"en": "A registered research problem."},
+        }
+        for problems, title in (({"twin-primes": registered_problem}, registered_title),
+                                ({}, "Twin prime conjecture")):
+            with self.subTest(registered=bool(problems)), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                snapshot = base / "current"
+                snapshot.mkdir()
+                (snapshot / "revision").write_text("a" * 40, encoding="ascii")
+                (snapshot / "gaps.json").write_text('{"gaps": []}', encoding="utf-8")
+                (snapshot / "openings.json").write_text("{}", encoding="utf-8")
+                (snapshot / "problems.json").write_text(json.dumps(problems), encoding="utf-8")
+                (base / "webhook").write_bytes(b"test-webhook-secret")
+                env = dict(os.environ, DATA_ROOT=folder, RELEASE_ROOT=folder, STATE_DIRECTORY=folder,
+                           CREDENTIALS_DIRECTORY=folder, WEB_ENV="production",
+                           PUBLIC_ORIGIN="https://www.goldbach.tech", SITE_SHA="b" * 40,
+                           GOLDBACH_ANALYTICS_DSN="test-sink", GOLDBACH_DONATIONS="0",
+                           GOLDBACH_UPLOADS_CDN="0", GOLDBACH_DRAIN_UPLOADS="0")
+                result = subprocess.run([sys.executable, "-B", "-c", probe, title], cwd=ROOT, env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "requires Linux Unix slots")
+    def test_socket_runner_wires_coverage_only_with_enabled_analytics_and_routing(self):
+        probe = """
+import os
+import socket
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path[:0] = ['ops', 'deploy']
+from types import SimpleNamespace
+runtime = sys.modules['runtime'] = SimpleNamespace(
+    request_handler=None, analytics_route=None, current_app=None,
+)
+from compose import socket_server
+from web.analytics import ActiveSocket
+
+class Inspected(Exception):
+    pass
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    blue = root / 'blue'
+    blue.mkdir()
+    green = root / 'green'
+    green.mkdir()
+    active = root / 'active.sock'
+    with socket.socket(socket.AF_UNIX) as standby:
+        standby.bind(str(green / 'site.sock'))
+        for env, dsn, mounted, expected in (
+            ('production', 'test', True, True), ('staging', 'test', True, True),
+            ('production', '', True, False), ('production', 'test', False, False),
+            ('local', 'test', True, False),
+        ):
+            def inspect():
+                route = runtime.analytics_route
+                assert bool(route) == expected, (env, bool(route))
+                if route:
+                    path, fd = route
+                    assert path == '/routing/active.sock'
+                    detector = ActiveSocket(active, fd)
+                    try:
+                        active.unlink(missing_ok=True)
+                        active.symlink_to('green/site.sock')
+                        assert detector() is None
+                        next(blue.glob('.site-*.sock')).rename(blue / 'site.sock')
+                        active.unlink()
+                        active.symlink_to('blue/site.sock')
+                        assert detector() is not None
+                    finally:
+                        detector.close()
+                        (blue / 'site.sock').unlink(missing_ok=True)
+                raise Inspected
+
+            isdir = os.path.isdir
+            with patch.dict(os.environ, WEB_ENV=env, GOLDBACH_ANALYTICS_DSN=dsn), \\
+                    patch.object(socket_server, 'request_handler', inspect), \\
+                    patch.object(os.path, 'isdir', side_effect=lambda path: mounted if path == '/routing' else isdir(path)):
+                try:
+                    socket_server.serve_slot(blue / 'site.sock')
+                except Inspected:
+                    assert runtime.analytics_route is None
+                else:
+                    raise AssertionError('request handler was not called')
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", probe], cwd=ROOT,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and os.name == "posix", "requires Unix slots")
+    def test_staging_homepage_probes_do_not_enqueue_page_views(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            snapshot = base / "current"
+            snapshot.mkdir()
+            (snapshot / "revision").write_text("a" * 40)
+            (snapshot / "gaps.json").write_text('{"gaps": []}')
+            (snapshot / "problems.json").write_text("{}")
+            (snapshot / "openings.json").write_text("{}")
+            (base / "webhook").write_bytes(b"test-webhook-secret")
+            (base / "staging-basic").write_bytes(b"staging:secret")
+            for slot in ("blue", "green"):
+                (base / slot).mkdir()
+            (base / "active.sock").symlink_to("blue/site.sock")
+
+            env = dict(os.environ, DATA_ROOT=folder, RELEASE_ROOT=folder, STATE_DIRECTORY=folder,
+                       CREDENTIALS_DIRECTORY=folder, COMPOSE_ROOT=folder, RELEASES=folder,
+                       WEB_ENV="staging", PUBLIC_ORIGIN="https://staging.goldbach.tech",
+                       SITE_SHA="b" * 40, GOLDBACH_ANALYTICS_DSN="test-sink")
+            probe = """
+import base64
+from contextlib import ExitStack, closing
+import json
+import os
+from pathlib import Path
+import pwd
+import sys
+from threading import Thread
+import unittest
+
+sys.path.insert(0, 'ops')
+from compose.socket_server import Gateway, connect_to
+from frontend_probe import check_candidate
+from runtime import request_handler
+from web.analytics import Analytics
+
+os.environ['STAGING_USER'] = pwd.getpwuid(os.getuid()).pw_name
+from compose import control
+
+
+class StagingProbeHTTPTest(unittest.TestCase):
+    def test_probe_pv(self):
+        Analytics.start = lambda self: None  # Keep the real event queue without starting a PostgreSQL writer.
+        request_handler()
+        sha = os.environ['SITE_SHA']
+        root = Path(os.environ['COMPOSE_ROOT'])
+        cred = (root / 'staging-basic').read_bytes()
+        auth = {'Authorization': 'Basic ' + base64.b64encode(cred).decode()}
+        with ExitStack() as stack:
+            for slot in ('blue', 'green'):
+                server = stack.enter_context(Gateway(str(root / slot / 'site.sock'), None))
+                server.server_name = 'localhost'
+                server.server_port = 0
+                worker = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+                worker.start()
+                stack.callback(worker.join)
+                stack.callback(server.shutdown)
+
+            def get(path, headers):
+                with closing(connect_to(root / 'active.sock')) as conn:
+                    conn.request('GET', path, headers=headers)
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    return resp.read()
+
+            def queued():
+                return json.loads(get('/api/metrics', auth))['analytics_v2']['queued']
+
+            before = queued()
+            get('/', dict(auth, **{'User-Agent': 'Mozilla/5.0'}))
+            self.assertEqual(queued() - before, 1, 'browser homepage increments analysis PV')
+            probes = (
+                ('active controller slot', lambda: control.health('blue', sha)),
+                ('candidate controller slot', lambda: control.health('green', sha)),
+                ('staging frontend probe', lambda: check_candidate(
+                    lambda: connect_to(root / 'green' / 'site.sock'), sha, headers=auth)),
+            )
+            for name, run in probes:
+                with self.subTest(probe=name):
+                    before = queued()
+                    run()
+                    self.assertEqual(queued() - before, 0, 'probe must not increment analysis PV')
+
+
+unittest.main()
+"""
+            result = subprocess.run([sys.executable, "-B", "-c", probe], cwd=ROOT, env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_hot_reload_keeps_presence_background_thread_count_constant(self):
         with tempfile.TemporaryDirectory() as folder:

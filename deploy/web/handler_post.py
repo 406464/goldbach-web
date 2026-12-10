@@ -20,9 +20,39 @@ except ImportError:
 from .desk.protocol import submission_files_digest, verify_upload_ticket
 from .desk.schema import ensure_verdicts_table
 from .logging_util import emit_event
+from .analytics import browser_event, is_automated
 
 
 class PostRoutesMixin:
+    def analytics_post(self):
+        collector = self.APP.ANALYTICS
+        if not collector.enabled:
+            return self.reply(404, b'{}')
+        if (self.headers.get('Origin') != self.APP.PUBLIC_SITE.rstrip('/')
+                or self.headers.get('Sec-Fetch-Site', 'same-origin') != 'same-origin'):
+            return self.reply(403, b'{}')
+        if (self.headers.get('Content-Type', '').partition(';')[0].strip().lower() != 'application/json'
+                or self.headers.get('Transfer-Encoding')):
+            return self.reply(415, b'{}')
+        sizes = self.headers.get_all('Content-Length', [])
+        if len(sizes) != 1 or not re.fullmatch(r'[0-9]{1,4}', sizes[0]):
+            return self.reply(400, b'{}')
+        size = int(sizes[0])
+        if not 1 <= size <= 1024:
+            return self.reply(413, b'{}')
+        try:
+            self.connection.settimeout(2)
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                return self.reply(400, b'{}')
+            self._body_consumed = True
+            event = browser_event(json.loads(raw.decode('utf-8')))
+        except (ValueError, OSError, RecursionError):
+            return self.reply(400, b'{}')
+        if not is_automated(self.headers):
+            collector.offer(event, self.client_ip())
+        return self.reply(204, b'')
+
     def track_post(self):
         app = self.APP
         try:
@@ -422,6 +452,8 @@ class PostRoutesMixin:
             if not re.fullmatch(r"[0-9a-f]{32}", visitor):
                 return self.reply(400, b'{"error":"invalid presence identifier"}')
             return self.reply_presence(visitor)
+        if url.path == "/api/analytics/v2":
+            return self.analytics_post()
         if url.path == "/api/track":
             return self.track_post()
         if url.path == "/api/sponsors/afdian":

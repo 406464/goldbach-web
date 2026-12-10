@@ -42,6 +42,7 @@ from zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
 
 try:
     from .web import (
+        analytics as _analytics,
         board as _board,
         community as _community,
         control_plane as _control_plane,
@@ -58,6 +59,7 @@ try:
     )
 except ImportError:
     from web import (
+        analytics as _analytics,
         board as _board,
         community as _community,
         control_plane as _control_plane,
@@ -223,10 +225,19 @@ _PRESENCE_THREAD = Thread(target=refresh_presence_counts, name="presence-counts"
 _PRESENCE_THREAD.start()
 _LOGO_THREAD = sponsors.logo_publication.start(ZHIHU.db, sponsors.render_public_logo, _PRESENCE_STOP)
 _DONATIONS_THREAD = donations.start(ZHIHU.db, _PRESENCE_STOP)
+ANALYTICS = globals().get('SHARED_ANALYTICS')
+if ANALYTICS is None:
+    _ANALYTICS_DSN = os.getenv('GOLDBACH_ANALYTICS_DSN')
+    _ANALYTICS_ROUTE = globals().get('ANALYTICS_ROUTE')
+    ANALYTICS = _analytics.Analytics(_ANALYTICS_DSN, os.getenv('WEB_ENV'), active=(
+        _analytics.ActiveSocket(*_ANALYTICS_ROUTE) if _ANALYTICS_DSN and _ANALYTICS_ROUTE else None))
+    ANALYTICS.start()
 
 
-def stop_background_threads(timeout=2.0):
+def stop_background_threads(timeout=2.0, *, close_analytics=True):
     _PRESENCE_STOP.set()
+    if close_analytics:
+        ANALYTICS.close(timeout)
     if _LOGO_THREAD is not None:
         _LOGO_THREAD.join(timeout=timeout)
     if _DONATIONS_THREAD is not None:
@@ -356,14 +367,20 @@ class Handler(
                 METRICS.record_sqlite_error()
                 _logging_util.emit_event("sqlite_error", level="ERROR", detail="page_view_counter_unavailable")
                 self.log_error("Page view counter unavailable")
+            if ANALYTICS.enabled:
+                event = _analytics.page_event(self.path, self.headers, PROBLEMS, PUBLIC_SITE)
+                if event is not None:
+                    ANALYTICS.offer(event, self.client_ip())
         close_conn = _control_plane.should_close_unread_body(self, status)
         if close_conn:
             self.close_connection = True
         self.send_response(status)
         if close_conn:
             self.send_header("Connection", "close")
-        if self.command == "GET" and status == 200 and content_type == "text/html":
-            self.renew_zhihu_session()
+        if content_type == "text/html":
+            self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+            if self.command == "GET" and status == 200:
+                self.renew_zhihu_session()
         if content_type == "application/json" or content_type.startswith("text/"):
             content_type += "; charset=utf-8"
         self.send_header("Content-Type", content_type)
@@ -382,7 +399,7 @@ class Handler(
             self.send_header("X-Request-Id", req_id)
         self.send_header("Cache-Control", cache or ("public, max-age=300" if static else "no-store"))
         self.send_header("X-Content-Type-Options", "nosniff")
-        if status != 304:
+        if status not in (204, 304):
             self.send_header("Content-Length", str(len(body)))
         if language:
             self.send_header("Content-Language", language)

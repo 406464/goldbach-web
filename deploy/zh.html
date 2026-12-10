@@ -163,7 +163,7 @@
         <p class="hero-counters"><b id="hero-sessions">—</b> 次累计会话 <span>·</span> <b id="hero-available">—</b> 条引理可领取</p>
         <div class="hero-links">
           <a class="button button-primary" href="#lemmas">查看研究地图</a>
-          <a class="button secondary" data-goldbach-only data-click-track="zhihu-question" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener noreferrer">到知乎讨论 <span aria-hidden="true">↗</span></a>
+          <a class="button secondary" data-goldbach-only data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="hero_discussion" data-destination-id="q2108591052059665116" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener">到知乎讨论 <span aria-hidden="true">↗</span></a>
           <a class="text-link hero-activity-link" href="#community">查看实时动态 <span aria-hidden="true">→</span></a>
         </div>
       </div>
@@ -221,7 +221,7 @@
         </div>
         <div class="rankings-links">
           <button type="button" class="button button-primary" id="share-card-button" data-goldbach-only>生成我的战绩分享图</button>
-          <a class="text-link" data-goldbach-only data-click-track="zhihu-question" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener noreferrer">到知乎讨论 <span aria-hidden="true">↗</span></a>
+          <a class="text-link" data-goldbach-only data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="participate_discussion" data-destination-id="q2108591052059665116" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener">到知乎讨论 <span aria-hidden="true">↗</span></a>
         </div>
       </div>
       <div class="rankings-modes" role="group" aria-label="统计时段">
@@ -336,7 +336,7 @@
         <div><h2 id="records-title">验证日志</h2><p>按运行从新到旧。一次验证尝试只判定它对应的引理。</p></div>
         <div class="heading-links">
           <a class="text-link" href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pulls">查看证明 PR 和检查 <span aria-hidden="true">↗</span></a>
-          <a class="text-link" data-goldbach-only data-click-track="zhihu-question" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener noreferrer">讨论这项进展 <span aria-hidden="true">↗</span></a>
+          <a class="text-link" data-goldbach-only data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="progress_discussion" data-destination-id="q2108591052059665116" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener">讨论这项进展 <span aria-hidden="true">↗</span></a>
         </div>
       </div>
       <div class="records-card">
@@ -420,13 +420,13 @@
                 <p>难点在于抵消要对每个充分大的 N 成立。Mangerel 在 2024 年回答了 Sarnak 提出的较弱问题，证明对充分大的 N，这些乘积中两种符号都会出现；Krishnamoorthy 的 2026 年预印本进一步给出了对几乎所有 N 的定量抵消。完整猜想还要处理可能稀疏但无限的例外目标。这一问题与哥德巴赫猜想共享 a + b = N 的加法结构，研究的是这些整数对上的 Liouville 符号抵消；它也与二点 Chowla 猜想紧密相关，后者固定差 h，考察 λ(n)λ(n+h) 的相关性。</p>
                 <p><strong>全整数证明与项目贡献。</strong>特别祝贺 @socralee：关键提交 <code>edfedd4e7e</code> 形式化了 Liouville 反射相关和在全整数范围内的 o(N) 抵消，于北京时间 2026 年 12 月 8 日 11:41:38 合入主仓。也祝贺 @saundersashley201：提交 <code>405c6b6aae</code> 给出了全整数 Möbius 对应结果，于同日 12:52:04 合入。主仓合入的两个定理都显式写有一个无零点半平面前提，证明体通过随附的 Dirichlet GRH 定理 <code>New.grh</code> 获得所需的零点信息，因此独立仓库的 <code>AllN</code> 版本可以删去这个未使用的前提；独立仓库的 Liouville 定理 <code>KcTargetThm15TwoLiouvilleAllN</code> 直接陈述了原猜想的全整数结论。</p>
                 <p>同样祝贺千早爱音（@Visio-Vanitas）：他在北京时间 12 月 4 日 22:28:45 的初始提交中写入项目手稿和 Lean 顶层规约，包含这些材料的公开推送可核验到当天 23:12:54。在统一的 Dirichlet L 函数无零点半平面假设下，手稿给出了偶数目标上接近一个对数幂的抵消估计，Lean 规约则将典型部分和例外部分的估计组合成最终上界。随后 @xilin3 和 @socralee 分别完成了偶数目标的 Möbius 和 Liouville 定量证明，@mapmaths 完成了次弧行列式组装。感谢每一位提交辅助引理、核验证明和维护工具链的贡献者。</p>
-                <p class="story-sources"><a href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener noreferrer">去知乎讨论 ↗</a><a href="https://github.com/Goldbach-Proofs/binary-goldbach-chowla" target="_blank" rel="noopener noreferrer">项目仓库 ↗</a><a href="https://doi.org/10.5281/zenodo.24971842" target="_blank" rel="noopener noreferrer">Zenodo 归档 ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS2" target="_blank" rel="noopener noreferrer">猜想原文与历史 ↗</a><a href="https://academic.oup.com/imrn/article/2024/16/11865/7704606" target="_blank" rel="noopener noreferrer">Mangerel 论文 ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS1" target="_blank" rel="noopener noreferrer">Krishnamoorthy 定理 2 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8681" target="_blank" rel="noopener noreferrer">Liouville 合入记录 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8701" target="_blank" rel="noopener noreferrer">Möbius 合入记录 ↗</a><a href="https://github.com/Visio-Vanitas/goldbach-chowla/commit/6a59896" target="_blank" rel="noopener noreferrer">初始提交 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/e7398f631e" target="_blank" rel="noopener noreferrer">次弧组装提交 ↗</a></p>
+                <p class="story-sources"><a href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2113745664840679634">去知乎讨论 ↗</a><a href="https://github.com/Goldbach-Proofs/binary-goldbach-chowla" target="_blank" rel="noopener noreferrer">项目仓库 ↗</a><a href="https://doi.org/10.5281/zenodo.24971842" target="_blank" rel="noopener noreferrer">Zenodo 归档 ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS2" target="_blank" rel="noopener noreferrer">猜想原文与历史 ↗</a><a href="https://academic.oup.com/imrn/article/2024/16/11865/7704606" target="_blank" rel="noopener noreferrer">Mangerel 论文 ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS1" target="_blank" rel="noopener noreferrer">Krishnamoorthy 定理 2 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8681" target="_blank" rel="noopener noreferrer">Liouville 合入记录 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8701" target="_blank" rel="noopener noreferrer">Möbius 合入记录 ↗</a><a href="https://github.com/Visio-Vanitas/goldbach-chowla/commit/6a59896" target="_blank" rel="noopener noreferrer">初始提交 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/e7398f631e" target="_blank" rel="noopener noreferrer">次弧组装提交 ↗</a></p>
               </div>
             </li>
             <li>
               <time datetime="2026-12-03">2026.12.03</time>
               <div><h4>哥德巴赫猜想社区协作攻克「1+2」登上知乎热榜第一</h4><p>两支华人社区队伍通过 AI 与公众协作推进哥德巴赫猜想形式化证明，相继攻克全体偶数「1+2」阶段目标，相关讨论登上知乎热榜第一。欢迎前往知乎阅读最新回应并参与公开讨论。</p>
-                <p class="story-sources"><a href="https://www.zhihu.com/question/2111218798225253899" target="_blank" rel="noopener noreferrer" data-click-track="zhihu-question">前往知乎热榜讨论 ↗</a></p>
+                <p class="story-sources"><a href="https://www.zhihu.com/question/2111218798225253899" target="_blank" rel="noopener" data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2111218798225253899">前往知乎热榜讨论 ↗</a></p>
               </div>
             </li>
             <li>
@@ -475,10 +475,10 @@
     <div class="rankings-dialog-heading"><time datetime="2026-12-08">2026.12.08</time><form method="dialog"><button autofocus>关闭</button></form></div>
     <h2 id="stage-news-title">祝贺本平台完成 Corrádi–Kátai 猜想的 Lean 4 形式化证明</h2>
     <p>从二元 Corrádi–Kátai 猜想于 1969 年提出，到全整数情形的 Lean 4 证明于 2026 年合入主仓，相隔约 57 年。独立仓库中的 AllN 定理陈述与原猜想等价，已通过独立构建和公理审计；随附的 Dirichlet GRH 形式化仍在接受数学复核。</p>
-    <div class="stage-news-actions"><a class="button" href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener noreferrer" data-news-link>去知乎讨论 ↗</a><a href="#stage-results-news">查看近期进展</a></div>
+    <div class="stage-news-actions"><a class="button" href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener" data-news-link data-partner-id="zhihu" data-placement-id="news_dialog" data-destination-id="q2113745664840679634">去知乎讨论 ↗</a><a href="#stage-results-news">查看近期进展</a></div>
   </dialog>
 
-  <footer class="footer shell"><div class="platform-credit"><img src="goldbach-icon.svg" width="38" height="38" alt=""><div><strong>数学猜想协作平台</strong><br>数学家可以担任研究管理员，把控研究方向。每个人都可以用自己的 Agent 领取引理、提交证明。<!-- footer credit --></div></div><div class="footer-links"><a href="https://www.zhihu.com/project/detail/210995" target="_blank" rel="noopener noreferrer">知乎 AI Works <span aria-hidden="true">↗</span></a><a data-click-track="zhihu-question" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener noreferrer">知乎公开讨论 <span aria-hidden="true">↗</span></a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs">平台 GitHub 仓库 <span aria-hidden="true">↗</span></a></div><!-- icp filing --></footer>
+  <footer class="footer shell"><div class="platform-credit"><img src="goldbach-icon.svg" width="38" height="38" alt=""><div><strong>数学猜想协作平台</strong><br>数学家可以担任研究管理员，把控研究方向。每个人都可以用自己的 Agent 领取引理、提交证明。<!-- footer credit --></div></div><div class="footer-links"><a href="https://www.zhihu.com/project/detail/210995" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="footer_links" data-destination-id="ai_works">知乎 AI Works <span aria-hidden="true">↗</span></a><a data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="footer_links" data-destination-id="q2108591052059665116" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener">知乎公开讨论 <span aria-hidden="true">↗</span></a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs">平台 GitHub 仓库 <span aria-hidden="true">↗</span></a></div><!-- icp filing --></footer>
   <a class="to-top" href="#top" aria-label="回到顶部" title="回到顶部"><span aria-hidden="true">↑</span></a>
   <dialog class="share-card-dialog" id="share-card-dialog" aria-labelledby="share-card-title">
     <div class="share-card-heading"><h2 id="share-card-title">生成我的分享图</h2><form method="dialog"><button>关闭</button></form></div>

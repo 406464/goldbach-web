@@ -260,7 +260,7 @@ AI_WORKS_URL = "https://www.zhihu.com/project/detail/210995"
 ZHIHU_DISCUSS_URL = "https://www.zhihu.com/question/2108591052059665116"
 
 
-def coinitiator_lockup(path, lang, prefix):
+def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
     zh = lang == "zh"
     logo_path = None
     co_url = ZHIHU_SCIENCE_URL
@@ -298,12 +298,12 @@ def coinitiator_lockup(path, lang, prefix):
     return (
         f'<div class="colophon-credits">'
         f'<span class="colophon-party"><span class="colophon-role">{initiator_role}</span>'
-        f'<a class="colophon-person" href="{INITIATOR_URL}" target="_blank" rel="noopener noreferrer">'
+        f'<a class="colophon-person" href="{INITIATOR_URL}" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="{placement}" data-destination-id="initiator">'
         f'<span class="author-avatar" aria-hidden="true">L<img src="{escape(avatar_url)}" alt="" loading="eager" referrerpolicy="no-referrer"></span>'
         f'<strong>@lifesize</strong></a></span>'
         f'<span class="colophon-sep" aria-hidden="true"></span>'
         f'<span class="colophon-party colophon-party-co"><span class="colophon-role">{co_role}</span>'
-        f'<a class="colophon-org" href="{escape(co_url)}" target="_blank" rel="noopener noreferrer ugc nofollow">'
+        f'<a class="colophon-org" href="{escape(co_url)}" target="_blank" rel="noopener ugc nofollow" data-partner-id="zhihu" data-placement-id="{placement}" data-destination-id="science">'
         f'{co_content}</a></span>'
         f'</div>'
     )
@@ -321,20 +321,20 @@ def hero_origin_note(lang, *, goldbach=True):
             '<div class="hero-origin">'
             '<p>由 @lifesize 发起 · 知乎科学联合推动，知乎答主 lifesize 在知乎 AI4S 讨论社群「知乎 研 Club」中发起本次活动。</p>'
             f'<p>知乎科学持续支持研究者连接、公开讨论与阶段成果传播。'
-            f'<a href="{AI_WORKS_URL}" target="_blank" rel="noopener noreferrer">知乎 AI Works 入口 <span aria-hidden="true">↗</span></a></p>'
+            f'<a href="{AI_WORKS_URL}" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="hero_origin" data-destination-id="ai_works">知乎 AI Works 入口 <span aria-hidden="true">↗</span></a></p>'
             '</div>'
         )
     return (
         '<div class="hero-origin">'
         '<p>Initiated by @lifesize and co-promoted with Zhihu Science; Zhihu creator lifesize launched this effort in the Zhihu AI4S community “Zhihu Yan Club”.</p>'
         f'<p>Zhihu Science supports connecting researchers, open discussion, and sharing milestones. '
-        f'<a href="{AI_WORKS_URL}" target="_blank" rel="noopener noreferrer">Zhihu AI Works <span aria-hidden="true">↗</span></a></p>'
+        f'<a href="{AI_WORKS_URL}" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="hero_origin" data-destination-id="ai_works">Zhihu AI Works <span aria-hidden="true">↗</span></a></p>'
         '</div>'
     )
 
 
 def footer_credit(path, lang, prefix):
-    return f'<div class="footer-credit-line">{coinitiator_lockup(path, lang, prefix)}</div>'
+    return f'<div class="footer-credit-line">{coinitiator_lockup(path, lang, prefix, placement="footer_colophon")}</div>'
 
 
 def wall(path, lang, prefix):
@@ -353,7 +353,11 @@ def wall(path, lang, prefix):
             image = (f'<img loading="lazy" decoding="async" '
                      f'src="{src}" alt="{alt}">')
             if website:
-                image = website_link(website, image)
+                partner = 'zhihu' if name == '知乎科学' else f'sponsor_{ident}'
+                destination = 'science' if partner == 'zhihu' else 'website'
+                image = (f'<a href="{escape(website)}" target="_blank" rel="noopener ugc nofollow" '
+                         f'data-partner-id="{partner}" data-placement-id="wall_{kind}" '
+                         f'data-destination-id="{destination}">{image}</a>')
             cards.append(f'<figure>{image}<figcaption>{escape(name)}</figcaption></figure>')
         grid = f'<div class="sponsor-grid">{"".join(cards)}</div>' if cards else ""
         sections.append(f'<section class="shell sponsor-wall sponsor-wall-{kind}" id="{meta["wall"]}">'
@@ -427,7 +431,7 @@ def tip_notice(lang):
              else "可以请小站熬夜维护服务器的同学喝一杯瑞幸咖啡吗 谢谢喵！（赞助时请备注好单位名称，审核通过速度+10）")
     action = "Go to Afdian" if lang == "en" else "前往赞助"
     return (f'<div class="tip"><div><strong>{AFDIAN_LOGO}{heading}</strong><p>{pitch}</p>'
-            f'<p><a class="tip-button" href="{AFDIAN_URL}" target="_blank" rel="noopener noreferrer">{action}</a></p></div></div>')
+            f'<p><a class="tip-button" href="{AFDIAN_URL}" target="_blank" rel="noopener" data-partner-id="afdian" data-placement-id="sponsor_tip" data-destination-id="donate">{action}</a></p></div></div>')
 
 
 def session_profile(row):

@@ -45,6 +45,7 @@ guard = threading.Lock()
 generation = None
 handler = None
 current_app = None
+analytics_route = None
 
 
 def _build_access_logger():
@@ -155,6 +156,9 @@ def legacy_request_handler():
         runtime_overlay, overlay_from_fallback = _resolve_runtime_overlay(snapshot, catalogue_rev)
         spec=importlib.util.spec_from_file_location("goldbach_site",WEB/"server.py")
         app=importlib.util.module_from_spec(spec)
+        app.ANALYTICS_ROUTE=analytics_route
+        if analytics_route is not None and old_app is not None:
+            app.SHARED_ANALYTICS=getattr(old_app, 'ANALYTICS', None)
         app.DATA_SNAPSHOT=snapshot
         app.VERIFIED_IMPORTS_MAP=verified_imports_map
         if overlay_from_fallback and runtime_overlay is not None:
@@ -194,7 +198,10 @@ def legacy_request_handler():
             )).encode("utf-8")
         except Exception:
             if hasattr(app, "stop_background_threads"):
-                app.stop_background_threads()
+                if getattr(app, 'SHARED_ANALYTICS', None) is None:
+                    app.stop_background_threads()
+                else:
+                    app.stop_background_threads(close_analytics=False)
             raise
 
         def live_graph_overlay(task_id, desk_slug):
@@ -416,7 +423,10 @@ def legacy_request_handler():
         handler=Site;generation=snapshot;current_app=app
         if old_app is not None and hasattr(old_app, "stop_background_threads"):
             try:
-                old_app.stop_background_threads()
+                if analytics_route is None:
+                    old_app.stop_background_threads()
+                else:
+                    old_app.stop_background_threads(close_analytics=False)
             except Exception:
                 pass
         return handler

@@ -30,7 +30,8 @@ def atomic(path, data):
 
 def health(slot, sha):
     cred=(Path(os.environ["CREDENTIALS_DIRECTORY"])/"staging-basic").read_bytes().strip()
-    headers={"Authorization":"Basic "+base64.b64encode(cred).decode()}
+    headers={"Authorization":"Basic "+base64.b64encode(cred).decode(),
+             "User-Agent":"Goldbach-HealthBot/1.0"}
     for path in ("/health","/"):
         conn=HTTPConnection("localhost",timeout=4)
         conn.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
