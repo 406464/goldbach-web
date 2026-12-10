@@ -24,7 +24,7 @@ DO $$ BEGIN
     RAISE EXCEPTION 'prod writer accepted staging coverage';
   EXCEPTION WHEN insufficient_privilege THEN NULL; END;
   BEGIN
-    INSERT INTO raw.event_coverage_slots VALUES ('prod', date_trunc('minute', now()), gen_random_uuid());
+    INSERT INTO raw.event_coverage_slots VALUES ('prod', date_trunc('minute', statement_timestamp()), gen_random_uuid());
     RAISE EXCEPTION 'writer sealed an open slot';
   EXCEPTION WHEN check_violation THEN NULL; END;
   IF has_table_privilege(current_user, 'raw.event_coverage_slots', 'SELECT,UPDATE,DELETE')
@@ -87,7 +87,9 @@ BEGIN
   IF NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d AND status = 'complete' AND page_views = 1 AND outbound_clicks = 0) THEN RAISE EXCEPTION 'Shanghai midnight or deduplication is wrong'; END IF;
   IF NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d+1 AND status = 'complete' AND page_views = 0 AND outbound_clicks = 0 AND clipboard_successes = 0) THEN RAISE EXCEPTION 'complete empty day must produce zeroes'; END IF;
   IF NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d+2 AND status = 'missing' AND page_views IS NULL) THEN RAISE EXCEPTION 'an incomplete historical day must remain missing'; END IF;
-  IF NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d+3 AND status = 'partial' AND page_views IS NULL) THEN RAISE EXCEPTION 'an empty open day must remain partial'; END IF;
+  IF NOT EXISTS (SELECT FROM mart.prod_event_days
+                 WHERE day = (snapshot_at AT TIME ZONE 'Asia/Shanghai')::date
+                   AND status = 'partial' AND page_views IS NULL) THEN RAISE EXCEPTION 'an empty open day must remain partial'; END IF;
   IF NOT EXISTS (SELECT FROM mart.prod_traffic_daily WHERE day = d AND source = 'zhihu_app' AND event_count = 1) THEN RAISE EXCEPTION 'Zhihu App classification is wrong'; END IF;
   IF has_schema_privilege(current_user, 'raw', 'USAGE') OR has_table_privilege(current_user, 'mart.staging_event_days', 'SELECT') OR has_table_privilege(current_user, 'mart.event_days', 'SELECT') OR has_schema_privilege(current_user, 'research', 'USAGE') THEN RAISE EXCEPTION 'prod Grafana isolation failed'; END IF;
 END $$;
@@ -149,7 +151,7 @@ INSERT INTO mart.event_days (environment, day, status, snapshot_at)
 SELECT environment, current_setting('analytics.test_today')::date + day_offset, status, '2000-01-01 UTC'
 FROM (VALUES ('prod', -32, 'complete'), ('prod', -15, 'complete'),
              ('prod', -14, 'missing'), ('prod', -13, 'partial'), ('prod', -12, 'partial'),
-             ('staging', -32, 'partial')) AS fixture(environment, day_offset, status);
+             ('staging', -33, 'partial')) AS fixture(environment, day_offset, status);
 INSERT INTO mart.traffic_counts (environment, day, event_type, event_count)
 SELECT environment, day, 'page_view', 9
 FROM mart.event_days WHERE status <> 'missing';
@@ -157,7 +159,7 @@ FROM mart.event_days WHERE status <> 'missing';
 SET ROLE analytics_coverage;
 INSERT INTO raw.event_coverage (environment, day, status)
 SELECT environment, current_setting('analytics.test_today')::date + day_offset, 'complete'
-FROM (VALUES ('staging', -32), ('staging', -31), ('staging', -30), ('staging', -29),
+FROM (VALUES ('staging', -33), ('staging', -32), ('staging', -31), ('staging', -28),
              ('prod', -14), ('prod', -12)) AS fixture(environment, day_offset);
 RESET ROLE;
 SET ROLE ingestor;
@@ -176,7 +178,7 @@ RESET ROLE;
 SET ROLE ingestor_staging;
 INSERT INTO raw.events (environment, client_event_id, event_type, received_at)
 VALUES ('staging', '00000000-0000-0000-0000-000000000005', 'page_view',
-        ((current_setting('analytics.test_today')::date - 30)::timestamp
+        ((current_setting('analytics.test_today')::date - 31)::timestamp
          AT TIME ZONE 'Asia/Shanghai') + interval '23 hours 59 minutes 59 seconds');
 RESET ROLE;
 
@@ -188,7 +190,7 @@ DO $$
 DECLARE d date := current_setting('analytics.test_today')::date;
 BEGIN
   IF NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d-12 AND status = 'complete' AND page_views = 1)
-     OR NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-29 AND status = 'complete' AND page_views = 0) THEN
+     OR NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-28 AND status = 'complete' AND page_views = 0) THEN
     RAISE EXCEPTION 'default recovery did not replace a retained historical partial';
   END IF;
   IF NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d-11 AND status = 'complete' AND page_views = 1)
@@ -196,10 +198,10 @@ BEGIN
      OR NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d-13 AND status = 'missing' AND page_views IS NULL) THEN
     RAISE EXCEPTION 'default recovery did not use each environment''s coverage for the gap';
   END IF;
-  IF NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-32 AND status = 'missing' AND page_views IS NULL)
-     OR NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-30 AND status = 'missing' AND page_views IS NULL)
+  IF NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-33 AND status = 'missing' AND page_views IS NULL)
+     OR NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-32 AND status = 'missing' AND page_views IS NULL)
      OR NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-31 AND status = 'missing' AND page_views IS NULL)
-     OR EXISTS (SELECT FROM mart.staging_traffic_daily WHERE day IN (d-30, d-31, d-32)) THEN
+     OR EXISTS (SELECT FROM mart.staging_traffic_daily WHERE day IN (d-33, d-32, d-31)) THEN
     RAISE EXCEPTION 'raw retention cutoff must make an unrecoverable partial or gap missing';
   END IF;
   IF NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d-15 AND status = 'complete' AND page_views = 9 AND snapshot_at = '2000-01-01 UTC')
@@ -217,8 +219,11 @@ DECLARE d date := current_setting('analytics.test_today')::date;
 BEGIN
   IF NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d-14 AND status = 'complete' AND page_views = 0)
      OR NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d-15 AND status = 'missing')
-     OR NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-30 AND status = 'missing')
-     OR NOT EXISTS (SELECT FROM mart.prod_event_days WHERE day = d AND status = 'partial') THEN
+     OR NOT EXISTS (SELECT FROM mart.staging_event_days WHERE day = d-31 AND status = 'missing')
+     OR NOT EXISTS (SELECT FROM mart.prod_event_days
+                    WHERE snapshot_at = (SELECT max(snapshot_at) FROM mart.prod_event_days)
+                      AND day = (snapshot_at AT TIME ZONE 'Asia/Shanghai')::date
+                      AND status = 'partial') THEN
     RAISE EXCEPTION 'manual 30-day rebuild did not refresh its requested window including today';
   END IF;
 END $$;

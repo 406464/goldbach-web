@@ -95,20 +95,55 @@ class AnalyticsTest(unittest.TestCase):
         self.assertFalse(Analytics('', 'production').offer(event, 'ip'))
         self.assertFalse(Analytics('dsn', 'local').offer(event, 'ip'))
         collector = Analytics('dsn', 'staging', capacity=2)
-        self.assertTrue(collector.offer(event, 'ip'))
-        self.assertTrue(collector.offer(event, 'ip'))
-        self.assertFalse(collector.offer(event, 'ip'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'ip'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'ip'))
+        self.assertFalse(collector.offer(browser_event(self.click()), 'ip'))
         row = collector.queue.get_nowait()
         self.assertEqual(row[0], 'staging')
         self.assertNotIn('ip', row)
 
     def test_rate_limit_is_per_client(self):
-        event = browser_event(self.click())
         collector = Analytics('dsn', 'production')
         for _ in range(60):
-            self.assertTrue(collector.offer(event, 'first'))
-        self.assertFalse(collector.offer(event, 'first'))
-        self.assertTrue(collector.offer(event, 'second'))
+            self.assertTrue(collector.offer(browser_event(self.click()), 'first'))
+        self.assertFalse(collector.offer(browser_event(self.click()), 'first'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'second'))
+
+    def test_duplicate_events_do_not_consume_queue_space_or_event_quota(self):
+        from unittest.mock import patch
+
+        collector = Analytics('dsn', 'production')
+        event = browser_event(self.click())
+        with patch('web.analytics.time.monotonic', return_value=120):
+            self.assertTrue(collector.offer(event, 'ip'))
+            for _ in range(60):
+                collector.offer(event, 'ip')
+            self.assertTrue(collector.offer(browser_event(self.click()), 'ip'))
+        self.assertEqual(collector.queue.qsize(), 2)
+        self.assertEqual(collector.status()['rate_limited'], 0)
+
+    def test_postgres_connection_requires_explicit_tcp_hosts(self):
+        try:
+            import psycopg
+        except ImportError:
+            self.skipTest('requires psycopg')
+        for dsn in ('dbname=test', 'host=/tmp dbname=test', 'host=@postgres dbname=test',
+                    "host='db.example.test,/tmp' dbname=test", "host='db.example.test,' dbname=test"):
+            with self.subTest(dsn=dsn):
+                connect = Mock()
+                with self.assertRaises(ValueError):
+                    Analytics(dsn, 'staging')._connect(connect)
+                connect.assert_not_called()
+
+    def test_postgres_tcp_connection_forces_tls_not_gss(self):
+        try:
+            import psycopg
+        except ImportError:
+            self.skipTest('requires psycopg')
+        connect = Mock()
+        Analytics('host=db.example.test sslmode=disable gssencmode=prefer', 'staging')._connect(connect)
+        self.assertEqual(connect.call_args.kwargs['sslmode'], 'verify-full')
+        self.assertEqual(connect.call_args.kwargs['gssencmode'], 'disable')
 
     def test_daily_report_labels_limit_as_filter_and_points_to_drop_counter(self):
         root = Path(__file__).resolve().parents[1] / 'ops' / 'analytics' / 'grafana' / 'dashboards'
@@ -123,11 +158,10 @@ class AnalyticsTest(unittest.TestCase):
     def test_rate_limit_is_counted_separately_without_a_coverage_hole(self):
         collector = Analytics('dsn', 'staging', active=lambda: True)
         _, run, at, stamps = self.coverage_clock(collector)
-        event = browser_event(self.click())
         run(75)
         for _ in range(60):
-            self.assertTrue(collector.offer(event, 'first'))
-        self.assertFalse(collector.offer(event, 'first'))
+            self.assertTrue(collector.offer(browser_event(self.click()), 'first'))
+        self.assertFalse(collector.offer(browser_event(self.click()), 'first'))
         run(120)
         self.assertEqual(stamps(), [at(60)])
         self.assertEqual(collector.status()['rate_limited'], 1)
@@ -276,14 +310,14 @@ class AnalyticsTest(unittest.TestCase):
                 self.assertEqual(collector.status()['sink_dropped'], 1)
                 reported.clear()
                 self.assertTrue(collector.offer(event, 'second'))
-                self.assertTrue(reported.wait(3), 'writer started another blocking resolution')
+                self.assertTrue(reported.wait(3), 'failed batch kept the event in the dedupe cache')
                 self.assertEqual(collector.status()['sink_dropped'], 2)
                 self.assertEqual(len(resolve_count), 1)
                 closed = threading.Event()
                 late.close.side_effect = closed.set
                 release.set()
                 self.assertTrue(closed.wait(2), 'late connection was not closed')
-                self.assertTrue(collector.offer(event, 'third'))
+                self.assertTrue(collector.offer(browser_event(self.click()), 'third'))
             finally:
                 release.set()
                 collector.close(3)
@@ -357,15 +391,14 @@ class AnalyticsTest(unittest.TestCase):
     def test_boundary_batch_and_seal_are_ordered_with_event_offers(self):
         collector = Analytics('dsn', 'staging', active=lambda: True)
         sink, run, at, stamps = self.coverage_clock(collector)
-        event = browser_event(self.click())
         run(119)
-        self.assertTrue(collector.offer(event, 'a'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'a'))
 
         def offer_after_seal(rows, slot):
             self.assertEqual(slot, at(60))
             self.assertEqual([row[3] for row in rows], [at(119)])
             self.tick = 119  # Even a wall clock step cannot put a later offer in the sealed slot.
-            self.assertTrue(collector.offer(event, 'b'))
+            self.assertTrue(collector.offer(browser_event(self.click()), 'b'))
             return len(rows)
 
         sink.side_effect = offer_after_seal
@@ -377,11 +410,10 @@ class AnalyticsTest(unittest.TestCase):
     def test_overflow_at_minute_boundary_only_invalidates_new_minute(self):
         collector = Analytics('dsn', 'staging', capacity=1, active=lambda: True)
         _, run, at, stamps = self.coverage_clock(collector)
-        event = browser_event(self.click())
         run(119)
         self.tick = 120
-        self.assertTrue(collector.offer(event, 'a'))
-        self.assertFalse(collector.offer(event, 'a'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'a'))
+        self.assertFalse(collector.offer(browser_event(self.click()), 'a'))
         collector._flush([])
         run(240)
         self.assertEqual(stamps(), [at(60), at(180)])
@@ -389,13 +421,12 @@ class AnalyticsTest(unittest.TestCase):
     def test_multiple_pending_overflows_survive_a_clock_excursion(self):
         collector = Analytics('dsn', 'staging', capacity=1, active=lambda: True)
         _, run, at, stamps = self.coverage_clock(collector)
-        event = browser_event(self.click())
         run(119)
         self.tick = 120
-        self.assertTrue(collector.offer(event, 'a'))
-        self.assertFalse(collector.offer(event, 'a'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'a'))
+        self.assertFalse(collector.offer(browser_event(self.click()), 'a'))
         self.wall_offset = 120
-        self.assertFalse(collector.offer(event, 'a'))
+        self.assertFalse(collector.offer(browser_event(self.click()), 'a'))
         self.wall_offset = 0
         collector._flush([])
         run(360)
@@ -406,13 +437,12 @@ class AnalyticsTest(unittest.TestCase):
 
         collector = Analytics('dsn', 'staging', capacity=1, active=lambda: True)
         _, run, at, stamps = self.coverage_clock(collector)
-        event = browser_event(self.click())
         run(119)
         self.tick = 120
         with patch('web.analytics.MAX_PENDING_OVERFLOW_SLOTS', 2, create=True):
-            self.assertTrue(collector.offer(event, 'a'))
+            self.assertTrue(collector.offer(browser_event(self.click()), 'a'))
             for self.wall_offset in (0, 120, 240, 360):
-                self.assertFalse(collector.offer(event, 'a'))
+                self.assertFalse(collector.offer(browser_event(self.click()), 'a'))
         self.wall_offset = 0
         collector._flush([])
         run(600)
@@ -421,10 +451,9 @@ class AnalyticsTest(unittest.TestCase):
     def test_clock_rollback_cannot_reopen_a_sealed_overflow_minute(self):
         collector = Analytics('dsn', 'staging', capacity=1, active=lambda: True)
         _, run, at, stamps = self.coverage_clock(collector)
-        event = browser_event(self.click())
         run(119)
-        self.assertTrue(collector.offer(event, 'a'))
-        self.assertFalse(collector.offer(event, 'a'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'a'))
+        self.assertFalse(collector.offer(browser_event(self.click()), 'a'))
         run(120)
         self.wall_offset = -120
         run(300)
@@ -433,12 +462,11 @@ class AnalyticsTest(unittest.TestCase):
     def test_overflow_and_failed_event_batch_leave_holes(self):
         collector = Analytics('dsn', 'staging', capacity=1, active=lambda: True)
         sink, run, at, stamps = self.coverage_clock(collector)
-        event = browser_event(self.click())
         run(75)
-        self.assertTrue(collector.offer(event, 'a'))
-        self.assertFalse(collector.offer(event, 'a'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'a'))
+        self.assertFalse(collector.offer(browser_event(self.click()), 'a'))
         run(130)
-        self.assertTrue(collector.offer(event, 'a'))
+        self.assertTrue(collector.offer(browser_event(self.click()), 'a'))
         sink.side_effect = OSError('failed batch')
         with self.assertRaises(OSError):
             run(131)

@@ -83,11 +83,25 @@ class ComposeProdLimitTests(unittest.TestCase):
 
     def test_analytics_is_a_production_web_only_opt_in(self):
         assets, web = self.text.split("\n  web:\n", 1)
-        self.assertNotRegex(assets, r"ANALYTICS_DSN|PGPASSFILE|PGSSLROOTCERT|:/routing:")
+        self.assertNotRegex(assets, r"ANALYTICS_|PGPASSFILE|PGSSLROOTCERT|:/analytics-credentials:|:/routing:")
         self.assertRegex(web, r"(?m)^      GOLDBACH_ANALYTICS_DSN: \$\{PROD_ANALYTICS_DSN:-\}$")
-        self.assertRegex(web, r"(?m)^      PGPASSFILE: /credentials/analytics-prod\.pgpass$")
-        self.assertRegex(web, r"(?m)^      PGSSLROOTCERT: /credentials/analytics-prod-ca\.pem$")
+        self.assertRegex(web, r"(?m)^      PGPASSFILE: /analytics-credentials/analytics-prod\.pgpass$")
+        self.assertRegex(web, r"(?m)^      PGSSLROOTCERT: /analytics-credentials/analytics-prod-ca\.pem$")
+        self.assertIn(
+            "      - ${PROD_ANALYTICS_CREDENTIALS_DIRECTORY:-/run/goldbach-analytics-disabled}:/analytics-credentials:ro",
+            web.splitlines(),
+        )
         self.assertRegex(web, r"(?m)^      - \$\{CREDENTIALS_DIRECTORY:\?\}:/credentials:ro$")
+        env = (ROOT / "ops" / "example.env").read_text(encoding="utf-8")
+        self.assertRegex(env, r"(?m)^PROD_ANALYTICS_DSN=$")
+        self.assertRegex(env, r"(?m)^PROD_ANALYTICS_CREDENTIALS_DIRECTORY=$")
+
+    def test_web_mounts_the_dual_slot_root_read_only(self):
+        web = self.text.split("\n  web:\n", 1)[1]
+        self.assertIn(
+            "      - ${COMPOSE_ROOT:-/opt/goldbach-web-compose}:/routing:ro",
+            web.splitlines(),
+        )
 
     def test_no_alternative_resource_limit_syntax(self):
         for key in ("deploy", "resources", "limits", "cpus"):
@@ -114,14 +128,63 @@ class ComposeStagingAnalyticsTests(unittest.TestCase):
         env = (ROOT / "ops" / "example.env").read_text(encoding="utf-8")
         self.assertRegex(env, r"(?m)^STAGING_ANALYTICS_DSN=$")
 
-    def test_password_and_ca_use_the_read_only_credentials_mount(self):
-        self.assertRegex(self.text, r"(?m)^      PGPASSFILE: /credentials/analytics-staging\.pgpass$")
-        self.assertRegex(self.text, r"(?m)^      PGSSLROOTCERT: /credentials/analytics-staging-ca\.pem$")
+    def test_password_and_ca_use_a_separate_read_only_mount(self):
+        self.assertRegex(self.text, r"(?m)^      PGPASSFILE: /analytics-credentials/analytics-staging\.pgpass$")
+        self.assertRegex(self.text, r"(?m)^      PGSSLROOTCERT: /analytics-credentials/analytics-staging-ca\.pem$")
+        self.assertIn(
+            "      - ${STAGING_ANALYTICS_CREDENTIALS_DIRECTORY:-/run/goldbach-analytics-disabled}:/analytics-credentials:ro",
+            self.text.splitlines(),
+        )
         self.assertRegex(self.text, r"(?m)^      - \$\{CREDENTIALS_DIRECTORY:\?\}:/credentials:ro$")
+        self.assertIn("      - ${COMPOSE_ROOT:?}:/routing:ro", self.text.splitlines())
+        env = (ROOT / "ops" / "example.env").read_text(encoding="utf-8")
+        self.assertRegex(env, r"(?m)^STAGING_ANALYTICS_CREDENTIALS_DIRECTORY=$")
 
-    def test_rollup_service_enforces_verify_full_tls(self):
-        unit = (ROOT / "ops" / "systemd" / "goldbach-analytics-rollup.service").read_text(encoding="utf-8")
-        self.assertRegex(unit, r"(?m)^Environment=PGSSLMODE=verify-full$")
+
+class SystemdAnalyticsRollupTests(unittest.TestCase):
+    def setUp(self):
+        self.unit = (ROOT / "ops" / "systemd" / "goldbach-analytics-rollup.service").read_text(encoding="utf-8")
+        self.command = re.search(r"(?m)^ExecStart=(.*)$", self.unit.replace("\\\n", " ")).group(1)
+
+    def test_dynamic_user_reads_only_the_systemd_password_credential(self):
+        self.assertRegex(self.unit, r"(?m)^DynamicUser=yes$")
+        self.assertRegex(self.unit, r"(?m)^LoadCredential=analytics-rollup\.pgpass:/etc/goldbach-web/analytics-rollup\.pgpass$")
+        self.assertRegex(self.unit, r"(?m)^UnsetEnvironment=PGPASSWORD$")
+        self.assertRegex(self.unit, r"(?m)^RuntimeDirectory=goldbach-analytics-rollup$")
+        self.assertRegex(self.unit, r"(?m)^RuntimeDirectoryMode=0700$")
+        self.assertRegex(self.unit, r"(?m)^ExecStartPre=/usr/bin/install -m 0600 %d/analytics-rollup\.pgpass %t/goldbach-analytics-rollup/pgpass$")
+        self.assertIn("%t/goldbach-analytics-rollup/pgpass", self.command)
+        self.assertIn('PGPASSFILE="$$1"', self.command)
+        self.assertIn("--no-password", self.command)
+
+    def test_rollup_pins_tls_and_allows_only_explicit_libpq_environment(self):
+        self.assertIn("exec /usr/bin/env -i ", self.command)
+        env = self.command.split("exec /usr/bin/env -i ", 1)[1].split("/usr/bin/psql", 1)[0]
+        self.assertCountEqual(re.findall(r"\b(PG[A-Z_]+)=", env), [
+            "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGSSLROOTCERT", "PGPASSFILE",
+            "PGSSLMODE", "PGGSSENCMODE", "PGCONNECT_TIMEOUT", "PGAPPNAME", "PGOPTIONS",
+        ])
+        self.assertIn("PGSSLMODE=verify-full", env)
+        self.assertIn("PGGSSENCMODE=disable", env)
+        self.assertNotIn("--dbname", self.command)
+
+    def test_rollup_requires_a_single_tcp_host(self):
+        self.assertIn('case "$${PGHOST:-}" in', self.command)
+        self.assertIn('""|*[!a-zA-Z0-9.-]*)', self.command)
+        self.assertRegex(self.command, r"exit [1-9][0-9]*;;\s*esac;")
+        self.assertIn('PGHOST="$$PGHOST"', self.command)
+        self.assertIn('case "$${PGDATABASE:-}" in', self.command)
+        self.assertIn('""|*[!a-zA-Z0-9_.-]*)', self.command)
+        self.assertIn('case "$$port" in', self.command)
+        self.assertIn('0*|*[!0-9]*|??????*)', self.command)
+        self.assertIn('[ "$$port" -le 65535 ]', self.command)
+        self.assertIn('PGPORT="$$port"', self.command)
+
+    def test_smoke_checks_open_day_against_rollup_snapshot(self):
+        smoke = (ROOT / "ops" / "analytics" / "smoke.sql").read_text(encoding="utf-8")
+        self.assertEqual(smoke.count("(snapshot_at AT TIME ZONE 'Asia/Shanghai')::date"), 2)
+        self.assertNotIn("WHERE day = d+3 AND status = 'partial'", smoke)
+        self.assertNotIn("WHERE day = d AND status = 'partial'", smoke)
 
 
 if __name__ == "__main__":

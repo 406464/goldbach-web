@@ -192,6 +192,7 @@ class Analytics:
         self.queue = Queue(maxsize=capacity)
         self._lock = Lock()
         self._clients = {}
+        self._recent_events = {}
         self._window = 0
         self._salt = os.urandom(16)
         self._counts = dict(queued=0, committed=0, rate_limited=0, overflow=0, sink_dropped=0)
@@ -236,6 +237,9 @@ class Analytics:
             if self._window != window:
                 self._window = window
                 self._clients.clear()
+                self._recent_events.clear()
+            if event.client_event_id in self._recent_events:
+                return True
             if self._clients.get(key, 0) >= 60 or (key not in self._clients and len(self._clients) >= 4096):
                 self._counts['rate_limited'] += 1
                 return False
@@ -257,6 +261,9 @@ class Analytics:
                             first, last = self._overflow_range or (slot, slot)
                             self._overflow_range = min(first, slot), max(last, slot)
                 return False
+            if len(self._recent_events) >= 8192:
+                del self._recent_events[next(iter(self._recent_events))]
+            self._recent_events[event.client_event_id] = received
             self._counts['queued'] += 1
             self._wake.set()
         return True
@@ -268,8 +275,14 @@ class Analytics:
 
         def attempt():
             try:
+                from psycopg.conninfo import conninfo_to_dict
+
+                hosts = conninfo_to_dict(self._dsn).get('host', '').split(',')
+                if any(not host or host.startswith(('/', '@')) or '\\' in host for host in hosts):
+                    raise ValueError('analytics database requires explicit TCP hosts')
                 conn = connect(
                     self._dsn, connect_timeout=CONNECT_DEADLINE_SECONDS, sslmode='verify-full',
+                    gssencmode='disable',
                     application_name='goldbach-analytics-v2', autocommit=True,
                 )
             except Exception as error:
@@ -384,6 +397,9 @@ class Analytics:
             self._sample = self._next_slot = None
             with self._lock:
                 self._counts['sink_dropped'] += len(rows)
+                for _, event_id, _, received, *_ in rows:
+                    if self._recent_events.get(event_id) is received:
+                        del self._recent_events[event_id]
             raise
         with self._lock:
             self._counts['committed'] += inserted

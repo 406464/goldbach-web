@@ -7,7 +7,9 @@
 
 ## Analytics
 
-Leave `PROD_ANALYTICS_DSN` empty until the production routing mount and database access have been verified. Set it only in the production environment file, without an inline password. The Web service uses `sslmode=verify-full` and reads `analytics-prod.pgpass` (mode `0600`) and `analytics-prod-ca.pem` from the existing read-only credentials mount; the assets job receives neither setting. Automatic coverage requires a read-only `/routing` view in which `active.sock` and its relative slot target resolve to the same Unix socket inode used by the proxy. Without that proof the writer does not confirm coverage.
+Analytics is disabled while `PROD_ANALYTICS_DSN` is empty. To opt in, set `PROD_ANALYTICS_DSN` in `prod.env` with `sslmode=verify-full` and no inline password, and set `PROD_ANALYTICS_CREDENTIALS_DIRECTORY` to an absolute, dedicated host directory. Put `analytics-prod.pgpass` (owned by `PROD_UID`, mode `0600`) and `analytics-prod-ca.pem` (readable by Web) there. Web mounts it read-only at `/analytics-credentials`. Keep the directory outside `CREDENTIALS_DIRECTORY`, `ASSET_CREDENTIALS_DIRECTORY`, the routing root, and all other shared mounts; remove any old copies from shared credentials before enabling. The assets job runs as the same UID, so file permissions alone do not isolate these credentials. Leave `/run/goldbach-analytics-disabled` empty; it is the default bind source when no directory is configured.
+
+Web mounts `${COMPOSE_ROOT:-/opt/goldbach-web-compose}` read-only at `/routing`. This must be the parent of `active.sock`, `blue/`, and `green/`; if using a non-default layout, pass `COMPOSE_ROOT` in `prod.env`. Keep `active.sock` relative (`blue/site.sock` or `green/site.sock`), so the target resolves under `/routing` inside either slot. Before enabling analytics, verify that `stat -L` reports the same device and inode for `/routing/active.sock` and `/socket/site.sock` inside the active Web container, that they differ inside the standby container, and that the comparison reverses after a health-gated switch. The writer does not confirm coverage without this route proof.
 
 ## OSS and CDN
 
