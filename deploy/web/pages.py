@@ -3,7 +3,6 @@
 from html import escape
 import json
 import re
-import sqlite3
 from urllib.parse import parse_qs
 
 try:
@@ -261,35 +260,13 @@ def problem_page(app, page, slug, lang):
 
 
 def problem_card(app, slug, data, lang):
-    zh = lang == "zh"
-    try:
-        _, meta = app.board_snapshot_bundle(app.DESKS[slug])
-        assignments = app.desk_claim_counts(app.DESKS[slug])
-        verified = meta["accepted"]
-        published = meta["published"]
-        available = sum(app.claimable(gap, assignments) for gap in meta["available_base"])
-        active = assignments.keys() - meta["resolved_ids"]
-    except sqlite3.Error:
-        progress = "暂时无法读取进度" if zh else "Progress temporarily unavailable"
-    else:
-        progress = (
-            f"Lean 已核验 {verified}/{published} · {available} 条可领取"
-            if zh
-            else f"Lean verified {verified}/{published} · {available} available"
-        )
-        running = [title for _, title, _, tasks, _ in app.desk_routes(slug, lang) if active.intersection(tasks)]
-        activity = (
-            ("进行中 · " if zh else "In progress · ") + ("、" if zh else ", ").join(running)
-            if running
-            else ("当前无活跃路线" if zh else "No active routes")
-        )
-        progress += f'<span class="desk-running">{escape(activity)}</span>'
+    """Static directory card. Live progress is deliberately not read here: the per-desk board
+    snapshot, claim counts and route scan made the directory tens of seconds to minutes under load."""
     url = "../" if slug == "goldbach" else slug + "/"
     anchor = "#lemmas" if slug == "goldbach" else "#roadmap"
     return (
         f'<a class="problem-card" href="{url}?lang={lang}{anchor}"><span class="problem-formula">{problem_formula(data)}</span>'
-        f'<h2>{escape(data["title"][lang])}</h2><p>{escape(data["question"][lang])}</p>'
-        f'<p class="problem-progress">{progress}</p></a>'
+        f'<h2>{escape(data["title"][lang])}</h2><p>{escape(data["question"][lang])}</p></a>'
     )
 
 
@@ -344,11 +321,11 @@ def directory_page(app, lang):
         if slug not in hidden_desks
     )
     if TWIN_PRIMES_SLUG not in app.PROBLEMS and TWIN_PRIMES_SLUG not in hidden_desks:
-        title, question, status, *_ = TWIN_PRIMES_COPY[lang]
+        title, question, *_ = TWIN_PRIMES_COPY[lang]
         cards += (
             f'<a class="problem-card" href="{TWIN_PRIMES_SLUG}/?lang={lang}">'
             f'<span class="problem-formula">{TWIN_PRIMES_FORMULA}</span>'
-            f'<h2>{title}</h2><p>{question}</p><p class="problem-progress">{status}</p></a>'
+            f'<h2>{title}</h2><p>{question}</p></a>'
         )
     return f"""<!doctype html>
 <html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
