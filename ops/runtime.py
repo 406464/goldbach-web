@@ -42,9 +42,13 @@ POOL = Path(os.environ["DATA_ROOT"])
 STATE = Path(os.environ["RELEASE_ROOT"])
 STAGING = os.environ["WEB_ENV"] == "staging"
 guard = threading.RLock()
+VERSIONS_SLOTS = threading.BoundedSemaphore(4)
 generation = None
 handler = None
 current_app = None
+# hold closes the writer and clears current_app. Keep only the process-local
+# limiter across reopen, never the stopped application or its DB connections.
+writer_limiter = None
 analytics_route = None
 
 
@@ -159,7 +163,7 @@ def _start_writer(root):
 
 
 def _load_site(snapshot, work):
-    global generation, handler, current_app, ACCESS_LOGGER
+    global generation, handler, current_app, ACCESS_LOGGER, writer_limiter
     if ACCESS_LOGGER is None:
         ACCESS_LOGGER = _build_access_logger()
     with guard:
@@ -191,6 +195,9 @@ def _load_site(snapshot, work):
             app.THREE_DB_DIR = work
             app.MERGED_CATALOGUES = documents
             app.DESK_CATALOGUE = lambda db, slug: catalogue(db, snapshot, include_desks=(slug,))
+            app.SHARED_RATE_LIMITER = writer_limiter
+        elif old_app is not None and hasattr(old_app, "RATE_LIMITER"):
+            app.SHARED_RATE_LIMITER = old_app.RATE_LIMITER
         app.DATA_SNAPSHOT=snapshot
         app.VERIFIED_IMPORTS_MAP=verified_imports_map
         if overlay_from_fallback and runtime_overlay is not None:
@@ -335,6 +342,13 @@ def _load_site(snapshot, work):
             def parse_request(self):
                 if not super().parse_request(): return False
                 if STAGING:
+                    limiter = getattr(app, "RATE_LIMITER", None)
+                    if limiter is not None:
+                        auth_decision = limiter.check_auth_blocked(self.client_ip())
+                        if not auth_decision.allowed:
+                            self.reply_rate_limited(auth_decision)
+                            self._flush_response()
+                            return False
                     secret=(Path(os.environ["CREDENTIALS_DIRECTORY"])/"staging-basic").read_bytes().strip()
                     expected=b"Basic "+base64.b64encode(secret)
                     supplied_auth = self.headers.get("Authorization","").encode()
@@ -343,6 +357,8 @@ def _load_site(snapshot, work):
                         hmac.compare_digest(supplied_auth, expected)
                         or hmac.compare_digest(supplied_staging, expected)
                     ):
+                        if limiter is not None:
+                            limiter.record_auth_failure(self.client_ip())
                         self.send_response(401); self.send_header("WWW-Authenticate",'Basic realm="Goldbach staging"')
                         self.send_header("Cache-Control","no-store"); self.end_headers()
                         return False
@@ -453,19 +469,26 @@ def _load_site(snapshot, work):
                     current=json.loads(statusfile.read_bytes()) if statusfile.exists() else {}
                     return self.reply(200,json.dumps(dict(current,environment=os.environ["WEB_ENV"],serving_sha=os.environ["SITE_SHA"],data_sha=snapshot.name,catalogue_revision=catalogue_rev,proof_base_revision=proof_base_rev)).encode())
                 if url.path in ("/api/versions/diff","/api/versions/source"):
-                    q=parse_qs(url.query); db=POOL/"objects.git"
+                    if not VERSIONS_SLOTS.acquire(blocking=False):
+                        return self.reply(429, b'{"error":"versions_busy"}', retry_after=3)
                     try:
-                        if url.path.endswith("/source"):
-                            return self.reply(200,source(db,q["ref"][0],q["path"][0]),"text/plain")
-                        result=compare(db,q["base"][0],q["head"][0],q.get("path",[None])[0],int(q.get("offset",["0"])[0]))
-                        return self.reply(200,json.dumps(result).encode())
-                    except (ValueError,KeyError,subprocess.SubprocessError):
-                        return self.reply(400,b'{"error":"Invalid or unavailable revision or path"}')
+                        q=parse_qs(url.query); db=POOL/"objects.git"
+                        try:
+                            if url.path.endswith("/source"):
+                                return self.reply(200,source(db,q["ref"][0],q["path"][0]),"text/plain")
+                            result=compare(db,q["base"][0],q["head"][0],q.get("path",[None])[0],int(q.get("offset",["0"])[0]))
+                            return self.reply(200,json.dumps(result).encode())
+                        except (ValueError,KeyError,subprocess.SubprocessError):
+                            return self.reply(400,b'{"error":"Invalid or unavailable revision or path"}')
+                    finally:
+                        VERSIONS_SLOTS.release()
                 return super().do_GET()
             do_HEAD=do_GET
         handler = Site
         generation = (snapshot, work)
         current_app = app
+        if work is not None:
+            writer_limiter = app.RATE_LIMITER
         if old_app is not None and hasattr(old_app, "stop_background_threads"):
             try:
                 if analytics_route is None:

@@ -29,6 +29,17 @@ from .pages import (
 )
 from .share import RANKINGS_PAGE_SIZE
 
+TASK_SUMMARY_FIELDS = frozenset({
+    "id", "track", "role", "challenge_only", "takes_cuts", "cut_reason",
+    "points", "reported_users", "active_claims", "pending_verifications",
+    "readiness", "blocking_count", "statement_chars", "statement_preview",
+})
+TASK_CLI_UPGRADE = (
+    "Update Goldbach CLI (git pull in the CLI checkout), then use tasks --compact "
+    "for smaller listings. https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
+)
+LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
+
 
 def disclosure(app, lang, prefix=""):
     """Community donation disclosure: one shared section under every desk's public leaderboard."""
@@ -165,8 +176,11 @@ class GetRoutesMixin:
         ready_only = query.get("ready_only", ["0"])
         include_challenges = query.get("include_challenges", ["0"])
         full_statement = query.get("full_statement", ["0"])
+        view = query.get("view", ["legacy"])
         if (
-            not set(query) <= {"limit", "offset", "ready_only", "include_challenges", "full_statement"}
+            not set(query) <= {"limit", "offset", "ready_only", "include_challenges", "full_statement", "view"}
+            or view not in (["legacy"], ["full"], ["compact"])
+            or (view == ["compact"] and full_statement != ["0"])
             or len(offset) != 1
             or not re.fullmatch(r"[0-9]{1,6}", offset[0])
             or len(limit) != 1
@@ -176,14 +190,29 @@ class GetRoutesMixin:
         ):
             return self.reply(400, b'{"error":"invalid limit"}')
         try:
-            return self.public_json(app.available_tasks_cached(
+            payload = app.available_tasks_cached(
                 desk,
                 int(limit[0]),
                 int(offset[0]),
                 ready_only=(ready_only[0] == "1"),
                 include_challenges=(include_challenges[0] == "1"),
                 full_statement=(full_statement[0] == "1"),
-            ))
+            )
+            if view == ["compact"]:
+                payload["tasks"] = [
+                    {key: value for key, value in task.items() if key in TASK_SUMMARY_FIELDS}
+                    for task in payload["tasks"]
+                ]
+            elif view == ["legacy"]:
+                payload["cli_upgrade"] = TASK_CLI_UPGRADE
+                if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()) > LEGACY_TASK_PAGE_MAX_BYTES:
+                    payload = {
+                        "problem": payload["problem"],
+                        "tasks": [],
+                        "upgrade_required": True,
+                        "cli_upgrade": TASK_CLI_UPGRADE,
+                    }
+            return self.public_json(payload, reuse_encoding=True)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"tasks unavailable"}')
 
@@ -538,6 +567,9 @@ class GetRoutesMixin:
         if url.path == "/api/metrics":
             snapshot = app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())
             snapshot['analytics_v2'] = app.ANALYTICS.status()
+            rate_limiter = getattr(app, "RATE_LIMITER", None)
+            if rate_limiter is not None:
+                snapshot["rate_limit"] = rate_limiter.snapshot()
             return self.reply(200, json.dumps(snapshot).encode())
         if url.path == "/api/presence":
             return self.reply_presence()

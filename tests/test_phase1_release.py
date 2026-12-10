@@ -47,7 +47,7 @@ class ApprovalFixture(SnapshotFixture):
 
     @contextmanager
     def running(self, sha=SHA):
-        env = dict(os.environ, WEB_ENV='production', SITE_SHA=sha, GOLDBACH_STATIC_CDN='0',
+        env = dict(os.environ, WEB_ENV='production', SITE_SHA=sha, GOLDBACH_RATE_LIMIT='enforce', GOLDBACH_STATIC_CDN='0',
                    GOLDBACH_IMAGE_CDN='0', PUBLIC_ORIGIN='http://127.0.0.1',
                    DATA_ROOT=str(self.parent/'no-current'), RELEASE_ROOT=str(self.parent),
                    CREDENTIALS_DIRECTORY=str(self.parent), STATE_DIRECTORY=str(self.control))
@@ -81,6 +81,10 @@ class ApprovalTests(ApprovalFixture):
             self.assertFalse(get()['writes_enabled'])
             self.assertNotIn('服务器维护中'.encode(),get('/'))
             get('/api/overview?lang=zh')
+            self.assertEqual(json.loads(get('/api/tasks?view=compact'))['tasks'], [])
+            self.assertNotIn('cli_upgrade', json.loads(get('/api/tasks?view=full')))
+            self.assertIn('cli_upgrade', json.loads(get('/api/tasks')))
+            get('/api/tasks?view=compact&full_statement=1', expected=400)
             get('/api/desk/claim','POST',503)
             with self.running('f'*40) as other:
                 self.assertTrue(other()['maintenance'])
@@ -121,6 +125,10 @@ class ApprovalTests(ApprovalFixture):
         work = self.marker.parent / json.loads(binding.read_bytes())['batch'] / 'work'
         with self.running() as restarted:
             self.assertTrue(restarted()['writes_enabled'])
+            restarted('/api/tasks?view=compact')
+            restarted('/api/presence')
+            limits = json.loads(restarted('/api/metrics'))['rate_limit']
+            self.assertGreater(limits['active_keys'], 0)
             self.command('hold')
             self.assertTrue(restarted()['maintenance'])
             restarted('/api/track', 'POST', 503, payload)
@@ -131,6 +139,9 @@ class ApprovalTests(ApprovalFixture):
             key.write_bytes(b'k' * 32)
             self.command('open', '--confirm-writers-stopped')
             self.assertTrue(restarted()['writes_enabled'])
+            resumed = json.loads(restarted('/api/metrics'))['rate_limit']
+            self.assertEqual(resumed['mode'], limits['mode'])
+            self.assertGreaterEqual(resumed['active_keys'], limits['active_keys'])
             restarted('/api/track', 'POST', 200, payload)
             self.command('hold')
         # A deployment can also revoke a previous SHA before resuming its pair.

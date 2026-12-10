@@ -1,6 +1,7 @@
 """Run the existing signed submission flows against the migrated Web application."""
 import base64
 from contextlib import closing
+import gzip
 import hashlib
 import json
 import os
@@ -216,6 +217,31 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
             self.assertEqual(self.app.TASK_ROUTE[self.tid], "original")
             self.assertEqual(self.app.DESKS["erdos"].gaps[self.tid]["role"], "target")
             self.assertEqual(self.app.DESKS["erdos"].statement_hashes[self.tid], hashlib.sha256(b"True\n").hexdigest())
+
+    def test_compact_and_full_listings_revalidate_after_hiding_a_desk(self):
+        visibility = "/api/v1/desks/erdos/visibility"
+        self.call(visibility, method="POST", scope="admin", visibility="public")
+        url = "/problems/erdos/api/tasks?view=compact"
+        request_headers = {"Accept-Encoding": "gzip"}
+        status, headers, body = self._req("GET", url, headers=request_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Encoding"], "gzip")
+        self.assertEqual(headers["Cache-Control"], "public, no-cache")
+        compact = json.loads(gzip.decompress(body))
+        full = json.loads(self.call("/problems/erdos/api/tasks?view=full"))
+        legacy = json.loads(self.call("/problems/erdos/api/tasks"))
+        self.assertEqual(compact["available"], full["available"])
+        self.assertEqual([item["id"] for item in compact["tasks"]], [self.tid])
+        self.assertEqual(full["tasks"], legacy["tasks"])
+        self.assertIn("cli_upgrade", legacy)
+        self.assertNotIn("cli_upgrade", full)
+        self.assertNotIn("plain_statement", compact["tasks"][0])
+        self.assertIn("plain_statement", full["tasks"][0])
+        self.call(url + "&full_statement=1", 400)
+        request_headers["If-None-Match"] = headers["ETag"]
+        self.assertEqual(self._req("GET", url, headers=request_headers)[0], 304)
+        self.call(visibility, method="POST", scope="admin", visibility="reserve")
+        self.assertEqual(self._req("GET", url, headers=request_headers)[0], 404)
 
     def test_promote_hide_restore_and_soft_delete(self):
         self.check_public(False)

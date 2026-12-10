@@ -195,6 +195,21 @@ class WorkerCountTests(GatewayTestCase):
 
 
 class ConcurrencyTests(GatewayTestCase):
+    def test_queued_request_uses_maintenance_handler_after_hold(self):
+        active, maintenance = Recorder(block=True), Recorder()
+        server = self.start_server(active.serve, max_workers=1, max_queued=1)
+        self.addCleanup(active.release)
+        # Accept both connections explicitly so the second is in the worker queue.
+        self.connect(server)
+        server.handle_request()
+        self.assertEqual(active.wait_for(lambda r: r.started == 1)[2], 1)
+        self.connect(server)
+        server.handle_request()
+        with patch.object(socket_server, "request_handler", return_value=maintenance.serve):
+            active.release()
+            self.assertEqual(maintenance.wait_for(lambda r: r.finished == 1)[3], 1)
+        self.assertEqual(active.state()[2:], (1, 1))
+
     def test_bounded_workers_queue_extra_requests_and_close_cleanly(self):
         recorder = Recorder(block=True)
         server = self.start_server(recorder.serve, max_workers=2)
@@ -272,6 +287,40 @@ class ConcurrencyTests(GatewayTestCase):
         for client in clients:
             client.settimeout(5)
             self.assertEqual(client.recv(1), b"")
+
+    def test_bounded_pending_queue_returns_503_when_overloaded(self):
+        recorder = Recorder(block=True)
+        server = self.start_server(recorder.serve, max_workers=1, max_queued=1)
+        self.serve_in_thread(server)
+        self.addCleanup(recorder.release)
+
+        # Client 1 occupies the worker; client 2 fills the single queued slot.
+        c1 = self.connect(server)
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 1), (1, 1, 1, 0))
+        c2 = self.connect(server)
+        time.sleep(0.05)
+
+        # Client 3 exceeds max_workers + max_queued and gets immediate 503 backpressure.
+        c3 = self.connect(server)
+        c3.settimeout(5)
+        raw = b""
+        while True:
+            chunk = c3.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        self.assertIn(b"HTTP/1.1 503 Service Unavailable", raw)
+        self.assertIn(b"Retry-After: 2", raw)
+        self.assertIn(b'{"error":"server_overloaded"}', raw)
+
+        # Once c1 and c2 finish, slots recover and a new client is accepted cleanly.
+        recorder.release()
+        self.assertEqual(recorder.wait_for(lambda r: r.finished == 2), (0, 1, 2, 2))
+        c4 = self.connect(server)
+        self.assertEqual(recorder.wait_for(lambda r: r.started == 3), (1, 1, 3, 2))
+        recorder.release()
+        self.assertEqual(recorder.wait_for(lambda r: r.finished == 3), (0, 1, 3, 3))
+        self.assertTrue(c1.fileno() >= 0 and c2.fileno() >= 0 and c4.fileno() >= 0)
 
 
 if __name__ == "__main__":

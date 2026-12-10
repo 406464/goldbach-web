@@ -6,23 +6,61 @@ from pathlib import Path
 import socket
 import socketserver
 import sys
-from threading import Thread
+from threading import BoundedSemaphore, Thread
 from uuid import uuid4
 sys.path.insert(0, "/app/ops")
 from runtime import request_handler
+
+_OVERLOAD_BODY = b'{"error":"server_overloaded"}'
+_OVERLOAD_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: application/json; charset=utf-8\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"X-Content-Type-Options: nosniff\r\n"
+    b"Retry-After: 2\r\n"
+    b"Connection: close\r\n"
+    + f"Content-Length: {len(_OVERLOAD_BODY)}\r\n\r\n".encode("ascii")
+    + _OVERLOAD_BODY
+)
 
 
 class Gateway(socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 128
 
-    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, *, max_workers=None):
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, *, max_workers=None, max_queued=None):
         workers = max_workers or int(os.getenv("GOLDBACH_MAX_WORKERS", "64"))
+        if max_queued is None:
+            raw_queued = os.getenv("GOLDBACH_MAX_QUEUED")
+            queued = int(raw_queued) if raw_queued is not None else max(64, workers * 4)
+        else:
+            queued = int(max_queued)
+        if queued < 0:
+            raise ValueError("max_queued must be >= 0")
+        self._max_queued = queued
+        self._pending_slots = BoundedSemaphore(workers + queued)
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="http-worker")
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
 
+    def _reject_overloaded(self, request):
+        try:
+            request.settimeout(1.0)
+            request.sendall(_OVERLOAD_RESPONSE)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
     def process_request(self, request, client_address):
-        self._pool.submit(self.process_request_thread, request, client_address)
+        if not self._pending_slots.acquire(blocking=False):
+            self._reject_overloaded(request)
+            return
+        try:
+            self._pool.submit(self.process_request_thread, request, client_address)
+        except BaseException:
+            self._pending_slots.release()
+            self.shutdown_request(request)
+            raise
 
     def process_request_thread(self, request, client_address):
         try:
@@ -30,6 +68,7 @@ class Gateway(socketserver.UnixStreamServer):
         except Exception:
             self.handle_error(request, client_address)
         finally:
+            self._pending_slots.release()
             self.shutdown_request(request)
 
     def server_close(self):

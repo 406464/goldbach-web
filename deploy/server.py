@@ -1,6 +1,7 @@
 """Goldbach web application bootstrap, state wiring, HTTP handler, and TLS server."""
 
 from contextlib import closing
+from functools import lru_cache
 import gzip
 import hashlib
 import hmac
@@ -41,6 +42,11 @@ import reductions
 import sponsors
 from zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
 
+
+@lru_cache(maxsize=16)
+def _gzip_task_listing(body):
+    return gzip.compress(body, compresslevel=3, mtime=0)
+
 try:
     from .web import (
         analytics as _analytics,
@@ -55,6 +61,7 @@ try:
         logging_util as _logging_util,
         metrics as _metrics,
         pages as _pages,
+        rate_limit as _rate_limit,
         share as _share,
         storage as _storage,
     )
@@ -72,6 +79,7 @@ except ImportError:
         logging_util as _logging_util,
         metrics as _metrics,
         pages as _pages,
+        rate_limit as _rate_limit,
         share as _share,
         storage as _storage,
     )
@@ -83,6 +91,7 @@ TRACK_TARGET = _storage.TRACK_TARGET
 TRACK_BODY_LIMIT = _storage.TRACK_BODY_LIMIT
 compressed_asset = _storage.compressed_asset
 Metrics = _metrics.Metrics
+RateLimiter = _rate_limit.RateLimiter
 BoardCache = _board.BoardCache
 CORE_TEAM_FORM_URL = _community.CORE_TEAM_FORM_URL
 DISCUSSION_EXPIRES = _community.DISCUSSION_EXPIRES
@@ -428,6 +437,12 @@ NETWORKS = tuple(china_networks())
 CN_IP_RANGES = _geo.build_ip_ranges(NETWORKS)
 is_china_ip = lambda addr: _geo.is_ip_in_ranges(addr, CN_IP_RANGES)
 METRICS = _metrics.Metrics()
+RATE_LIMITER = globals().get("SHARED_RATE_LIMITER")
+if RATE_LIMITER is None:
+    RATE_LIMITER = _rate_limit.RateLimiter(
+        public_origin=PUBLIC_SITE.rstrip("/"),
+        secret=SECRET,
+    )
 
 
 class Handler(
@@ -457,7 +472,64 @@ class Handler(
         else:
             super().log_request(code, size)
 
-    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        limiter = getattr(self.APP, "RATE_LIMITER", None)
+        hygiene = _rate_limit.validate_request_hygiene(self.command, self.path, self.headers)
+        if hygiene is not None:
+            status, code = hygiene
+            if limiter is not None:
+                limiter.record_hygiene_reject()
+            self.reply(status, json.dumps({"error": code}, separators=(",", ":")).encode("utf-8"), close_connection=True)
+            self._flush_response()
+            return False
+        if limiter is not None:
+            decision = limiter.check_request(
+                self.command,
+                self.path,
+                self.client_ip(),
+                peer_ip=self.client_address[0],
+                forwarded_header=self.headers.get("X-Goldbach-Client-IP"),
+            )
+            if not decision.allowed:
+                self.reply_rate_limited(decision)
+                self._flush_response()
+                return False
+        return True
+
+    def _flush_response(self):
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
+
+    def reply_rate_limited(self, decision):
+        limiter = getattr(self.APP, "RATE_LIMITER", None)
+        client_ip = self.client_ip()
+        if limiter is not None and limiter.should_emit_event("rate_limited", client_ip, bucket=decision.bucket):
+            _logging_util.emit_event(
+                "rate_limited",
+                level="WARN",
+                bucket=decision.bucket,
+                scope=decision.scope,
+                method=getattr(self, "command", ""),
+                path=getattr(self, "path", "").partition("?")[0][:200],
+                ip_hash=_logging_util.hash_client_ip(self.APP.IP_KEY, client_ip),
+                retry_after=decision.retry_after,
+            )
+        err_code = "auth_rate_limited" if decision.bucket == "auth_fail" else "rate_limited"
+        payload = json.dumps(
+            {
+                "error": err_code,
+                "bucket": decision.bucket,
+                "retry_after": decision.retry_after,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return self.reply(429, payload, retry_after=decision.retry_after, rate_limit=decision)
+
+    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False):
         if status == 200 and self.command == "GET" and content_type == "text/html":
             try:
                 _storage.record_page_view(PAGE_VIEWS_DB, IP_KEY, self.client_ip())
@@ -469,7 +541,15 @@ class Handler(
                 event = _analytics.page_event(self.path, self.headers, PROBLEMS, PUBLIC_SITE)
                 if event is not None:
                     ANALYTICS.offer(event, self.client_ip())
-        close_conn = _control_plane.should_close_unread_body(self, status)
+        limiter = getattr(self.APP, "RATE_LIMITER", None)
+        if limiter is not None:
+            cmd = getattr(self, "command", "")
+            raw_path = getattr(self, "path", "")
+            if (status == 401 and _rate_limit.is_auth_protected_route(cmd, raw_path)) or (
+                status == 403 and raw_path.partition("?")[0] == "/api/v1/admin/bootstrap"
+            ):
+                limiter.record_auth_failure(self.client_ip())
+        close_conn = close_connection or _control_plane.should_close_unread_body(self, status)
         if close_conn:
             self.close_connection = True
         self.send_response(status)
@@ -477,6 +557,8 @@ class Handler(
             self.send_header("Connection", "close")
         if content_type == "text/html":
             self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
             if self.command == "GET" and status == 200:
                 self.renew_zhihu_session()
         if content_type == "application/json" or content_type.startswith("text/"):
@@ -490,6 +572,10 @@ class Handler(
             self.send_header("ETag", etag)
         if retry_after:
             self.send_header("Retry-After", str(retry_after))
+        if rate_limit is not None and rate_limit.limit > 0:
+            self.send_header("X-RateLimit-Limit", str(rate_limit.limit))
+            self.send_header("X-RateLimit-Remaining", str(rate_limit.remaining))
+            self.send_header("X-RateLimit-Reset", str(rate_limit.reset_after))
         if encoding:
             self.send_header("Content-Encoding", encoding)
         req_id = getattr(self, "_req_id", "")
@@ -497,6 +583,7 @@ class Handler(
             self.send_header("X-Request-Id", req_id)
         self.send_header("Cache-Control", cache or ("public, max-age=300" if static else "no-store"))
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         if status not in (204, 304):
             self.send_header("Content-Length", str(len(body)))
         if language:
@@ -512,7 +599,7 @@ class Handler(
             return self.reply(304, b"", content_type, cache=cache, etag=etag, vary=vary)
         return self.reply(200, body, content_type, encoding=encoding, cache=cache, etag=etag, vary=vary)
 
-    def public_json(self, payload, cache="public, max-age=10", *, catalogue=False):
+    def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
         # Keep ETag revalidation without allowing a cached public page to outlive a hide.
         if THREE_DB_DIR and self.path.partition("?")[0].rsplit("/", 1)[-1] in {
             "overview", "task", "tasks", "task-page", "task-search", "catalogue-status", "record-manifest",
@@ -521,7 +608,12 @@ class Handler(
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
         if compress:
-            body = catalogue_gzip(body) if catalogue else gzip.compress(body, compresslevel=3, mtime=0)
+            if catalogue:
+                body = catalogue_gzip(body)
+            elif reuse_encoding and len(body) <= 1024 * 1024:
+                body = _gzip_task_listing(body)
+            else:
+                body = gzip.compress(body, compresslevel=3, mtime=0)
         return self.public_conditional(body, encoding="gzip" if compress else None, cache=cache, vary=True)
 
     def client_ip(self):
@@ -531,7 +623,8 @@ class Handler(
             forwarded = self.headers.get("X-Goldbach-Client-IP")
             if forwarded:
                 try:
-                    return ipaddress.ip_address(forwarded)
+                    parsed = ipaddress.ip_address(forwarded.strip())
+                    return getattr(parsed, "ipv4_mapped", None) or parsed
                 except ValueError:
                     pass
         return peer

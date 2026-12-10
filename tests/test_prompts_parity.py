@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import unittest
+from unittest.mock import patch
 
 from deploy.web import community, prompts
 
@@ -97,9 +98,12 @@ class PromptsParityTestCase(unittest.TestCase):
     def test_wechat_group_9_qr_updated(self):
         self.assertEqual(community.WECHAT_GROUP_URL, "https://c.weixin.com/g/v88SZjDnSRSmGzZp")
         self.assertEqual(community.DISCUSSION_EXPIRES.date().isoformat(), "2026-12-11")
-        copy = community.wechat_discussion_copy("zh")
+        with patch.object(community.time, "time", return_value=community.DISCUSSION_EXPIRES.timestamp() - 60):
+            copy = community.wechat_discussion_copy("zh")
         self.assertIsNotNone(copy)
         self.assertIn("哥猜 9 群", copy["name"])
+        with patch.object(community.time, "time", return_value=community.DISCUSSION_EXPIRES.timestamp() + 60):
+            self.assertIsNone(community.wechat_discussion_copy("zh"))
 
 
 if __name__ == "__main__":

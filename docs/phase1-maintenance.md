@@ -108,3 +108,10 @@ sudo python3 -B ops/phase1_site.py open --confirm-writers-stopped
 - [整组备份、独立恢复、题库发布和回退](phase1-recovery.md)。每次变更前先验证恢复点，使用同版宿主机工具。
 - [题库新增规则](phase1-catalogue.md)。预留桌按后台权限切换，主桌不可隐藏。
 - [积分、追加证明、封禁与预发导出](sqlite-3db-admin.md)。旧命令不可绕过当前绑定。
+
+## 8　与新版任务列表和限流配置一起验收
+
+- 先确认维护期间普通写入仍返回 503。首次只读预览和读写放行后都要核对主桌、子桌的任务列表。按同一时间、同一页比较 `/api/tasks?view=full` 与 `/api/tasks?view=compact` 的任务 ID、顺序和可领取数量。精简模式不返回完整题面，不能同时指定 `full_statement=1`。
+- 旧客户端未指定 view 时沿用 dev 的升级提示。若该页序列化后超过 256 KiB，会收到 `upgrade_required=true` 和空 tasks。出现提示请更新 CLI 或改用精简视图，验收时不能据此判定迁移丢题。
+- 核对活动槽加载了同版 Compose、套接字服务和应用。检查 `GOLDBACH_RATE_LIMIT`、`GOLDBACH_RATE_LIMIT_SCALE`、`GOLDBACH_ALLOWED_ORIGINS` 和 `GOLDBACH_MAX_QUEUED` 的实际配置，验收主站和镜像的正常心跳、点击及任务访问。若生产使用外部网关，应单独核对其配置，仓库中的 Nginx 示例不会自动生效。
+- 读写开放后在 `/api/metrics` 查看 rate_limit，维护及只读期间不启动完整应用。相同进程执行 hold 后再 open 会沿用限流统计，进程重启后重新计数。429 和排队饱和的 503 均需按 Retry-After 等待，再核对实际服务模式和数据库写入结果。
