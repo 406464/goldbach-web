@@ -1,15 +1,103 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { webcrypto } from 'node:crypto';
 import { lang, strings } from '../src/js/config.mjs';
 import { initClickTracker } from '../src/js/chrome.mjs';
-import { agentName, closedClaimLabel, rankingTimeText, reportLabel, taskHref, zhihuUrl } from '../src/js/dom.mjs';
+import { agentName, bindPromptCopy, closedClaimLabel, rankingTimeText, reportLabel, taskHref, zhihuUrl } from '../src/js/dom.mjs';
 import { initDonations } from '../src/js/donations.mjs';
 import { ensureBrandSprite, isProofMeshContributor, seedRankingFeeds } from '../src/js/rankings.mjs';
 import { activityTotalPages } from '../src/js/records.mjs';
 import { createResearchMap } from '../src/js/research-map.mjs';
 import { appState, dom } from '../src/js/state.mjs';
 import { assigned, canClaim, gapStatus, programOf, rememberTasks } from '../src/js/tasks.mjs';
+
+function analyticsHarness(t) {
+  const listeners = new Map();
+  const requests = [];
+  const globals = {
+    document: { baseURI: 'https://example.test/problems/topic/', currentScript: { src: 'https://example.test/site.js' },
+      addEventListener: (type, handler) => listeners.set(type, handler) },
+    window: { addEventListener() {}, clearTimeout() {}, setTimeout() {},
+      getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+    crypto: webcrypto,
+    fetch: (url, options) => {
+      requests.push({ path: new URL(url).pathname, ...options, body: JSON.parse(options.body) });
+      return Promise.reject(new Error('offline'));
+    },
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => descriptor ? Object.defineProperty(globalThis, key, descriptor) : delete globalThis[key]);
+  }
+  initClickTracker();
+  return { listeners, requests };
+}
+
+function analyticsPayloads(requests) {
+  const ids = new Set();
+  return requests.filter(({ path }) => path === '/api/analytics/v2').map(request => {
+    assert.equal(request.method, 'POST');
+    assert.equal(request.keepalive, true);
+    assert.equal(request.headers['Content-Type'], 'application/json');
+    const { client_event_id, ...payload } = request.body;
+    assert.match(client_event_id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    assert.equal(ids.has(client_event_id), false);
+    ids.add(client_event_id);
+    return payload;
+  });
+}
+
+test('delegated analytics handles tagged links and Zhihu fallback without blocking navigation', t => {
+  const { listeners, requests } = analyticsHarness(t);
+  const fire = (type, button, href, dataset = {}) => listeners.get(type)?.({ button,
+    target: { closest: selector => ['a', 'a[href]'].includes(selector) ? { href, dataset } : null },
+    preventDefault: () => assert.fail('Tracking must never block navigation'),
+  });
+  fire('click', 0, 'https://www.zhihu.com/question/2108591052059665116', {
+    partnerId: 'zhihu', placementId: 'hero_discussion', destinationId: 'q2108591052059665116', clickTrack: 'zhihu-question',
+  });
+  fire('auxclick', 1, 'https://zhuanlan.zhihu.com/p/123?private=value');
+  fire('auxclick', 2, 'https://www.zhihu.com/');
+  fire('click', 0, 'https://zhihu.com.example.test/');
+  fire('click', 0, 'https://notzhihu.com/');
+  assert.deepEqual(analyticsPayloads(requests), [
+    { event_type: 'outbound_click', partner_id: 'zhihu', placement_id: 'hero_discussion', destination_id: 'q2108591052059665116' },
+    { event_type: 'outbound_click', partner_id: 'zhihu', placement_id: 'untagged', destination_id: 'zhihu_other' },
+  ]);
+  assert.deepEqual(requests.filter(({ path }) => path === '/api/track').map(({ body }) => body), [
+    { key: 'zhihu-question' },
+    { key: 'zhihu-outbound', target: 'zhihu.com/question/2108591052059665116' },
+  ]);
+});
+
+test('prompt copy reports only a successful clipboard write and preserves manual selection on failure', async t => {
+  const { requests } = analyticsHarness(t);
+  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const clipboard = { writeText: async () => { throw new Error('denied'); } };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard } });
+  t.after(() => navigatorDescriptor ? Object.defineProperty(globalThis, 'navigator', navigatorDescriptor) : delete globalThis.navigator);
+  const disclosure = { open: false };
+  const prompt = { textContent: 'not for telemetry', closest: () => disclosure };
+  document.createRange = () => ({ selectNodeContents: value => assert.equal(value, prompt) });
+  let copy;
+  const button = { childNodes: [], dataset: {}, style: {}, getBoundingClientRect: () => ({ width: 50 }),
+    addEventListener: (_, handler) => { copy = handler; } };
+  const announcement = {};
+  bindPromptCopy(button, prompt, announcement, 'manual', 'copy-home-prompt');
+  await copy();
+  assert.equal(disclosure.open, true);
+  assert.equal(announcement.textContent, 'manual');
+  assert.deepEqual(requests, []);
+  clipboard.writeText = async text => assert.equal(text, prompt.textContent);
+  await copy();
+  assert.equal(announcement.textContent, strings.copied);
+  assert.deepEqual(analyticsPayloads(requests), [
+    { event_type: 'clipboard_success', partner_id: 'goldbach', placement_id: 'copy', destination_id: 'clipboard' },
+  ]);
+  assert.deepEqual(requests.filter(({ path }) => path === '/api/track').map(({ body }) => body), [{ key: 'copy-home-prompt' }]);
+});
 
 test('config and dom pure helpers work without a browser DOM', () => {
   assert.equal(lang, 'en');

@@ -158,14 +158,30 @@ export function trackEvent(key, target) {
   }).catch(() => {});
 }
 
+export function trackAnalytics(event_type, partner_id, placement_id, destination_id) {
+  try {
+    const client_event_id = globalThis.crypto?.randomUUID?.();
+    if (!client_event_id) return;
+    const endpoint = new URL('/api/analytics/v2', window.location?.href || document.baseURI);
+    fetch(endpoint, {
+      method: 'POST', keepalive: true, cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_event_id, event_type, partner_id, placement_id, destination_id })
+    }).catch(() => {});
+  } catch {
+    // 统计不可用时不影响页面操作。
+  }
+}
+
 export function bindPromptCopy(button, prompt, announcement, manualMessage = strings.copyManual, trackKey = null) {
   if (!button || !prompt) return;
   const label = [...button.childNodes].map(node => node.cloneNode(true));
   let reset;
   button.addEventListener('click', async () => {
-    if (trackKey) trackEvent(trackKey);
     try {
       await navigator.clipboard.writeText(prompt.textContent);
+      if (trackKey) trackEvent(trackKey);
+      trackAnalytics('clipboard_success', 'goldbach', 'copy', 'clipboard');
       if (!button.dataset.state) button.style.minWidth = button.getBoundingClientRect().width + 'px';
       button.dataset.state = 'copied';
       button.textContent = strings.copied;

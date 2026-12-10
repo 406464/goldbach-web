@@ -81,6 +81,14 @@ class ComposeProdLimitTests(unittest.TestCase):
         self.assertEqual(web.get("cap_drop"), "[ALL]")
         self.assertEqual(web.get("restart"), "unless-stopped")
 
+    def test_analytics_is_a_production_web_only_opt_in(self):
+        assets, web = self.text.split("\n  web:\n", 1)
+        self.assertNotRegex(assets, r"ANALYTICS_DSN|PGPASSFILE|PGSSLROOTCERT|:/routing:")
+        self.assertRegex(web, r"(?m)^      GOLDBACH_ANALYTICS_DSN: \$\{PROD_ANALYTICS_DSN:-\}$")
+        self.assertRegex(web, r"(?m)^      PGPASSFILE: /credentials/analytics-prod\.pgpass$")
+        self.assertRegex(web, r"(?m)^      PGSSLROOTCERT: /credentials/analytics-prod-ca\.pem$")
+        self.assertRegex(web, r"(?m)^      - \$\{CREDENTIALS_DIRECTORY:\?\}:/credentials:ro$")
+
     def test_no_alternative_resource_limit_syntax(self):
         for key in ("deploy", "resources", "limits", "cpus"):
             self.assertEqual(
@@ -94,6 +102,26 @@ class ComposeProdLimitTests(unittest.TestCase):
         doc = yaml.safe_load(self.text)
         self.assertEqual(doc["services"]["web"]["pids_limit"], 512)
         self.assertEqual(doc["services"]["web"]["mem_limit"], "2048m")
+
+
+class ComposeStagingAnalyticsTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (COMPOSE.parent / "compose.yaml").read_text(encoding="utf-8")
+
+    def test_analytics_requires_a_staging_specific_opt_in(self):
+        self.assertRegex(self.text, r"(?m)^      WEB_ENV: staging$")
+        self.assertRegex(self.text, r"(?m)^      GOLDBACH_ANALYTICS_DSN: \$\{STAGING_ANALYTICS_DSN:-\}$")
+        env = (ROOT / "ops" / "example.env").read_text(encoding="utf-8")
+        self.assertRegex(env, r"(?m)^STAGING_ANALYTICS_DSN=$")
+
+    def test_password_and_ca_use_the_read_only_credentials_mount(self):
+        self.assertRegex(self.text, r"(?m)^      PGPASSFILE: /credentials/analytics-staging\.pgpass$")
+        self.assertRegex(self.text, r"(?m)^      PGSSLROOTCERT: /credentials/analytics-staging-ca\.pem$")
+        self.assertRegex(self.text, r"(?m)^      - \$\{CREDENTIALS_DIRECTORY:\?\}:/credentials:ro$")
+
+    def test_rollup_service_enforces_verify_full_tls(self):
+        unit = (ROOT / "ops" / "systemd" / "goldbach-analytics-rollup.service").read_text(encoding="utf-8")
+        self.assertRegex(unit, r"(?m)^Environment=PGSSLMODE=verify-full$")
 
 
 if __name__ == "__main__":

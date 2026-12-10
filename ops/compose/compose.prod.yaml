@@ -48,6 +48,9 @@ services:
     environment:
       <<: *oss-environment
       WEB_ENV: production
+      GOLDBACH_ANALYTICS_DSN: ${PROD_ANALYTICS_DSN:-}
+      PGPASSFILE: /credentials/analytics-prod.pgpass
+      PGSSLROOTCERT: /credentials/analytics-prod-ca.pem
       GOLDBACH_UPLOADS_CDN: ${GOLDBACH_UPLOADS_CDN:-0}
       GOLDBACH_DRAIN_UPLOADS: ${GOLDBACH_DRAIN_UPLOADS:-0}
       GOLDBACH_STATIC_CDN: ${GOLDBACH_STATIC_CDN:-${GOLDBACH_PUBLISH_ASSETS:-0}}

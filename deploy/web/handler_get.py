@@ -534,7 +534,9 @@ class GetRoutesMixin:
         if url.path == "/internal/workbench/online":
             return self._get_workbench_online()
         if url.path == "/api/metrics":
-            return self.reply(200, json.dumps(app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())).encode())
+            snapshot = app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())
+            snapshot['analytics_v2'] = app.ANALYTICS.status()
+            return self.reply(200, json.dumps(snapshot).encode())
         if url.path == "/api/presence":
             return self.reply_presence()
         if url.path == "/api/track":
