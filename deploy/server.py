@@ -1,6 +1,7 @@
 """Goldbach web application bootstrap, state wiring, HTTP handler, and TLS server."""
 
 from contextlib import closing
+from functools import lru_cache
 import gzip
 import hashlib
 import hmac
@@ -36,6 +37,11 @@ import qr
 import reductions
 import sponsors
 from zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
+
+
+@lru_cache(maxsize=16)
+def _gzip_task_listing(body):
+    return gzip.compress(body, compresslevel=3, mtime=0)
 
 try:
     from .web import (
@@ -411,11 +417,16 @@ class Handler(
             return self.reply(304, b"", content_type, cache=cache, etag=etag, vary=vary)
         return self.reply(200, body, content_type, encoding=encoding, cache=cache, etag=etag, vary=vary)
 
-    def public_json(self, payload, cache="public, max-age=10", *, catalogue=False):
+    def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
         if compress:
-            body = catalogue_gzip(body) if catalogue else gzip.compress(body, compresslevel=3, mtime=0)
+            if catalogue:
+                body = catalogue_gzip(body)
+            elif reuse_encoding and len(body) <= 1024 * 1024:
+                body = _gzip_task_listing(body)
+            else:
+                body = gzip.compress(body, compresslevel=3, mtime=0)
         return self.public_conditional(body, encoding="gzip" if compress else None, cache=cache, vary=True)
 
     def client_ip(self):
