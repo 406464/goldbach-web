@@ -240,6 +240,23 @@ export function initDesktopChrome() {
   }
 }
 
+// Every link that hands a visitor to Zhihu is counted, with its destination as the breakdown key.
+function zhihuDestination(href) {
+  if (typeof href !== 'string' || !href) return null;
+  let url;
+  try { url = new URL(href, document.baseURI); } catch { return null; }
+  const host = url.hostname.toLowerCase();
+  if ((url.protocol === 'https:' || url.protocol === 'http:') && (host === 'zhihu.com' || host.endsWith('.zhihu.com'))) {
+    const target = (host.replace(/^www\./, '') + encodeURI(url.pathname)).replace(/\/+$/, '');
+    return target.length > 400 ? target.slice(0, 400) : target;
+  }
+  // Same-origin sign-in entry points redirect to Zhihu's OAuth page.
+  try {
+    if (url.origin === new URL(document.baseURI).origin && /(^|\/)auth\/zhihu(\/community)?$/.test(url.pathname)) return 'auth/zhihu';
+  } catch { return null; }
+  return null;
+}
+
 export function initClickTracker() {
   const script = document.currentScript;
   const siteScript = script?.dataset?.siteScript || script?.src;
@@ -252,10 +269,14 @@ export function initClickTracker() {
     }
     const link = event.target.closest?.('a');
     if (!link) return;
-    if (link.dataset.clickTrack) {
-      trackEvent(link.dataset.clickTrack);
+    const explicit = link.dataset.clickTrack;
+    if (explicit) trackEvent(explicit);
+    const destination = zhihuDestination(link.href);
+    if (destination) {
+      trackEvent('zhihu-outbound', destination);
       return;
     }
+    if (explicit) return;
     if (typeof link.href === 'string' && link.href.startsWith('https://github.com/CGandGameEngineLearner/goldbach-proofs')) {
       trackEvent('github-outbound');
     }

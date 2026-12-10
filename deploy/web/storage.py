@@ -32,6 +32,7 @@ from . import image_cdn
 
 TRACK_KEYS = (
     "zhihu-question",
+    "zhihu-outbound",
     "github-outbound",
     "community-qr-open",
     "copy-home-prompt",
@@ -40,6 +41,8 @@ TRACK_KEYS = (
     "js-error",
 )
 TRACK_BODY_LIMIT = 1024
+# Optional per-destination dimension: host/path segments only, no query string or fragment.
+TRACK_TARGET = re.compile(r"[A-Za-z0-9_.-]{1,120}(?:/[A-Za-z0-9_.-]{1,120}){0,7}")
 
 ASSETS = {
     "/stage-results.html": "text/html",
@@ -135,6 +138,12 @@ def init_telemetry_stores(db_path):
         conn.execute(
             "CREATE TABLE IF NOT EXISTS link_clicks_daily (day TEXT NOT NULL, key TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, key)) WITHOUT ROWID"
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS link_click_targets (key TEXT NOT NULL, target TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (key, target)) WITHOUT ROWID"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS link_click_targets_daily (day TEXT NOT NULL, key TEXT NOT NULL, target TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, key, target)) WITHOUT ROWID"
+        )
     return page_views_db, ip_key_path, ip_key, link_clicks_db
 
 
@@ -153,7 +162,7 @@ def record_page_view(page_views_db, ip_key, ip_obj, now=None):
             conn.execute("INSERT OR IGNORE INTO visitor_ips_daily VALUES (?, ?)", (day, digest))
 
 
-def record_link_click(link_clicks_db, key, now=None):
+def record_link_click(link_clicks_db, key, target=None, now=None):
     day = utc_day(now)
     with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn, conn:
         conn.execute(
@@ -165,6 +174,43 @@ def record_link_click(link_clicks_db, key, now=None):
             "ON CONFLICT(day, key) DO UPDATE SET total = total + 1",
             (day, key),
         )
+        if target:
+            conn.execute(
+                "INSERT INTO link_click_targets (key, target, total) VALUES (?, ?, 1) "
+                "ON CONFLICT(key, target) DO UPDATE SET total = total + 1",
+                (key, target),
+            )
+            conn.execute(
+                "INSERT INTO link_click_targets_daily (day, key, target, total) VALUES (?, ?, ?, 1) "
+                "ON CONFLICT(day, key, target) DO UPDATE SET total = total + 1",
+                (day, key, target),
+            )
+
+
+def read_link_click_targets(link_clicks_db, key, limit=100):
+    """Per-destination totals for one tracked key, most clicked first."""
+    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn:
+        return [
+            {"target": target, "total": total}
+            for target, total in conn.execute(
+                "SELECT target, total FROM link_click_targets WHERE key = ? ORDER BY total DESC, target LIMIT ?",
+                (key, limit),
+            )
+        ]
+
+
+def read_daily_link_targets(link_clicks_db, key, days=7, now=None):
+    limit = max(1, min(int(days), 90))
+    now_ts = datetime.now(timezone.utc).timestamp() if now is None else float(now)
+    cutoff_day = utc_day(now_ts - (limit - 1) * 86400)
+    daily = {}
+    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn:
+        for day, target, total in conn.execute(
+            "SELECT day, target, total FROM link_click_targets_daily WHERE key = ? AND day >= ? ORDER BY day DESC, total DESC",
+            (key, cutoff_day),
+        ):
+            daily.setdefault(day, {})[target] = total
+    return daily
 
 
 def read_link_clicks(link_clicks_db, track_keys=TRACK_KEYS):
