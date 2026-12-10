@@ -191,6 +191,35 @@ class DynamicDeskGovernanceTests(unittest.TestCase):
         st, _ = self._call("POST", "/api/v1/desks/erdos/visibility", {"visibility": "reserve"}, token=self.publish_tok)
         self.assertEqual(st, 403)
 
+        # Admin can PATCH visibility on seed desks even when DB title_zh/title_en are empty strings
+        with self.store._lock:
+            self.store._conn.execute("UPDATE desks SET title_zh = '', title_en = '' WHERE slug = 'erdos'")
+            self.store._conn.commit()
+        st, patched_seed = self._call(
+            "PATCH",
+            "/api/v1/desks/erdos",
+            {"visibility": "reserve"},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 200, patched_seed)
+        self.assertEqual(patched_seed["visibility"], "reserve")
+
+        # Soft-deleted dynamic desk cannot be resurrected by non-admin publish token
+        st, _ = self._call(
+            "POST",
+            "/api/v1/desks/collatz-lab/visibility",
+            {"visibility": "deleted"},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 200)
+        st, _ = self._call(
+            "POST",
+            "/api/v1/desks/collatz-lab/visibility",
+            {"visibility": "public"},
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 409)
+
     def test_validation_rejects_bad_slugs_materials_and_route_feeds(self):
         for bad_slug in ("goldbach", "platform", "verdicts", "BadUpper", "with-2-digit", "a" * 33):
             st, _ = self._call("POST", "/api/v1/desks", _sample_desk(slug=bad_slug), token=self.publish_tok)

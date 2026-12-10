@@ -1051,6 +1051,18 @@ class PlatformStore:
     ) -> dict[str, Any]:
         if not isinstance(patch, dict):
             raise StoreError("invalid_desk", "desk patch must be an object")
+        if (
+            "visibility" in patch
+            and patch["visibility"] is not None
+            and set(patch.keys()).issubset({"visibility", "reason"})
+        ):
+            return self.set_desk_visibility(
+                slug,
+                str(patch["visibility"]).strip().lower(),
+                actor_handle=actor_handle,
+                reason=str(patch.get("reason", "")),
+                is_admin=is_admin,
+            )
         with self._lock:
             cur = self._select_desk_with_profile_locked(slug)
             if not cur:
@@ -1073,10 +1085,16 @@ class PlatformStore:
                     raise StoreError("protected_desk", "flagship desk 'goldbach' must remain public", status=409)
 
             title_zh = self._clean_desk_text(
-                patch.get("title_zh", cur["title_zh"]), "title_zh", required=True, max_len=160
+                patch.get("title_zh", cur["title_zh"]),
+                "title_zh",
+                required=is_dynamic or ("title_zh" in patch),
+                max_len=160,
             )
             title_en = self._clean_desk_text(
-                patch.get("title_en", cur["title_en"]), "title_en", required=True, max_len=160
+                patch.get("title_en", cur["title_en"]),
+                "title_en",
+                required=is_dynamic or ("title_en" in patch),
+                max_len=160,
             )
             summary_zh_in = (
                 patch["summary_zh"]
@@ -1310,6 +1328,8 @@ class PlatformStore:
                     raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
                 if cur.get("origin") != "dynamic":
                     raise StoreError("forbidden", "changing visibility of seed desks requires admin scope", status=403)
+                if cur.get("visibility") == "deleted":
+                    raise StoreError("desk_deleted", f"desk {slug!r} has been removed", status=409)
         with self._desk_tx(slug, visibility):
             row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
             if not row:
