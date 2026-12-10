@@ -73,6 +73,9 @@ def mark_schema_ready(cache, kind, db_path, conn):
 
 def ensure_verdicts_table(conn, db_path):
     """Create the verdicts table and partial indexes once per DB schema signature."""
+    if getattr(conn, "desk_slug", None):
+        # The merged schema and its indexes are provisioned offline.
+        return
     key = ("verdicts", str(Path(db_path).resolve()))
     try:
         sig = file_schema_signature(db_path, conn)

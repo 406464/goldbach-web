@@ -517,8 +517,11 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
     extra = {}
     gaps = []
     if db.exists():
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.execute("BEGIN")
+        merged = getattr(desk, "three_db_lifecycle", None) is not None
+        reader = desk.transaction() if merged else closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True))
+        with reader as conn:
+            if not merged:
+                conn.execute("BEGIN")
             if desk is app.DESKS.get("quadratic-primes"):
                 extra["lpf_record"] = exponent_record(desk, conn)
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts'").fetchone():

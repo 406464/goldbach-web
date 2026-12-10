@@ -135,6 +135,15 @@ class ModerationMixin:
         return {"strikes": 0, "throttled": False, "anchor": now}
 
     def _revoke_open_leases_across_desks(self, github_uid, handle, now):
+        if getattr(self, "three_db_lifecycle", None) is not None:
+            # This administrative operation is intentionally global. Do not scan
+            # other files in the workspace or open a second writer per desk.
+            with self.moderation_tx(write=True) as db:
+                db.execute("""UPDATE goldbach_leases SET released_at=?, release_reason='abandoned'
+                    WHERE (github_uid=? OR (? IS NOT NULL AND handle=?))
+                      AND run_id IS NULL AND submitted_at IS NULL AND received_at IS NULL
+                      AND released_at IS NULL AND finished_at IS NULL""", (now, github_uid, handle, handle))
+            return
         state_dir = Path(self.db_path).parent
         for db_file in sorted(state_dir.glob("*.sqlite3")):
             if db_file.name in {

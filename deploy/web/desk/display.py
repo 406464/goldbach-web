@@ -34,6 +34,9 @@ from .schema import configure_connection, db_write_lock
 
 class DisplayMixin:
     def display_counts(self, now, gap_id=None):
+        lifecycle = getattr(self, "three_db_lifecycle", None)
+        if lifecycle is not None:
+            return lifecycle.display_counts(self.slug, now, gap_id)
         where = "desk=? AND expires_at>?"
         params = (self.slug, now)
         if gap_id is not None:
@@ -113,6 +116,15 @@ class DisplayMixin:
         if not identity:
             return error(401, "contributor_auth_required")
         uid, handle = identity
+        lifecycle = getattr(self, "three_db_lifecycle", None)
+        if lifecycle is not None:
+            # Authentication stays here. The opt-in backend checks moderation and
+            # task state in the paired core, never via the old per-desk files.
+            status, result = lifecycle.display(action, uid=uid, handle=handle, desk=self.slug,
+                                               gap=body.get("gap"), lease_id=body.get("lease_id"), now=now)
+            if status == 200:
+                result["pending_verifications"] += self._external_pending_for(result["gap"])
+            return status, result
         if self.ban_status(uid, handle, now):
             return error(403, "account_banned")
         lease_id = body.get("lease_id")
@@ -245,7 +257,10 @@ class DisplayMixin:
             return 200, payload
 
     def heartbeat_ranking_totals(self, now):
-        with closing(sqlite3.connect(self.display_db, timeout=15)) as db:
+        lifecycle = getattr(self, "three_db_lifecycle", None)
+        source = (lifecycle.activity_reader() if lifecycle is not None
+                  else closing(sqlite3.connect(self.display_db, timeout=15)))
+        with source as db:
             configure_connection(db, timeout_ms=15000, write=False)
             rows = db.execute("""
                 SELECT lower(handle) AS key,

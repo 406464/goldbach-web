@@ -282,6 +282,8 @@ class PlatformStore:
     def __init__(self, state_dir: Path | str, *, baseline_verified_imports: dict[str, str] | None = None):
         self.desk_task_status: Callable[[sqlite3.Row], str] | None = None
         self.state_dir = Path(state_dir).resolve()
+        from ..three_db_guard import reject_three_db_target
+        reject_three_db_target(self.state_dir / "platform.sqlite3")
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._baseline_verified_imports: dict[str, str] = {
             k: v.lower()
@@ -2041,7 +2043,7 @@ class PlatformStore:
                        file_count, total_bytes, state, points_awarded, elapsed_ms,
                        created_at, started_at, finished_at
                 FROM submissions {where}
-                ORDER BY created_at DESC LIMIT ?
+                ORDER BY created_at DESC, id DESC LIMIT ?
                 """,
                 (*params, limit),
             ).fetchall()

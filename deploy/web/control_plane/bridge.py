@@ -14,6 +14,7 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any
@@ -21,6 +22,7 @@ from typing import Any
 from . import policy
 from .store import PlatformStore
 from ..dep_overlay import apply_runtime_proof_imports
+from ..desk.protocol import submission_files_digest
 
 try:
     if __package__ and __package__.startswith("deploy."):
@@ -97,6 +99,8 @@ def ensure_legacy_cut_task_seeded(
     verified_imports_map: dict[str, str] | None = None,
 ) -> bool:
     """Lazy-seed a single legacy Desk `cut_tasks` row into PlatformStore if missing."""
+    if getattr(desk_obj, "three_db_lifecycle", None) is not None:
+        raise ValueError("三库禁止从旧式拆题记录补造平台任务")
     if desk_obj is None or not task_id or store.task_exists(task_id):
         return False
     static_gaps = getattr(desk_obj, "gaps", None) or {}
@@ -367,6 +371,8 @@ def seed_tasks_from_desks(
     verified_imports_map: dict[str, str] | None = None,
 ) -> int:
     """Idempotently sync tasks & routes from existing DESKS into PlatformStore without touching proofs_dir."""
+    if any(getattr(desk, "three_db_lifecycle", None) is not None for desk in desks.values()):
+        raise ValueError("三库工作副本不能执行旧式种子同步和二次写锁流程")
     now = int(time.time())
     vmap = verified_imports_map if verified_imports_map is not None else {}
     docs = catalogue_docs or {}
@@ -620,10 +626,223 @@ def _job_timestamp(job: dict[str, Any]) -> int | None:
     return None
 
 
+def _require_binding(condition, message="三库回调缺少唯一、有效的提交绑定"):
+    if not condition:
+        raise ValueError(message)
+
+
+def _merged_workspace(app, store):
+    """Never trust a callback from a separate platform file or an open writer."""
+    desks = getattr(app, "DESKS", None) or {}
+    lifecycles = [getattr(desk, "three_db_lifecycle", None) for desk in desks.values()]
+    service = next((item for item in lifecycles if item is not None), None)
+    if service is None:
+        return None
+    _require_binding(hasattr(store, "_lock") and hasattr(store, "_conn"),
+                     "三库回调缺少同批次的控制面连接")
+    _require_binding(all(item and item.core_path == service.core_path and
+                         item._workspace == service._workspace for item in lifecycles),
+                     "禁止混用旧桌或不同三库工作副本")
+    with store._lock:
+        db = store._conn
+        _require_binding(not db.in_transaction, "请先提交控制面事务，禁止在写锁内回调")
+        filename = next((r[2] for r in db.execute("PRAGMA database_list") if r[1] == "main"), "")
+        _require_binding(filename and Path(filename).resolve() == service.core_path
+                         and service._identity(db) == service._workspace,
+                         "三库回调只能读取同批次的核心工作副本")
+    return service
+
+
+def _bound_submission(db, job_id, slug, outcome):
+    """Read the authoritative job, submission and receipt under one core writer lock."""
+    row = db.execute("""
+        SELECT j.id AS job_id,j.state AS job_state,j.stage,j.payload_json,j.result_json,
+               j.finished_at AS job_finished,s.id AS sub_id,s.desk,s.task_id,s.kind,s.module,
+               s.entry_file,s.files_json,s.handle AS submitter,s.state AS sub_state,s.diagnostic,
+               t.task_rev AS current_rev,t.statement_sha256 AS task_sha,t.status,t.closing_event,
+               t.canonical_submission_id,t.resolved_module,t.resolved_sha256
+        FROM main.jobs j JOIN main.submissions s ON s.id=j.target_id AND s.desk=j.desk
+             AND s.actor_id=j.owner_actor_id
+        JOIN main.tasks t ON t.id=s.task_id AND t.desk=s.desk
+        WHERE j.id=? AND j.kind='verify' AND j.desk=?
+    """, (job_id, slug)).fetchone()
+    _require_binding(row and row["kind"] in ("prove", "refute") and row["job_finished"]
+                     and row["stage"] == row["sub_state"]
+                     and row["closing_event"] is None and row["status"] in ("open", "proved", "refuted"))
+    payload = json.loads(row["payload_json"])
+    _require_binding(isinstance(payload, dict))
+    head = payload.get("desk_submission_id")
+    _require_binding(isinstance(head, str) and re.fullmatch("[0-9a-f]{40}", head))
+    files = json.loads(row["files_json"])
+    required = dict(desk=slug, submission_id=row["sub_id"], task_id=row["task_id"],
+                    kind=row["kind"], module=row["module"], entry_file=row["entry_file"],
+                    statement_sha256=row["task_sha"], files=files)
+    _require_binding(all(payload.get(key) == value for key, value in required.items())
+                     and payload.get("task_rev", row["current_rev"]) == row["current_rev"])
+    _require_binding(isinstance(files, list) and files and all(isinstance(f, dict) and
+                     isinstance(f.get("path"), str) and isinstance(f.get("sha256"), str)
+                     and re.fullmatch("[0-9a-f]{64}", f["sha256"]) for f in files))
+    hashes = {f["path"]: f["sha256"] for f in files}
+    _require_binding(len(hashes) == len(files) and row["entry_file"] in hashes
+                     and policy.relpath_to_module(row["entry_file"]) == row["module"])
+    digest = hashes[row["entry_file"]] if len(files) == 1 else submission_files_digest(files)
+    jobs = db.execute("""SELECT id FROM main.jobs WHERE kind='verify' AND desk=?
+        AND json_extract(payload_json,'$.desk_submission_id')=? LIMIT 2""", (slug, head)).fetchall()
+    _require_binding(len(jobs) == 1 and jobs[0][0] == job_id, "三库回执对应多个核验作业")
+    leases = db.execute("""SELECT * FROM main.goldbach_leases
+        WHERE desk=? AND pr=0 AND head=? LIMIT 2""", (slug, head)).fetchall()
+    _require_binding(len(leases) == 1, "三库回执缺失或重复")
+    lease = leases[0]
+    _require_binding(lease["gap"] == row["task_id"] and lease["kind"] == row["kind"]
+                     and lease["statement_sha256"] == row["task_sha"]
+                     and lease["task_rev"] == row["current_rev"]
+                     and lease["handle"].casefold() == row["submitter"].casefold()
+                     and lease["target_module"] == row["module"] and lease["source_sha256"] == digest
+                     and lease["submitted_at"] is not None and lease["receipt_id"] in (None, head)
+                     and (lease["reward_pool_id"] is None or lease["receipt_id"] == head),
+                     "三库回执的任务、版本、作者或文件不匹配")
+    if outcome == "cancelled":
+        _require_binding(row["job_state"] == "cancelled" and row["sub_state"] in ("cancelled", "superseded"))
+    else:
+        result = json.loads(row["result_json"] or "{}")
+        _require_binding(isinstance(result, dict) and result.get("verdict") == outcome
+                         and row["job_state"] == ("failed" if outcome == "error" else "completed")
+                         and row["sub_state"] in (("accepted", "superseded") if outcome == "accepted" else (outcome,)))
+    if outcome == "accepted":
+        _require_binding(row["status"] == ("proved" if row["kind"] == "prove" else "refuted"))
+        proof = db.execute("""SELECT * FROM main.verified_proofs
+            WHERE module=? AND desk=? AND task_id=? AND submission_id=? AND entry_sha256=?""",
+            (row["resolved_module"], slug, row["task_id"], row["canonical_submission_id"],
+             row["resolved_sha256"])).fetchone()
+        _require_binding(proof and (row["sub_state"] == "superseded") ==
+                         (row["sub_id"] != row["canonical_submission_id"]))
+        if row["sub_state"] == "accepted":
+            _require_binding(proof["module"] == row["module"] and proof["entry_file"] == row["entry_file"]
+                             and proof["entry_sha256"] == hashes[row["entry_file"]])
+    return row, lease, hashes
+
+
+def _sync_bound_job(app, store, job_id, outcome, result=None):
+    # Resolve the destination before taking a Desk writer. No store lock is
+    # acquired while the writer is held. Revalidate every binding inside it.
+    with store._lock:
+        dest = store._conn.execute("SELECT desk FROM main.jobs WHERE id=?", (job_id,)).fetchone()
+    desk = app.DESKS.get(dest[0]) if dest else None
+    _require_binding(desk and desk.slug == dest[0])
+    external = desk.prefetch_external_state() if outcome == "accepted" else None
+    with desk.transaction(write=True) as scope:
+        # The adapter's views intentionally hide revisions. Use the same
+        # transaction for trusted, explicitly desk-qualified platform queries.
+        db = scope._db
+        job, lease, hashes = _bound_submission(db, job_id, desk.slug, outcome)
+        if result:
+            for key, expected in (("job_id", job_id), ("submission_id", job["sub_id"]),
+                                  ("submission_state", job["sub_state"])):
+                _require_binding(result.get(key, expected) == expected)
+        key = (desk.slug, lease["token_hash"], lease["task_rev"])
+        when = job["job_finished"]
+        diag = job["diagnostic"][:4000]
+        if outcome in ("cancelled", "error"):
+            _require_binding(lease["verdict"] is None and lease["finished_at"] is None)
+            reason = "superseded" if job["sub_state"] == "superseded" else "abandoned"
+            release = (when, reason) if outcome == "cancelled" else (None, None)
+            if (lease["released_at"], lease["release_reason"], lease["private_diagnostic"]) == (*release, diag):
+                return False
+            _require_binding(lease["released_at"] is None)
+            updated = db.execute("""UPDATE main.goldbach_leases
+                SET released_at=?, release_reason=?, private_diagnostic=?
+                WHERE desk=? AND token_hash=? AND task_rev=? AND released_at IS NULL
+                 AND verdict IS NULL AND finished_at IS NULL""", (*release, diag, *key))
+            _require_binding(updated.rowcount == 1)
+            check = db.execute("""SELECT released_at,release_reason,private_diagnostic
+                FROM main.goldbach_leases WHERE desk=? AND token_hash=? AND task_rev=?""", key).fetchone()
+            _require_binding(check and tuple(check) == (*release, diag))
+        else:
+            _require_binding(lease["released_at"] is None and isinstance(when, int) and when > 0)
+            # The legacy helper falls back to wall clock for small timestamps.
+            # A replay must have the same ID even with a synthetic or old clock.
+            seed = f"v3:bound:{job_id}:{job['sub_id']}".encode()
+            run_id = when * 1_000_000 + int.from_bytes(hashlib.sha256(seed).digest()[:3], "big") % 1_000_000
+            _require_binding(run_id < 2**63)
+            verdict = outcome.upper()
+            record = dict(lemma_id=job["task_id"], verdict=verdict, kind=job["kind"], module=job["module"],
+                          run_id=run_id, run_attempt=1, provider="goldbach-v3-worker", head_sha=lease["head"],
+                          task_rev=lease["task_rev"], submission_id=job["sub_id"], job_id=job_id, manifest=None)
+            if outcome == "accepted":
+                record["manifest"] = {"rests_on": [{"module": job["module"], "sha256": hashes[job["entry_file"]]}],
+                                      "defs": []}
+            else:
+                record["diagnostic"] = diag
+            raw = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            existing = db.execute("SELECT body FROM main.verdicts WHERE desk=? AND run_id=? AND attempt=1",
+                                  (desk.slug, run_id)).fetchone()
+            if existing:
+                _require_binding(existing[0] == raw and lease["verdict"] == verdict
+                                 and lease["run_id"] == run_id and lease["finished_at"] == when,
+                                 "三库裁决重放与原记录不一致")
+                return False
+            _require_binding(lease["verdict"] is None and lease["finished_at"] is None
+                             and lease["run_id"] in (None, run_id))
+            db.execute("INSERT INTO main.verdicts(desk,run_id,attempt,body) VALUES(?,?,1,?)",
+                       (desk.slug, run_id, raw))
+            updated = db.execute("""UPDATE main.goldbach_leases
+                SET run_id=?, verdict=?, finished_at=?, private_diagnostic=?
+                WHERE desk=? AND token_hash=? AND task_rev=? AND finished_at IS NULL AND verdict IS NULL""",
+                (run_id, verdict, when, diag, *key))
+            _require_binding(updated.rowcount == 1)
+            if outcome == "accepted":
+                desk.record_verdict(record, scope, external_state=external)
+            check = db.execute("""SELECT l.verdict,l.finished_at,v.body FROM main.goldbach_leases l
+                JOIN main.verdicts v USING(desk,run_id)
+                WHERE l.desk=? AND l.token_hash=? AND l.task_rev=? AND l.run_id=? AND v.attempt=1""",
+                (*key, run_id)).fetchone()
+            _require_binding(check and tuple(check) == (verdict, when, raw), "三库裁决写入后核对失败")
+    invalidate_desk_views(app, {desk.slug})
+    return True
+
+
+def _sync_bound_archives(app, service, entries):
+    """All entries, including helper modules, must refer to archived source files."""
+    updated = 0
+    with service._db(service.core_path, "archive") as db:
+        for item in entries:
+            _require_binding(isinstance(item, dict))
+            module, sha = item.get("module"), str(item.get("commit_sha", "")).lower()
+            _require_binding(isinstance(module, str) and module and re.fullmatch("[0-9a-f]{40}", sha))
+            proof = db.execute("""SELECT * FROM verified_proofs WHERE module=? AND archived_commit_sha=?
+                AND archived_at IS NOT NULL""", (module, sha)).fetchone()
+            _require_binding(proof and proof["desk"] in app.DESKS, "三库归档缺少已确认的模块和提交")
+            jobs = db.execute("""SELECT id FROM jobs WHERE target_id=? AND desk=? AND kind='verify' LIMIT 2""",
+                              (proof["submission_id"], proof["desk"])).fetchall()
+            _require_binding(len(jobs) == 1)
+            job, lease, hashes = _bound_submission(db, jobs[0][0], proof["desk"], "accepted")
+            _require_binding(proof["task_id"] == job["task_id"] and job["sub_state"] == "accepted"
+                             and hashes.get(proof["entry_file"]) == proof["entry_sha256"]
+                             and policy.relpath_to_module(proof["entry_file"]) == module
+                             and lease["verdict"] == "ACCEPTED" and lease["finished_at"] is not None
+                             and lease["run_id"] is not None and lease["released_at"] is None)
+            # A helper alone cannot publish the parent proof's receipt.
+            canonical = db.execute("""SELECT 1 FROM verified_proofs WHERE submission_id=? AND module=?
+                AND archived_commit_sha=? AND archived_at IS NOT NULL""", (job["sub_id"], job["module"], sha)).fetchone()
+            _require_binding(canonical and lease["published_sha"] in (None, sha),
+                             "三库归档提交与原发布记录不一致")
+            if lease["published_sha"] is None:
+                key = (proof["desk"], lease["token_hash"], lease["task_rev"])
+                cur = db.execute("""UPDATE goldbach_leases SET published_sha=?
+                    WHERE desk=? AND token_hash=? AND task_rev=? AND published_sha IS NULL""", (sha, *key))
+                check = db.execute("""SELECT published_sha FROM goldbach_leases
+                    WHERE desk=? AND token_hash=? AND task_rev=?""", key).fetchone()
+                _require_binding(cur.rowcount == 1 and check and check[0] == sha, "三库归档写入后核对失败")
+                updated += 1
+    return updated
+
+
 def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_result: dict[str, Any]) -> bool:
     """Bridge an accepted pull-worker proof/refutation/assembly verdict into the original Desk DB."""
     if not app or job_result.get("verdict") != "accepted":
         return False
+    if _merged_workspace(app, store) is not None:
+        return _sync_bound_job(app, store, job_id, job_result["verdict"], job_result)
 
     job = store.get_job(job_id, viewer={"actor_id": 0, "scopes": ["admin"]})
     if not job or job.get("kind") not in ("verify", "assembly"):
@@ -649,6 +868,8 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
     if desk_obj is None or not _desk_has_task(desk_obj, task_id):
         return False
 
+    if getattr(desk_obj, "three_db_lifecycle", None) is not None:
+        raise ValueError("三库禁止通过旧桥接补写无版本的核验记录")
     kind = "prove" if job["kind"] == "assembly" else str(payload.get("kind") or "prove")
     if kind not in ("prove", "refute"):
         return False
@@ -842,6 +1063,8 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
     """Propagate a rejected/error control-plane verdict into legacy Desk verdicts & goldbach_leases."""
     if not app or job_result.get("verdict") not in ("rejected", "error"):
         return False
+    if _merged_workspace(app, store) is not None:
+        return _sync_bound_job(app, store, job_id, job_result["verdict"], job_result)
     job = store.get_job(job_id, viewer={"actor_id": 0, "scopes": ["admin"]})
     if not job or job.get("kind") not in ("verify", "assembly"):
         return False
@@ -856,6 +1079,8 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
     diag = str(job_result.get("diagnostic") or "REJECTED: verification failed")[:4000]
     verdict = "REJECTED" if job_result.get("verdict") == "rejected" else None
     now = int(time.time())
+    if getattr(desk_obj, "three_db_lifecycle", None) is not None:
+        raise ValueError("三库禁止通过旧桥接补写无版本的核验记录")
     kind = "prove" if job["kind"] == "assembly" else str(payload.get("kind") or "prove")
     module = str(payload.get("module") or (task.get("module") if task else "") or "")
     run_id = _deterministic_run_id(f"v3:rejected:{job_id}:{task_id}", timestamp=_job_timestamp(job))
@@ -919,6 +1144,8 @@ def sync_cancelled_to_desk(
     """Close an unfinished Desk lease when its control-plane / CI v4 job is cancelled or superseded."""
     if not app or not job_id:
         return False
+    if _merged_workspace(app, store) is not None:
+        return _sync_bound_job(app, store, job_id, "cancelled")
     job = store.get_job(job_id, viewer={"actor_id": 0, "scopes": ["admin"]})
     if not job or job.get("kind") != "verify":
         return False
@@ -973,6 +1200,8 @@ def enqueue_ready_legacy_assemblies(
     if not app or _reductions is None:
         return []
     desks = getattr(app, "DESKS", None) or {}
+    if any(getattr(desk, "three_db_lifecycle", None) is not None for desk in desks.values()):
+        raise ValueError("三库不支持无提交绑定的旧式组装作业")
     queued: list[str] = []
     for slug, desk_obj in desks.items():
         if desk_slugs is not None and slug not in desk_slugs:
@@ -1139,6 +1368,9 @@ def sync_archived_to_desk(app: Any, store: PlatformStore, entries: list[dict[str
     """Propagate merge-train commit SHA into legacy goldbach_leases.published_sha."""
     if not app or not entries:
         return 0
+    service = _merged_workspace(app, store)
+    if service is not None:
+        return _sync_bound_archives(app, service, entries)
     desks = getattr(app, "DESKS", None) or {}
     updated = 0
     for item in entries:
@@ -1234,6 +1466,9 @@ def remove_task_from_desk(app: Any, slug: str, tid: str, *, reason: str = "remov
     desk_obj = desks.get(slug)
     if desk_obj is None:
         return False
+    lifecycle = getattr(desk_obj, "three_db_lifecycle", None)
+    if lifecycle is not None and lifecycle.ticket(slug, tid)["status"] != "closed":
+        raise ValueError("先完成带版本号的关题，再清理内存视图")
     existed = tid in desk_obj.gaps
     desk_obj.gaps.pop(tid, None)
     desk_obj.statement_hashes.pop(tid, None)
@@ -1254,7 +1489,8 @@ def remove_task_from_desk(app: Any, slug: str, tid: str, *, reason: str = "remov
         if isinstance(problems, dict) and slug in problems:
             _remove_gap_list(problems[slug].get("gaps"), tid)
     if existed:
-        _release_closed_task_leases(desk_obj, tid, reason)
+        if lifecycle is None:
+            _release_closed_task_leases(desk_obj, tid, reason)
         if invalidate:
             invalidate_desk_views(app, {slug})
     return existed
@@ -1291,6 +1527,8 @@ def migrate_task_records_between_desks(app: Any, old_slug: str, new_slug: str, t
     new_desk = desks.get(new_slug)
     if old_desk is None or new_desk is None:
         return counts
+    if any(getattr(obj, "three_db_lifecycle", None) is not None for obj in (old_desk, new_desk)):
+        raise ValueError("三库历史保留来源桌，禁止按旧服务流程跨桌复制")
     try:
         with old_desk.transaction(write=False) as sconn, new_desk.transaction(write=True) as dconn:
             counts["leases"] = _copy_rows_between_tables(sconn, dconn, "goldbach_leases", "gap = ?", (tid,))
@@ -1317,6 +1555,14 @@ def migrate_task_records_between_desks(app: Any, old_slug: str, new_slug: str, t
 
 def _release_closed_task_leases(desk_obj: Any, tid: str, reason: str) -> None:
     """Release unsubmitted active Desk leases and display heartbeats for a closed task."""
+    lifecycle = getattr(desk_obj, "three_db_lifecycle", None)
+    if lifecycle is not None:
+        # Old administrative cleanup has neither the initiating version nor an
+        # idempotency key. It must never turn into a new close after a reopen.
+        state = lifecycle.ticket(desk_obj.slug, tid)
+        if state["status"] != "closed":
+            raise ValueError("三库必须先通过带版本号的关题协议完成关闭")
+        return
     now = int(time.time())
     diag = f"Task closed in control plane: {reason}" if reason else "Task closed in control plane."
     try:
@@ -1374,6 +1620,8 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
     if not desks:
         return 0
 
+    if any(getattr(desk, "three_db_lifecycle", None) is not None for desk in desks.values()):
+        raise ValueError("三库禁止通过旧式目录同步改写任务版本或内存视图")
     hidden_desks = store.hidden_desk_slugs()
     with store._lock:
         if task_ids is not None:

@@ -479,6 +479,9 @@ class SubmissionsMixin:
         gap = self._prepare_single_gap(conn, gap_id, external_state=external_state)
         if gap is None:
             return error(404, "unknown_gap")
+        if (getattr(conn, "desk_slug", None)
+                and conn.open_tasks(gap_id).get(gap_id) != reductions.digest(gap["statement"])):
+            return error(409, "task_closed")
         if gap.get("answer_review"):
             return error(409, "answer_review_required")
         if gap.get("claims_closed"):
@@ -601,6 +604,9 @@ class SubmissionsMixin:
             if lease["expires_at"] <= now:
                 return error(410, "lease_expired")
 
+            if (getattr(conn, "desk_slug", None) and lease["submitted_at"] is None
+                    and action not in {"release", "workbench-close"} and not conn.current_lease(digest)):
+                return error(409, "task_version_changed")
             if action == "beat":
                 return 200, self.lease_times(lease)
             if action in {"workbench-poll", "workbench-close"}:
