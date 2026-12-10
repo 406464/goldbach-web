@@ -277,10 +277,11 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn('href="https://www.zhihu.com/people/example-author"',pending)
         self.assertIn("UID 123",pending)
         self.assertNotIn("提交人",self.request("GET",desk,{},user)[2].decode())
-        self.assertNotIn("ifdian.net", pending)
-        self.assertNotIn("爱发电赞助", pending)
-        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
-            pending_with_tip = self.request("GET",desk,{"view":"pending"},admin)[2].decode()
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
+            hidden = self.request("GET",desk,{"view":"pending"},admin)[2].decode()
+        self.assertNotIn("ifdian.net", hidden)
+        self.assertNotIn("爱发电赞助", hidden)
+        pending_with_tip = self.request("GET",desk,{"view":"pending"},admin)[2].decode()
         self.assertIn('class="tip-button" href="https://ifdian.net/a/lifesize/plan"',pending_with_tip)
         self.assertIn('class="tip-logo"',pending_with_tip)
         self.assertIn("爱发电赞助（用于服务器运营成本）",pending_with_tip)
@@ -405,7 +406,9 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn('<span class="partition">参与单位</span>', page)
         self.assertIn('<span class="partition">赞助单位</span>', page)
         self.assertIn('name="kind" value="participant"', page)
-        self.assertNotIn("赞助时请备注好单位名称", page)
+        self.assertIn("赞助时请备注好单位名称", page)
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
+            self.assertNotIn("赞助时请备注好单位名称", self.request("GET", desk, {}, user)[2].decode())
         self.assertEqual(self.request("GET", desk + "/preview/1", {}, user)[0], 200)
         self.assertEqual(self.request("GET", desk + "/preview/2", {}, user)[0], 200)
         sponsor_entry = self.request("GET", desk, {"kind": "sponsor"}, user)[2].decode()
