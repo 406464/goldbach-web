@@ -103,6 +103,15 @@ class ComposeProdLimitTests(unittest.TestCase):
             web.splitlines(),
         )
 
+    def test_rate_limit_env_passthrough_in_prod_and_staging(self):
+        web = self.text.split("\n  web:\n", 1)[1]
+        self.assertRegex(web, r"(?m)^      GOLDBACH_RATE_LIMIT: \$\{GOLDBACH_RATE_LIMIT:-enforce\}$")
+        self.assertRegex(web, r"(?m)^      GOLDBACH_RATE_LIMIT_SCALE: \$\{GOLDBACH_RATE_LIMIT_SCALE:-1\.0\}$")
+        self.assertRegex(web, r"(?m)^      GOLDBACH_MAX_QUEUED: \$\{GOLDBACH_MAX_QUEUED:-256\}$")
+        staging = (COMPOSE.parent / "compose.yaml").read_text(encoding="utf-8")
+        self.assertRegex(staging, r"(?m)^      GOLDBACH_RATE_LIMIT: \$\{GOLDBACH_RATE_LIMIT:-enforce\}$")
+        self.assertRegex(staging, r"(?m)^      GOLDBACH_MAX_QUEUED: \$\{GOLDBACH_MAX_QUEUED:-128\}$")
+
     def test_no_alternative_resource_limit_syntax(self):
         for key in ("deploy", "resources", "limits", "cpus"):
             self.assertEqual(

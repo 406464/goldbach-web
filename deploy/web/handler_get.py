@@ -565,6 +565,9 @@ class GetRoutesMixin:
         if url.path == "/api/metrics":
             snapshot = app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())
             snapshot['analytics_v2'] = app.ANALYTICS.status()
+            rate_limiter = getattr(app, "RATE_LIMITER", None)
+            if rate_limiter is not None:
+                snapshot["rate_limit"] = rate_limiter.snapshot()
             return self.reply(200, json.dumps(snapshot).encode())
         if url.path == "/api/presence":
             return self.reply_presence()

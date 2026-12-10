@@ -22,6 +22,19 @@ class PresenceTests(unittest.TestCase):
             clock.return_value = 230
             self.assertEqual(counts.snapshot()["visitors"], 0)
 
+    def test_knows_visitor_checks_without_refreshing_expiry(self):
+        counts = SitePresence([])
+        with patch("deploy.presence.time.monotonic") as clock:
+            clock.return_value = 100
+            self.assertFalse(counts.knows_visitor("first"))
+            counts.visitor_count("first")
+            clock.return_value = 160
+            self.assertTrue(counts.knows_visitor("first"))
+            # Checking knows_visitor at t=160 must NOT refresh last-seen from 100.
+            clock.return_value = 191
+            self.assertFalse(counts.knows_visitor("first"))
+            self.assertEqual(counts.visitor_count(), 0)
+
     def test_agent_seats_count_only_unfinished_unsubmitted_live_leases_across_desks(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         desks = [Desk(folder / f"{i}.sqlite3", [], b"test") for i in range(2)]
