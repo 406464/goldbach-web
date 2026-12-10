@@ -17,7 +17,7 @@ except ImportError:
     from .. import donations, reductions
     from ..zhihu_oauth import BASE as ZHIHU_PATH
 
-from .desk.protocol import submission_files_digest, verify_upload_ticket
+from .desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket
 from .desk.schema import ensure_verdicts_table
 from .logging_util import emit_event
 from .analytics import browser_event, is_automated
@@ -55,9 +55,16 @@ class PostRoutesMixin:
 
     def track_post(self):
         app = self.APP
+        rate_limiter = getattr(app, "RATE_LIMITER", None)
+        if rate_limiter is not None and not rate_limiter.check_origin(self.headers):
+            if rate_limiter.should_emit_event("origin_rejected", self.client_ip(), bucket="public_track"):
+                emit_event("origin_rejected", level="WARN", path="/api/track")
+            return self.reply(403, b'{"error":"forbidden_origin"}')
         try:
             self.connection.settimeout(10)
             size = int(self.headers.get("Content-Length", "0"))
+            if size < 0:
+                raise ValueError()
             if size > app.TRACK_BODY_LIMIT:
                 remaining = min(size, 262144)
                 while remaining > 0:
@@ -66,7 +73,11 @@ class PostRoutesMixin:
                         break
                     remaining -= len(chunk)
                 return self.reply(413, b'{"error":"payload too large"}')
-            body = json.loads(self.rfile.read(max(size, 0)))
+            raw = self.rfile.read(size) if size else b""
+            self._body_consumed = True
+            if len(raw) != size:
+                raise ValueError()
+            body = json.loads(raw)
             if not isinstance(body, dict) or not isinstance(body.get("key"), str) or body["key"] not in app.TRACK_KEYS:
                 raise ValueError()
             target = body.get("target")
@@ -74,7 +85,8 @@ class PostRoutesMixin:
                 raise ValueError()
             app.record_link_click(body["key"], target)
             if body["key"] == "js-error":
-                emit_event("frontend_js_error", level="WARN")
+                if rate_limiter is None or rate_limiter.allow_js_error_warn(self.client_ip()):
+                    emit_event("frontend_js_error", level="WARN")
         except (ValueError, TypeError, KeyError, OSError, RecursionError):
             return self.reply(400, b'{"error":"invalid request body"}')
         except sqlite3.Error as error:
@@ -86,6 +98,15 @@ class PostRoutesMixin:
 
     def desk_post(self, desk, path, slug):
         app = self.APP
+        rate_limiter = getattr(app, "RATE_LIMITER", None)
+        if rate_limiter is not None and path in ("/api/desk/claim", "/api/desk/prepare-task"):
+            auth_header = self.headers.get("X-Goldbach-Auth")
+            has_verified_auth = bool(auth_header and verify_contributor_pass(app.SECRET, auth_header, int(time.time())))
+            has_fleet = bool(path == "/api/desk/claim" and self.headers.get("X-Goldbach-Fleet"))
+            if not has_verified_auth and not has_fleet:
+                decision = rate_limiter.check_bucket("desk_unauth", self.client_ip())
+                if not decision.allowed:
+                    return self.reply_rate_limited(decision)
         try:
             size = int(self.headers.get("Content-Length", "0"))
             submission = path in ("/api/desk/submit", "/api/desk/submit-direct")
@@ -94,6 +115,9 @@ class PostRoutesMixin:
                 return self.reply(413, b'{"error":"invalid request size"}')
             self.connection.settimeout(10)
             raw = self.rfile.read(size)
+            self._body_consumed = True
+            if len(raw) != size:
+                raise ValueError()
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError()
@@ -287,6 +311,9 @@ class PostRoutesMixin:
             if not 1 <= size <= 1024 * 1024:
                 return self.reply(413, b"{}")
             body = self.rfile.read(size)
+            self._body_consumed = True
+            if len(body) != size:
+                raise ValueError()
             signature = "sha256=" + hmac.new(app.SECRET, body, hashlib.sha256).hexdigest()
             supplied = self.headers.get("X-Goldbach-Signature", "").encode()
             if not hmac.compare_digest(signature.encode(), supplied):
@@ -427,7 +454,11 @@ class PostRoutesMixin:
             return self.reply(400, b'{"ec":400001,"em":"params incomplete"}')
         try:
             self.connection.settimeout(8)
-            payload = json.loads(self.rfile.read(size))
+            raw = self.rfile.read(size)
+            self._body_consumed = True
+            if len(raw) != size:
+                raise ValueError("incomplete")
+            payload = json.loads(raw)
             order = donations.verify_webhook(payload)
             with closing(sqlite3.connect(app.ZHIHU.db, timeout=30)) as db, db:
                 donations.store_orders(db, [order], source="webhook", confirmed=0)
@@ -448,9 +479,18 @@ class PostRoutesMixin:
         if url.path.startswith("/api/v1/"):
             return self.APP.CONTROL_PLANE.handle_request(self, "POST")
         if self.path == "/api/presence":
+            rate_limiter = getattr(self.APP, "RATE_LIMITER", None)
+            if rate_limiter is not None and not rate_limiter.check_origin(self.headers):
+                if rate_limiter.should_emit_event("origin_rejected", self.client_ip(), bucket="public_presence"):
+                    emit_event("origin_rejected", level="WARN", path="/api/presence")
+                return self.reply(403, b'{"error":"forbidden_origin"}')
             visitor = self.headers.get("X-Goldbach-Visit", "")
             if not re.fullmatch(r"[0-9a-f]{32}", visitor):
                 return self.reply(400, b'{"error":"invalid presence identifier"}')
+            if rate_limiter is not None and not self.APP.PRESENCE.knows_visitor(visitor):
+                decision = rate_limiter.check_bucket("public_presence_new", self.client_ip())
+                if not decision.allowed:
+                    return self.reply_rate_limited(decision)
             return self.reply_presence(visitor)
         if url.path == "/api/analytics/v2":
             return self.analytics_post()
