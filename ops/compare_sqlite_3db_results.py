@@ -198,6 +198,11 @@ READS = {
 def shared_results(name, path, now):
     with closing(frozen(path)) as db:
         result = {label: query(db, sql, {"now": now}) for label, sql in READS[name].items()}
+        if name == "link-clicks" and schema.has_click_targets(convert.tables(db)):
+            result["累计目标点击含历史键"] = query(db, """
+                SELECT key,target,total FROM link_click_targets ORDER BY key,target""")
+            result["每日目标点击含历史键"] = query(db, """
+                SELECT day,key,target,total FROM link_click_targets_daily ORDER BY day,key,target""")
         if name == "platform":
             store = SimpleNamespace(_conn=db, _lock=nullcontext())
             result["平台跨桌贡献榜前200"] = PlatformStore.rankings(store, limit=200)
@@ -283,6 +288,8 @@ def run(root, merged, *, lifecycle=None):
     for name in READS:
         a = shared_results(name, old[name], now)
         b = shared_results(name, new[convert.DESTINATIONS[name]], now)
+        if a.keys() != b.keys():
+            raise ValueError(f"{name} 业务查询项目不一致")
         for key in a:
             compare(checks, f"全站/{key}", a[key], b[key])
     if before != inventory(root, merged)[2]:

@@ -17,6 +17,9 @@ from threading import BoundedSemaphore, Event, Thread
 import time
 from urllib.parse import parse_qs
 
+if __name__ == "__main__" and os.getenv("WEB_ENV") in ("production", "staging"):
+    raise SystemExit("Phase one requires ops/runtime.py, direct legacy startup is disabled")
+
 try:
     import resource as _resource
 

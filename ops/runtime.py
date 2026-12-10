@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from content import compare, source
+from phase1_gate import Gate
 from compose.banner import staging_banner
 import re
 
@@ -50,7 +51,10 @@ def _build_access_logger():
     return get_jsonl_logger("web.access", "access.jsonl")
 
 
-ACCESS_LOGGER = _build_access_logger()
+# The deployed phase-one entry never imports server.py or opens the legacy stores.
+ACCESS_LOGGER = None
+phase1 = Gate(Path(os.environ["STATE_DIRECTORY"]), os.environ["WEB_ENV"], os.environ["SITE_SHA"],
+              os.environ["PUBLIC_ORIGIN"], Path(os.environ["CREDENTIALS_DIRECTORY"]), lambda: _active_slot())
 
 
 def _active_slot():
@@ -130,7 +134,15 @@ def _resolve_runtime_overlay(snapshot, catalogue_rev):
 
 
 def request_handler():
-    global generation, handler, current_app
+    with guard:
+        return phase1.current()
+
+
+def legacy_request_handler():
+    """Retain the old stack for isolated compatibility tests, never as a fallback."""
+    global generation, handler, current_app, ACCESS_LOGGER
+    if ACCESS_LOGGER is None:
+        ACCESS_LOGGER = _build_access_logger()
     with guard:
         snapshot=(POOL/"current").resolve(strict=True)
         if generation==snapshot: return handler
@@ -417,8 +429,12 @@ class Server(ThreadingHTTPServer):
         request_handler()(request,address,self)
 
 
-if __name__=="__main__":
+def serve():
     request_handler()
     with Server(("127.0.0.1",0),None) as server:
         print(server.server_port,flush=True)
         server.serve_forever()
+
+
+if __name__=="__main__":
+    serve()

@@ -8,12 +8,14 @@ from .store import PlatformStore
 
 class CallbackReader:
     """The trusted bridge reads here, then rechecks identities inside its own writer."""
+    pending_v3_only_counts = PlatformStore.pending_v3_only_counts
     rankings = PlatformStore.rankings
     list_submissions = PlatformStore.list_submissions
 
     def __init__(self, db):
         self._conn = db
         self._lock = threading.RLock()
+        self._pending_counts_cache = {}
 
 
 @contextmanager

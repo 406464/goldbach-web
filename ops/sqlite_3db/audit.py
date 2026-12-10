@@ -10,7 +10,7 @@ import tempfile
 
 from . import schema
 from .business import check_desk, verify_contract
-from .convert import (ACTIVITY, AUX, CORE, DESTINATIONS, EXPECTED, GRAPH, check, columns,
+from .convert import (ACTIVITY, AUX, CORE, DESTINATIONS, GRAPH, check, columns, expected_counts,
                       fields, high_water, mapping, quote, reader, require, sequences,
                       set_sequence, slug, tables, uri)
 from .files import digest
@@ -150,9 +150,10 @@ def verify_statistics(db, counts):
 
 def verify(paths, directory, records):
     outputs = {}
-    totals = {filename: Counter() for filename in EXPECTED}
+    expected = expected_counts(records)
+    totals = {filename: Counter() for filename in expected}
     with ExitStack() as stack:
-        targets = {file: stack.enter_context(reader(directory / file)) for file in EXPECTED}
+        targets = {file: stack.enter_context(reader(directory / file)) for file in expected}
         contract = verify_contract(targets[CORE])
         for name, path in paths.items():
             info = records[name]
@@ -175,7 +176,7 @@ def verify(paths, directory, records):
         for file, db in targets.items():
             inventory = set(tables(db))
             business = inventory - AUX[file]
-            require(AUX[file] <= inventory and len(business) == EXPECTED[file], f"{file} 表清单异常")
+            require(AUX[file] <= inventory and len(business) == expected[file], f"{file} 表清单异常")
             require(totals[file].keys() <= business, f"{file} 有未映射的源表")
             counts = {t: db.execute(f"SELECT count(*) FROM {quote(t)}").fetchone()[0]
                       for t in sorted(inventory)}

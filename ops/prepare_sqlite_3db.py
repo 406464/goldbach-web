@@ -26,6 +26,7 @@ def snapshot(directory):
         raise ValueError('迁移批次存在额外文件、日志或缺失库')
     metadata = json.loads(report.read_text(encoding='utf-8'))
     hashes = {'report.json': files.digest(report)}
+    expected = convert.expected_counts(metadata['sources'])
     for name in NAMES:
         path = directory / name
         if not path.is_file() or path.is_symlink():
@@ -33,8 +34,14 @@ def snapshot(directory):
         checks = metadata['outputs'][name]
         hashes[name] = files.digest(path)
         if (hashes[name] != checks['sha256'] or checks['integrity_check'] != 'ok'
-                or checks['foreign_key_violations'] or checks['business_tables'] != convert.EXPECTED[name]):
+                or checks['foreign_key_violations'] or checks['business_tables'] != expected[name]):
             raise ValueError('成品校验失败 ' + name)
+        if name == convert.ACTIVITY:
+            with verify.readonly(path) as db:
+                actual = verify.objects(db, 'table')
+            required = set().union(*(metadata['sources'][key]['tables'] for key in convert.ACTIVITY_SOURCES))
+            if actual != required | convert.AUX[name] or len(required) != expected[name]:
+                raise ValueError('活动库与来源表清单不一致')
     return hashes
 
 

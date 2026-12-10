@@ -82,7 +82,7 @@ def build(work, directory, origin):
     with callback_reader(work) as reader:
         docs = catalogue(reader._conn, directory)
         routes = {s: PlatformStore.list_routes(reader, desk=s) for s in docs}
-        pending = {s: PlatformStore.pending_v3_only_counts(reader, s) for s in docs}
+        pending = {s: reader.pending_v3_only_counts(s) for s in docs}
     secret = secrets.token_bytes(32)
     desks = {s: Desk.from_three_db(work, d['gaps'], secret, slug=s) for s, d in docs.items()}
     primary, cache = desks['goldbach'], board.BoardCache()
@@ -139,7 +139,7 @@ def build(work, directory, origin):
     return app
 
 
-def make_handler(app):
+def make_handler(app, *, published=False):
     from web.handler_get import GetRoutesMixin
     class Local(GetRoutesMixin, BaseHTTPRequestHandler):
         APP = app
@@ -156,8 +156,12 @@ def make_handler(app):
             if content_type == 'text/html' and not encoding:
                 text = body.decode()
                 text = re.sub(r'<script[^>]+src="[^"]*presence\.js[^"]*"[^>]*></script>', '', text)
-                text = re.sub(r'(?i)href="(?:https?:)?//[^"]*"', 'href="#local-preview"', text)
-                text = text.replace('<title>', '<title>本地只读 · ', 1)
+                if not published:
+                    text = re.sub(r'(?i)href="(?:https?:)?//[^"]*"', 'href="#local-preview"', text)
+                if published:
+                    text = text.replace('本地只读', '只读浏览').replace('Local preview', 'Read only')
+                else:
+                    text = text.replace('<title>', '<title>本地只读 · ', 1)
                 body = text.encode()
             self.send_response(status)
             self.send_header('Content-Type', content_type + ('; charset=utf-8' if content_type.startswith('text/') else ''))
@@ -166,7 +170,8 @@ def make_handler(app):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('X-DNS-Prefetch-Control','off')
-            self.send_header('Content-Security-Policy', "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'none'; object-src 'none'; form-action 'none'; base-uri 'self'")
+            cdn = ' https://static.goldbach.tech' if published and os.getenv('WEB_ENV') != 'local' else ''
+            self.send_header('Content-Security-Policy', f"default-src 'self'{cdn}; connect-src 'self'; img-src 'self'{cdn} data: blob:; style-src 'self'{cdn} 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'none'; object-src 'none'; form-action 'none'; base-uri 'self'")
             if encoding:
                 self.send_header('Content-Encoding', encoding)
             self.end_headers()
@@ -180,7 +185,7 @@ def make_handler(app):
             return self.reply(200, body, content_type, encoding=encoding)
 
         def do_GET(self):
-            if self.headers.get('Host') not in ('localhost:'+str(self.server.server_port),
+            if not published and self.headers.get('Host') not in ('localhost:'+str(self.server.server_port),
                                                 '127.0.0.1:'+str(self.server.server_port)):
                 return self.reply(403, b'{}')
             path = urlsplit(self.path).path

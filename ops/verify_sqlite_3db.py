@@ -28,6 +28,7 @@ DESK_TABLES = set("""additional_proofs assembled_proofs cut_premises cut_tasks g
 DYNAMIC = {"dynamic_routes", "dynamic_tasks", "dynamic_task_audit"}
 REPLAYS = {"goldbach_baseline_replays"}
 RECOVERY = {"consumed_recover_challenges"}
+CLICK_TARGETS = {"link_click_targets", "link_click_targets_daily"}
 VIEWS = {"public_reward_pools", "posted_reward_shares"}
 # Inventory defined independently of the converter and of either database's contents.
 GLOBAL = {
@@ -241,8 +242,12 @@ def verify(root, merged, report):
     before = snapshot(inputs)
     report["sha256_before"] = before
     expected = {name: set() for name in AUX}
-    for target, names in GLOBAL.values():
-        expected[target].update(names.split())
+    global_tables = {name: set(names.split()) for name, (_, names) in GLOBAL.items()}
+    with readonly(inputs["link-clicks"]) as clicks:
+        if objects(clicks, "table") & CLICK_TARGETS:
+            global_tables["link-clicks"].update(CLICK_TARGETS)
+    for name, (target, _) in GLOBAL.items():
+        expected[target].update(global_tables[name])
     expected[CORE] |= (DESK_TABLES - {"reductions"}) | {"desk_reductions"} | DYNAMIC | REPLAYS | RECOVERY
     totals = {name: Counter() for name in AUX}
     missing = extra = fields = view_fields = view_rows = view_checks = table_checks = 0
@@ -262,7 +267,7 @@ def verify(root, merged, report):
             db = dbs[target]
             with readonly(path) as source:
                 tables, views = inventory(source, name, report)
-                require(desk_inventory(desk, tables) if desk else tables == set(GLOBAL[name][1].split()),
+                require(desk_inventory(desk, tables) if desk else tables == global_tables[name],
                         f"{name} 来源表清单不符")
                 require(views == (VIEWS if desk else set()), f"{name} 来源视图清单不符")
                 seq = sequences(source, db, tables, desk)

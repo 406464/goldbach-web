@@ -19,6 +19,17 @@ SOURCES = DESKS + (
 )
 
 
+CLICK_TARGETS = frozenset({"link_click_targets", "link_click_targets_daily"})
+
+
+def has_click_targets(tables):
+    """Older snapshots have neither table; a partial upgrade is never accepted."""
+    present = CLICK_TARGETS.intersection(tables)
+    if present and present != CLICK_TARGETS:
+        raise ValueError(f"link-clicks 目标点击表缺失 {sorted(CLICK_TARGETS - present)}")
+    return bool(present)
+
+
 @lru_cache(maxsize=1)
 def _sections():
     sql = Path(__file__).with_name("source_schemas.sql").read_text(encoding="utf-8")
@@ -34,12 +45,14 @@ def _history(name):
     return ["dynamic", "baseline"]
 
 
-def create_empty(conn, name, *, include_recovery=False):
+def create_empty(conn, name, *, include_recovery=False, include_click_targets=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
     if name not in SOURCES:
         raise ValueError(f"未知源库 {name}")
     if name not in DESKS:
         conn.executescript(_sections()[name])
+        if name == "link-clicks" and include_click_targets:
+            conn.executescript(_sections()["click-targets"])
         return
     sections = ["desk", *_history(name)]
     if name != "hash-collision-lab":
@@ -121,6 +134,8 @@ def validate(conn, name):
         raise ValueError(f"未知源库 {name}")
     actual = _catalog(conn)
     sections = [name]
+    if name == "link-clicks" and has_click_targets(t for kind, t in actual if kind == "table"):
+        sections.append("click-targets")
     if name in DESKS:
         sections = ["desk"]
         # Existing desks keep their exact historical inventory. Fresh dev creates

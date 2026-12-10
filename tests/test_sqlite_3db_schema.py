@@ -29,6 +29,18 @@ class SourceSchemaTests(unittest.TestCase):
                                      upgraded and name in schema.DESKS)
             self.assertEqual(total, expected_count)
 
+    def test_click_target_schema_rejects_changed_composite_key(self):
+        db = self.connect()
+        schema.create_empty(db, "link-clicks", include_click_targets=True)
+        schema.validate(db, "link-clicks")
+        db.executescript("""DROP TABLE link_click_targets_daily;
+                         CREATE TABLE link_click_targets_daily (
+                           day TEXT NOT NULL, key TEXT NOT NULL, target TEXT NOT NULL,
+                           total INTEGER NOT NULL DEFAULT 0,
+                           PRIMARY KEY(day,target,key)) WITHOUT ROWID;""")
+        with self.assertRaisesRegex(ValueError, "link_click_targets_daily"):
+            schema.validate(db, "link-clicks")
+
     def test_history_is_per_desk_and_fresh_dev_has_no_history(self):
         for upgraded in (False, True):
             db = self.connect()

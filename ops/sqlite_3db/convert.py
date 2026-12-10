@@ -110,6 +110,13 @@ def sequences(db):
     return result
 
 
+def expected_counts(records):
+    counts = EXPECTED.copy()
+    if schema.has_click_targets(records["link-clicks"]["tables"]):
+        counts[ACTIVITY] += len(schema.CLICK_TARGETS)
+    return counts
+
+
 def high_water(db, name):
     keys = DESK_KEYS if slug(name) else GLOBAL_KEYS.get(name, {})
     previous = sequences(db)
@@ -141,9 +148,10 @@ def set_sequence(db, table, value):
 
 def import_one(target, path, name, water):
     desk = slug(name)
-    if not desk:
-        schema.create_empty(target, name)
     with reader(path) as source:
+        if not desk:
+            targets = name == "link-clicks" and schema.has_click_targets(tables(source))
+            schema.create_empty(target, name, include_click_targets=targets)
         target.execute("ATTACH DATABASE ? AS old", (uri(path),))
         with target:
             for table in tables(source):

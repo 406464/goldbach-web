@@ -88,6 +88,7 @@ class BridgeTests(unittest.TestCase):
     def test_callback_reader_and_idempotent_write(self):
         with callback_reader(self.root) as store:
             self.assertEqual(store._conn.execute("PRAGMA query_only").fetchone()[0], 1)
+            self.assertEqual(store.pending_v3_only_counts("goldbach"), {})
             with self.assertRaises(sqlite3.OperationalError):
                 store._conn.execute("DELETE FROM jobs")
             self.assertTrue(bridge.sync_verified_to_desk(self.app, store, "j", {"verdict": "accepted"}))

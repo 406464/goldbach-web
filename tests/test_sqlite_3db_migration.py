@@ -123,6 +123,71 @@ class MigrationTests(SnapshotFixture):
                 VALUES(7,'goldbach','g','sha',0,0,1)""").lastrowid, 477)
             self.assertEqual(db.execute("SELECT sum(points) FROM display_heartbeat_credits").fetchone(), (1,))
 
+    def test_target_clicks_in_current_dev_round_trip_and_prepare(self):
+        from deploy.web import storage
+        from ops import compare_sqlite_3db_results as results, prepare_sqlite_3db as working
+        from ops import verify_sqlite_3db as independent
+
+        # Exercise the actual dev DDL on generated tables rather than solely our copy of it.
+        _, _, _, clicks = storage.init_telemetry_stores(self.state / "verdicts.sqlite3")
+        for target in ("example.org/a", "example.org/b", "example.org/a"):
+            storage.record_link_click(clicks, "zhihu-outbound", target, now=1735689600)
+        storage.record_link_click(clicks, "zhihu-outbound", "example.org/a", now=1735776000)
+        before = self.snapshot()
+        report = self.migrate()
+        self.assertEqual(report["outputs"][convert.ACTIVITY]["business_tables"], 10)
+        for table, n in (("link_click_targets", 2), ("link_click_targets_daily", 3)):
+            check = report["sources"]["link-clicks"]["checks"][table]
+            self.assertEqual(check["rows"], n)
+            self.assertEqual(check["source_sha256"], check["target_sha256"])
+            self.assertEqual(check["source_sha256"], check["split_sha256"])
+
+        verified = dict(sources={}, targets={}, integrity={})
+        independent.verify(self.root, self.out, verified)
+        self.assertEqual(verified["targets"][convert.ACTIVITY]["business_tables"], 10)
+        original = results.shared_results("link-clicks", clicks, 1735776000)
+        self.assertEqual(len(original), 4)
+        self.assertEqual(original, results.shared_results("link-clicks", self.out / convert.ACTIVITY, 1735776000))
+        work = self.parent / "work"
+        working.prepare(self.out, work)
+        self.assertEqual(storage.read_link_click_targets(work / convert.ACTIVITY, "zhihu-outbound"),
+                         [{"target": "example.org/a", "total": 3}, {"target": "example.org/b", "total": 1}])
+        self.assertEqual(self.snapshot(), before)
+
+        # A same-size replacement must be detected even though both tables remain present.
+        with closing(sqlite3.connect(self.out / convert.ACTIVITY)) as db, db:
+            db.execute("UPDATE link_click_targets_daily SET total=total+1")
+        changed = dict(sources={}, targets={}, integrity={})
+        with self.assertRaisesRegex(ValueError, "逐值"):
+            independent.verify(self.root, self.out, changed)
+        self.assertEqual(changed["summary"]["missing_rows"], 3)
+        self.assertEqual(changed["summary"]["extra_rows"], 3)
+
+    def test_old_clicks_keep_eight_tables_and_reject_mismatched_inventory(self):
+        from ops import prepare_sqlite_3db as working, verify_sqlite_3db as independent
+
+        report = self.migrate()
+        self.assertEqual(report["outputs"][convert.ACTIVITY]["business_tables"], 8)
+        verified = dict(sources={}, targets={}, integrity={})
+        independent.verify(self.root, self.out, verified)
+        work = self.parent / "work"
+        working.prepare(self.out, work)
+        with closing(sqlite3.connect(work / convert.ACTIVITY)) as db:
+            self.assertFalse(schema.CLICK_TARGETS.intersection(convert.tables(db)))
+        report["sources"]["link-clicks"]["tables"].extend(sorted(schema.CLICK_TARGETS))
+        (self.out / "report.json").write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "成品校验失败"):
+            working.snapshot(self.out)
+
+    def test_partial_target_click_schema_cannot_publish(self):
+        for table in sorted(schema.CLICK_TARGETS):
+            with self.subTest(table=table):
+                self.edit("link-clicks", f"CREATE TABLE {table}(key TEXT)")
+                with self.assertRaisesRegex(ValueError, "目标点击表缺失"):
+                    self.migrate()
+                self.assert_clean()
+                self.edit("link-clicks", f"DROP TABLE {table}")
+
     def test_explicit_cli_and_repeated_runs(self):
         self.assertEqual(cli.main(["--state-dir", str(self.state), "--platform", str(self.platform),
                                    "--fact-graph", str(self.graph), "--output", str(self.out)]), 0)

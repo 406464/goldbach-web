@@ -438,6 +438,21 @@ CREATE TABLE link_clicks_daily (
     PRIMARY KEY (day, key)
 ) WITHOUT ROWID;
 
+-- [click-targets]
+CREATE TABLE link_click_targets (
+    key TEXT NOT NULL,
+    target TEXT NOT NULL,
+    total INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (key, target)
+) WITHOUT ROWID;
+CREATE TABLE link_click_targets_daily (
+    day TEXT NOT NULL,
+    key TEXT NOT NULL,
+    target TEXT NOT NULL,
+    total INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, key, target)
+) WITHOUT ROWID;
+
 -- [fact-graph]
 CREATE TABLE edges (
     src TEXT NOT NULL,

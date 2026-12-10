@@ -52,7 +52,7 @@ class RuntimeVerifiedImports(unittest.TestCase):
                 SITE_SHA="b" * 40,
             )
             proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "ops/runtime.py")],
+                [sys.executable, str(ROOT / "tests/legacy_runtime_fixture.py")],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
@@ -272,7 +272,7 @@ for snap in {[str(s) for s in snaps]!r}:
     if tmp.exists() or tmp.is_symlink(): tmp.unlink()
     tmp.symlink_to(snap)
     tmp.replace(link)
-    runtime.request_handler()
+    runtime.legacy_request_handler()
     counts.append(sum(1 for t in threading.enumerate() if t.name == 'presence-counts' and t.is_alive()))
 print(counts)
 """
@@ -394,7 +394,7 @@ print(counts)
                 SITE_SHA="c" * 40,
             )
             proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "ops/runtime.py")],
+                [sys.executable, str(ROOT / "tests/legacy_runtime_fixture.py")],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
@@ -525,7 +525,7 @@ print(counts)
                 SITE_SHA="d" * 40,
             )
             proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "ops/runtime.py")],
+                [sys.executable, str(ROOT / "tests/legacy_runtime_fixture.py")],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
