@@ -1740,7 +1740,7 @@ def invalidate_catalogue_cache(db_file: str | None = None):
 def _cached_cut_tasks(conn):
     if getattr(conn, "desk_slug", None):
         # All desks share a filename. Do not reuse another desk's catalogue.
-        return {key: cut_descriptor(data) for key, data in conn.execute("SELECT id,descriptor FROM cut_tasks")}
+        return {key: cut_descriptor(data) for key, data in conn.ordered_cut_tasks()}
     try:
         db_row = conn.execute("PRAGMA database_list").fetchone()
         db_file = str(db_row[2] or "") if db_row else ""

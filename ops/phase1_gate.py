@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sqlite3
 import subprocess
 import sys
 import uuid
@@ -82,6 +83,9 @@ def authorize(args, folder):
     from sqlite_3db.files import safe_output
     if args.action == 'open-readonly' and os.path.lexists(folder/'approved.json'):
         raise ValueError('Already open. Pause before replacing the batch.')
+    marker = folder / 'approved.json'
+    if os.path.lexists(marker):
+        regular(marker)
     batch = uuid.uuid4().hex
     root = safe_output(folder / batch, (args.backup_root, args.merged_dir, args.catalogue))
     root.mkdir(mode=0o700)
@@ -122,17 +126,20 @@ def authorize(args, folder):
             digest(args.catalogue/name) != value for name, value in catalog_hashes.items()):
         raise ValueError('Read probe changed working set')
     receipt = dict(version=1, environment=args.environment, site_revision=args.site_sha, batch=batch,
+                   operation_id=args.operation_id,
                    hashes={name:digest(root/name) for name in FILES})
     if args.action == 'open':
         receipt.update(version=2, owner=args.site_sha, enabled=True, key_hash=key_hash)
         receipt['hashes'].update({'catalogue/' + name: value for name, value in catalog_hashes.items()})
+        receipt.update(data_ids=writer.data_ids(root), held_hashes=writer.pair_hashes(root, checkpoint=True))
         writer.atomic_json(root / 'approval.json', receipt)
         writer.validate_writer(folder.parent, receipt)
         # A missing binding must never silently re-seed an already written pair.
+        marker.unlink(missing_ok=True)
+        binding = writer.writer_path(folder.parent, args.environment)
         writer.atomic_json(writer.pin_path(folder.parent, args.environment), writer.pin(receipt))
-        writer.atomic_json(writer.writer_path(folder.parent, args.environment), receipt)
-        (folder / 'approved.json').unlink(missing_ok=True)
-        print('已批准三库读写。请核对 /health 的模式和版本。验收记录', root)
+        writer.atomic_json(binding, dict(receipt, enabled=False))
+        writer.enable(binding, receipt)
     else:
         writer.atomic_json(root / 'approval.json', receipt)
         writer.atomic_json(folder / 'approved.json', receipt)
@@ -160,9 +167,19 @@ def operate(args, state, folder):
         if bound:
             doc = writer.read_binding(binding, args.environment)
             # Revocation is environment-wide, including a retired release after a slot change.
-            writer.atomic_json(binding, dict(doc, enabled=False))
-        marker.unlink(missing_ok=True)
+            if args.if_operation and doc.get('operation_id') != args.if_operation:
+                raise ValueError('放行操作号不匹配，未撤销其它操作')
+            if doc['enabled']:
+                doc = dict(doc, enabled=False, sealing=True)
+                writer.atomic_json(binding, doc)
+        if marker.exists() and not bound and args.if_operation:
+            if json.loads(marker.read_bytes()).get('operation_id') != args.if_operation:
+                raise ValueError('只读放行操作号不匹配')
+        if not bound:
+            marker.unlink(missing_ok=True)
         with writer.writer_lock(state, args.environment, wait=90):
+            if bound:
+                writer.finish_hold(state, doc)
             print('维护中，站点写进程已退出。保留原工作库及验收档案。')
         return
     if not args.confirm_writers_stopped:
@@ -175,8 +192,8 @@ def operate(args, state, folder):
             if doc['enabled']:
                 raise ValueError('请先对原写端执行 hold')
             writer.validate_writer(state, doc)
-            writer.atomic_json(binding, dict(doc, enabled=True, site_revision=args.site_sha))
-            print('已恢复原三库工作集的读写授权，请核对 /health')
+            writer.enable(binding, dict(doc, enabled=True, site_revision=args.site_sha,
+                                        operation_id=args.operation_id))
             return
         if not args.backup_root or not args.merged_dir:
             raise ValueError('首次放行需要 --backup-root 和 --merged-dir')
@@ -196,7 +213,12 @@ def main():
     p.add_argument('--merged-dir', type=Path)
     p.add_argument('--catalogue', type=Path)
     p.add_argument('--confirm-writers-stopped', action='store_true')
+    p.add_argument('--operation-id', default=uuid.uuid4().hex)
+    p.add_argument('--if-operation', help='仅撤销指定操作号的授权')
     args = p.parse_args()
+    if (not re.fullmatch('[a-f0-9]{32}', args.operation_id)
+            or (args.if_operation is not None and (args.action != 'hold' or not re.fullmatch('[a-f0-9]{32}', args.if_operation)))):
+        p.error('无效的操作号')
     state = args.state_dir.resolve(strict=True)
     folder = control(state, args.environment, args.site_sha)
     if folder.is_symlink():
@@ -214,7 +236,7 @@ def main():
         with (state / f'phase1-{args.environment}-operator.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             operate(args, state, folder)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.CalledProcessError) as exc:
         p.error(str(exc))
 
 

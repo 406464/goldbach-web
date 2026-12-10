@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from deploy import admin_db  # noqa: E402
 from deploy.desk import (  # noqa: E402
     AGENT_LABEL,
     Desk,
@@ -151,7 +152,8 @@ def audit_models(entries):
 
 
 def load_models_from_db(db_path):
-    with closing(sqlite3.connect(db_path)) as conn:
+    path = admin_db.legacy_path(db_path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         import time
         return Desk.agent_rankings(conn, int(time.time()))["models"]
@@ -174,7 +176,7 @@ def main():
     sync_cmd.add_argument("--write", action="store_true", help="write updates to deploy/desk.py (default is dry-run)")
 
     audit_cmd = sub.add_parser("audit", help="report unrecognized models from a desk DB or status payload")
-    audit_cmd.add_argument("--db", type=Path, help="path to desk SQLite database")
+    admin_db.options(audit_cmd)
     audit_cmd.add_argument("--status-file", type=Path, help="path to saved /api/status JSON")
     audit_cmd.add_argument("--status-url", default=DEFAULT_STATUS_URL, help="live desk URL (also accepts a legacy /api/status URL)")
     audit_cmd.add_argument("--all-desks", action="store_true", help="audit Goldbach main desk plus all problem desks")
@@ -200,7 +202,28 @@ def main():
             print("New entries sample:", ", ".join(added[:20]))
         return
 
-    if args.all_desks:
+    if args.environment or args.desk or args.state_dir:
+        if not args.environment or args.db or args.status_file or bool(args.desk) == args.all_desks:
+            parser.error("三库审计请指定 --environment 和 --desk 或 --all-desks，不能传入旧库或 JSON")
+        import time
+        from deploy.web.desk.three_db import transaction
+        from deploy.web.desk.three_db_lifecycle import Lifecycle
+        unrecognized = []
+        with admin_db.workspace(admin_db.state_dir(args, parser), args.environment, write=False) as root:
+            service = Lifecycle(root / "work")
+            slugs = [args.desk]
+            if args.all_desks:
+                with closing(sqlite3.connect(service.core_path.as_uri() + "?mode=ro", uri=True)) as db:
+                    slugs = [row[0] for row in db.execute(
+                        "SELECT slug FROM desks WHERE visibility='public' ORDER BY slug")]
+            for slug in slugs:
+                with transaction(service, slug) as conn:
+                    models = Desk.agent_rankings(conn, int(time.time()))["models"]
+                for row in audit_models(models):
+                    unrecognized.append({"desk": slug, **row} if args.all_desks else row)
+    elif args.all_desks:
+        if args.db or args.status_file:
+            parser.error("--all-desks 不能与单桌数据库或文件同时使用")
         base = args.status_url.removesuffix("/api/status").rstrip("/")
         problems = json.loads((ROOT / "research" / "problems.json").read_text(encoding="utf-8"))
         desk_urls = [("goldbach", f"{base}/api/status")] + [

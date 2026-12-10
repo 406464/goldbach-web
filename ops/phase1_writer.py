@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sqlite3
 import tempfile
 import threading
 import time
@@ -38,7 +39,7 @@ def pin_path(state, env):
 
 
 def pin(doc):
-    return {key: doc[key] for key in ('owner', 'batch', 'environment')}
+    return dict(owner=doc['owner'], batch=doc.get('origin_batch', doc['batch']), environment=doc['environment'])
 
 
 def owns_socket(path, own):
@@ -99,11 +100,11 @@ def file_identity(root, doc):
 
 
 def validate_writer(state, doc):
-    from web.desk.three_db_lifecycle import Lifecycle, _connect
-
     if __package__:
+        from deploy.web.desk.three_db_lifecycle import Lifecycle, _connect
         from .phase1_assets import validate_assets
     else:
+        from web.desk.three_db_lifecycle import Lifecycle, _connect
         from phase1_assets import validate_assets
     root = working_root(state, doc)
     saved = json.loads((root / 'approval.json').read_bytes())
@@ -119,7 +120,14 @@ def validate_writer(state, doc):
             'catalogue/openings.json', 'catalogue/verified-imports.json',
             'catalogue/proof-base-revision', 'catalogue/dependency-overlay.json'} <= doc['hashes'].keys():
         raise ValueError('Incomplete production catalogue')
+    if {f'catalogue/{p.name}' for p in (root / 'catalogue').iterdir()} != {
+            name for name in doc['hashes'] if name.startswith('catalogue/')}:
+        raise ValueError('存在未登记的题库文件或缺少文件')
     identity = file_identity(root, doc)
+    if doc.get('data_ids') is not None and doc['data_ids'] != data_ids(root):
+        raise ValueError('工作库被替换，请在新目录整组恢复，禁止单库回灌')
+    if not doc['enabled']:
+        verify_hold(root, doc)
     for name, expected in doc['hashes'].items():
         if name in ('work/goldbach.sqlite3', 'work/activity.sqlite3'):
             continue
@@ -212,3 +220,103 @@ class Writer:
             with self._condition:
                 self._requests -= 1
                 self._condition.notify_all()
+
+
+DATA_FILES = ('goldbach.sqlite3', 'activity.sqlite3')
+
+
+def digest(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError('需要独立的普通文件')
+    with path.open('rb') as f:
+        value = hashlib.sha256()
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            value.update(block)
+    return value.hexdigest()
+
+
+def data_ids(root):
+    return {name: (root / 'work' / name).lstat().st_ino for name in DATA_FILES}
+
+
+def pair_hashes(root, *, checkpoint=False):
+    """Seal only after revocation and drain. Never checkpoint a frozen input or backup."""
+    result = {}
+    for name in DATA_FILES:
+        path = root / 'work' / name
+        for suffix in ('', '-wal', '-shm', '-journal'):
+            file = path.with_name(name + suffix)
+            if os.path.lexists(file):
+                info = file.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError('工作库或旁文件异常')
+        if checkpoint:
+            with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=5)) as db:
+                if db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] != 0:
+                    raise ValueError('工作库仍在使用，请先排空其它写端')
+        for suffix in ('-wal', '-journal'):
+            log = path.with_name(name + suffix)
+            if log.exists() and log.stat().st_size:
+                raise ValueError('停写检查点存在未合并的数据库日志')
+        result[name] = digest(path)
+    return result
+
+
+def verify_hold(root, doc):
+    if doc['enabled'] or not doc.get('held_hashes') or doc.get('sealing'):
+        raise ValueError('尚未完成停写封存，请确认 hold 已成功')
+    if doc['held_hashes'] != pair_hashes(root):
+        raise ValueError('工作库与停写时摘要不符，禁止混用不同恢复点')
+
+
+def finish_hold(state, doc):
+    root = working_root(state, doc)
+    if not doc.get('sealing'):
+        # Repeating hold must never bless a replacement database.
+        verify_hold(root, doc)
+        return
+    if doc.get('data_ids') is not None and doc['data_ids'] != data_ids(root):
+        raise ValueError('工作库已被替换，请从配套备份恢复')
+    sealed = dict(doc, enabled=False, data_ids=data_ids(root), held_hashes=pair_hashes(root, checkpoint=True))
+    sealed.pop('sealing')
+    atomic_json(writer_path(state, doc['environment']), sealed)
+
+
+def enable(path, doc):
+    """The caller keeps the exclusive writer lock until publication or revocation completes."""
+    try:
+        atomic_json(path, doc)
+    except BaseException:
+        # replace may have succeeded before directory fsync failed.
+        if path.is_file() and json.loads(path.read_bytes()) == doc:
+            atomic_json(path, dict(doc, enabled=False))
+        raise
+
+
+@contextmanager
+def maintenance(state, env):
+    if env not in ('production', 'staging', 'local'):
+        raise ValueError('Invalid environment')
+    state = Path(state).resolve(strict=True)
+    with (state / f'phase1-{env}-operator.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with writer_lock(state, env):
+            doc = read_binding(writer_path(state, env), env)
+            if doc['enabled']:
+                raise ValueError('先执行 hold 并确认所有写端已停')
+            root, _ = validate_writer(state, doc)
+            yield root, doc
+
+
+@contextmanager
+def offline_update(state, env):
+    """Prepare a new held revision. Exceptions leave the previous pointer untouched."""
+    if __package__:
+        from .phase1_recovery import candidate
+    else:
+        from phase1_recovery import candidate
+    state = Path(state).resolve(strict=True)
+    with maintenance(state, env) as (root, doc):
+        with candidate(state, root, doc) as stage:
+            yield stage

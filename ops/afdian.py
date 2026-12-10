@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from deploy import donations  # noqa: E402
+from deploy import admin_db, donations  # noqa: E402
 
 
 def database(explicit):
@@ -23,11 +23,23 @@ def database(explicit):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("sync", "status"))
-    parser.add_argument("--db", default=None, help="path to contributor-links.sqlite3 (default: $STATE_DIRECTORY)")
+    admin_db.options(parser, desk=False)
+    parser.add_argument("--db", help="仅用于未绑定的 contributor-links.sqlite3")
     args = parser.parse_args(argv)
-    path = database(args.db)
-    if any(Path(path).resolve().parent.glob("phase1-*-origin.json")):
-        parser.error("已绑定三库，请使用站内捐赠同步，禁止访问旧库")
+    if args.db and (args.environment or args.state_dir):
+        parser.error("--db 不能和 --environment、--state-dir 同时使用")
+    try:
+        if args.environment:
+            state = admin_db.state_dir(args, parser)
+            with admin_db.workspace(state, args.environment, write=args.action == "sync") as root:
+                return run(args, root / "work/goldbach.sqlite3")
+        legacy = args.state_dir / "contributor-links.sqlite3" if args.state_dir else database(args.db)
+        return run(args, admin_db.legacy_path(legacy))
+    except (OSError, ValueError, sqlite3.Error) as error:
+        parser.error(str(error))
+
+
+def run(args, path):
     if args.action == "status":
         try:
             print(json.dumps(donations.sync_state(path), ensure_ascii=False, sort_keys=True))
@@ -39,12 +51,12 @@ def main(argv=None):
     token = os.environ.get("AFDIAN_TOKEN", "").strip()
     if not user_id or not token:
         print("AFDIAN_USER_ID and AFDIAN_TOKEN are required", file=sys.stderr)
-        return 2
+        raise SystemExit(2)
     try:
         print(json.dumps(donations.sync(path, user_id, token), ensure_ascii=False, sort_keys=True))
     except Exception as error:  # credentials and payloads must never reach the log
         print(f"afdian sync failed: {type(error).__name__}", file=sys.stderr)
-        return 1
+        raise SystemExit(1)
     return 0
 
 

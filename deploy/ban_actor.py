@@ -3,17 +3,21 @@
 
 import argparse
 import json
-import os
 import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
 
-from desk import canonical_handle
+if __package__:
+    from . import admin_db
+    from .desk import canonical_handle
+else:
+    import admin_db
+    from desk import canonical_handle
 
 
 def open_moderation(state_dir):
-    db_path = Path(state_dir) / "actor-moderation.sqlite3"
+    db_path = admin_db.legacy_path(Path(state_dir) / "actor-moderation.sqlite3")
     conn = sqlite3.connect(db_path, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -45,6 +49,7 @@ def open_moderation(state_dir):
 
 
 def revoke_open_leases(state_dir, uid, handle, now):
+    admin_db.legacy_path(Path(state_dir) / "actor-moderation.sqlite3")
     revoked = 0
     for db_file in Path(state_dir).glob("*.sqlite3"):
         if db_file.name in {
@@ -55,7 +60,7 @@ def revoke_open_leases(state_dir, uid, handle, now):
             "task-display.sqlite3",
         }:
             continue
-        with closing(sqlite3.connect(db_file, timeout=15)) as conn, conn:
+        with closing(sqlite3.connect(admin_db.legacy_path(db_file), timeout=15)) as conn, conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(goldbach_leases)")}
             if not cols:
                 continue
@@ -78,7 +83,7 @@ def revoke_open_leases(state_dir, uid, handle, now):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state-dir", default=os.getenv("STATE_DIRECTORY"), required="STATE_DIRECTORY" not in os.environ)
+    admin_db.options(parser, desk=False)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--ban", action="store_true", help="ban an account by --uid and/or --handle")
     group.add_argument("--unban", action="store_true", help="lift bans and clear strikes for an account")
@@ -96,7 +101,7 @@ def main():
     if args.uid is not None and args.uid < 1:
         parser.error("--uid must be a positive integer")
 
-    with closing(open_moderation(args.state_dir)) as conn:
+    with admin_db.connection(args, parser, open_moderation, desk=False) as conn:
         if args.list:
             bans = [dict(r) for r in conn.execute(
                 "SELECT * FROM actor_bans WHERE expires_at IS NULL OR expires_at > ? ORDER BY created_at DESC", (now,)
@@ -133,7 +138,15 @@ def main():
                         "INSERT OR REPLACE INTO actor_bans VALUES (?, ?, ?, ?, ?, ?)",
                         (key, uid, handle, args.reason, now, expires),
                     )
-                revoked = revoke_open_leases(args.state_dir, uid, handle, now)
+                if args.environment:
+                    revoked = conn.execute("""
+                        UPDATE goldbach_leases SET released_at=?, release_reason='abandoned'
+                        WHERE (github_uid=? OR (? IS NOT NULL AND handle=?))
+                          AND run_id IS NULL AND submitted_at IS NULL AND received_at IS NULL
+                          AND released_at IS NULL AND finished_at IS NULL
+                    """, (now, uid, handle, handle)).rowcount
+                else:
+                    revoked = revoke_open_leases(admin_db.state_dir(args, parser), uid, handle, now)
                 print(json.dumps({
                     "banned": True, "github_uid": uid, "handle": handle,
                     "permanent": expires is None, "expires_at": expires,
@@ -154,4 +167,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise SystemExit(str(exc)) from exc

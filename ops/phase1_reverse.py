@@ -1,0 +1,103 @@
+"""Project a verified stopped backup back into the legacy layout, never the live directory."""
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+import re
+import sqlite3
+
+if __package__:
+    from .sqlite_3db import audit, convert as c, schema
+    from . import phase1_writer as writer
+else:
+    from sqlite_3db import audit, convert as c, schema
+    import phase1_writer as writer
+
+
+def split_database(target, db_path, path, name, desk, totals):
+    with closing(sqlite3.connect(path, uri=True)) as out:
+        out.execute('PRAGMA foreign_keys=ON')
+        if name in schema.SOURCES:
+            schema.create_empty(out, name, include_recovery=True,
+                                include_click_targets=name == 'link-clicks' and schema.has_click_targets(c.tables(target)))
+        else:
+            # A desk introduced after cutover has no retired legacy-only tables.
+            c.require(desk and desk == name, '未知旧库')
+            sections = schema._sections()
+            for section in ('desk', 'accepted_lemma', 'recovery'):
+                out.executescript(sections[section])
+        water = (dict(target.execute('SELECT entity,last_id FROM desk_sequences WHERE desk=?', (desk,)))
+                 if desk else c.sequences(target))
+        if desk:
+            c.require(water.keys() == c.DESK_KEYS.keys(), '缺少研究桌序列')
+        out.execute('ATTACH DATABASE ? AS merged', (c.uri(db_path),))
+        with out:
+            out.execute('BEGIN')
+            out.execute('PRAGMA defer_foreign_keys=ON')
+            for table in c.tables(out):
+                dest, old, new = c.mapping(out, name if name in schema.SOURCES else 'verdicts', table)
+                where = ' WHERE desk=?' if desk else ''
+                # Desk views page cuts in creation order, independently of their text keys.
+                if table in ('cut_tasks', 'tasks'):
+                    where += ' ORDER BY rowid'
+                out.execute(f'INSERT INTO main.{c.quote(table)} ({c.fields(old)}) '
+                            f'SELECT {c.fields(new)} FROM merged.{c.quote(dest)}{where}', (desk,) if desk else ())
+                if table in water and table not in ('goldbach_leases', 'reward_pools'):
+                    c.set_sequence(out, table, water[table])
+        out.execute('DETACH DATABASE merged')
+        c.check(out, name)
+        if name in schema.SOURCES:
+            schema.validate(out, name)
+        for table in c.tables(out):
+            dest, old, new = c.mapping(out, name if name in schema.SOURCES else 'verdicts', table)
+            actual = audit.signature(out, table, old)
+            c.require(actual == audit.signature(target, dest, new, desk), f'{name}.{table} 逐值检查失败')
+            totals[dest] += actual[0]
+        if desk:
+            for table in ('posted_reward_shares', 'public_reward_pools'):
+                cols = c.columns(out, table)
+                c.require(audit.signature(out, table, cols) == audit.signature(target, table, cols, desk),
+                          f'{name}.{table} 奖励视图不匹配')
+        restored = c.high_water(out, name if name in schema.SOURCES else 'verdicts')
+        for table, record in restored.items():
+            c.require(record['last_id'] == water.get(table, 0), f'{name}.{table} 序列不能无损恢复')
+
+
+def export(work, state):
+    """Legacy business columns only. The matched full backup retains the entire protocol journal."""
+    summary = {}
+    with c.reader(work / c.CORE) as core:
+        slugs = {row[0] for row in core.execute('SELECT slug FROM desks')}
+        c.require('goldbach' in slugs, '主桌缺失')
+        reserved = (set(schema.SOURCES) - set(schema.DESKS)) | {'verdicts', 'control_plane', 'goldbach.sqlite3'}
+        c.require(all(re.fullmatch('[a-z]+(?:-[a-z]+)*', slug) and slug not in reserved for slug in slugs),
+                  '研究桌无法安全映射到旧文件名')
+        c.require(not core.execute('SELECT 1 FROM lifecycle_tasks WHERE closing_event IS NOT NULL LIMIT 1').fetchone(),
+                  '请先完成在途关题操作')
+        summary['jobs_to_reconcile'] = core.execute(
+            "SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]
+        summary['submissions_to_reconcile'] = core.execute(
+            "SELECT count(*) FROM submissions WHERE state IN ('queued','running')").fetchone()[0]
+    for file, stores, metadata in (
+        (c.CORE, ('platform', *c.EXTRA_CORE), {'desk_sequences', 'core_outbox', 'lifecycle_workspace', 'lifecycle_cut_tasks'}),
+        (c.ACTIVITY, c.ACTIVITY_SOURCES, {'activity_outbox', 'op_receipts', 'lifecycle_workspace', 'task_fences'}),
+    ):
+        totals = Counter()
+        with c.reader(work / file) as db:
+            c.check(db, file)
+            outbox = 'core_outbox' if file == c.CORE else 'activity_outbox'
+            c.require(not db.execute(f'SELECT 1 FROM {outbox} WHERE processed_at IS NULL LIMIT 1').fetchone(),
+                      '尚有未处理的跨库操作，请先完成恢复并重新备份')
+            pairs = [(name, None) for name in stores]
+            if file == c.CORE:
+                pairs += [('verdicts' if slug == 'goldbach' else slug, slug) for slug in sorted(slugs)]
+            for name, desk in pairs:
+                parent = state / 'control-plane' if name == 'platform' else state
+                parent.mkdir(parents=True, exist_ok=True)
+                path = parent / (name + '.sqlite3')
+                c.require(not path.exists(), '回退文件冲突')
+                split_database(db, work / file, path, name, desk, totals)
+            for table in set(c.tables(db)) - metadata:
+                count = db.execute(f'SELECT count(*) FROM {c.quote(table)}').fetchone()[0]
+                c.require(table in totals and count == totals[table], f'{table} 存在未投影记录')
+            summary[file] = {'files': len(pairs), 'rows': sum(totals.values()), 'business_tables': len(totals)}
+    return summary

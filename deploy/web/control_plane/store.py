@@ -267,6 +267,17 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         Path(tmp_name).unlink(missing_ok=True)
 
 
+# Require both the original submission desk and the task's current location.
+# Moving a task must not make a previously hidden desk's archive public.
+_PUBLIC_SUBMISSION = """EXISTS (
+    SELECT 1 FROM tasks t JOIN desks d ON d.slug=t.desk JOIN desks original ON original.slug=submissions.desk
+    WHERE t.id=submissions.task_id AND t.visibility='public'
+      AND d.visibility='public' AND original.visibility='public')"""
+_PUBLIC_JOB = f"""EXISTS (SELECT 1 FROM desks d WHERE d.slug=jobs.desk AND d.visibility='public')
+    AND (jobs.kind!='verify' OR EXISTS (
+        SELECT 1 FROM submissions WHERE submissions.id=jobs.target_id AND {_PUBLIC_SUBMISSION}))"""
+
+
 class StoreError(Exception):
     def __init__(self, code: str, message: str, status: int = 400, details: Any = None):
         super().__init__(message)
@@ -305,6 +316,7 @@ class PlatformStore:
         self.proofs_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self.stage_desk_visibility = None
         self._vault_lock = threading.Lock()
         self._verified_index_cache: tuple[tuple[int, int] | None, bytes, str] | None = None
         self._pending_counts_cache: dict[str, tuple[float, dict[str, int]]] = {}
@@ -447,7 +459,7 @@ class PlatformStore:
         return ci_v4.effective_ci_dispatch_mode()
 
     @contextmanager
-    def _tx(self) -> Iterator[None]:
+    def _tx(self, *, after_commit=None) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -460,6 +472,8 @@ class PlatformStore:
                     self._conn.execute("ROLLBACK")
                 raise
             self._pending_counts_cache = {}
+            if after_commit is not None:
+                after_commit()
             if self.three_db_lifecycle is not None:
                 from .three_db import sync_task_fences
                 sync_task_fences(self._conn, self.three_db_lifecycle)
@@ -650,6 +664,24 @@ class PlatformStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    @contextmanager
+    def _desk_tx(self, slug, visibility):
+        # Prepare the public view before writing. Publish only after COMMIT, even
+        # when delivering the activity fences subsequently needs outbox recovery.
+        if slug == "goldbach" and visibility != "public":
+            raise StoreError("protected_desk", "flagship desk 'goldbach' must remain public", status=409)
+        with self._lock:
+            publish = None
+            if self.stage_desk_visibility is not None:
+                current = self._conn.execute("SELECT visibility FROM desks WHERE slug=?", (slug,)).fetchone()
+                if not current:
+                    raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
+                if current[0] != visibility:
+                    publish = self.stage_desk_visibility(slug, visibility)
+            with self._tx(after_commit=publish):
+                self._check_desk_visibility_locked(slug, visibility)
+                yield
+
     def _check_desk_visibility_locked(self, slug, visibility):
         if self.three_db_lifecycle is None:
             return
@@ -682,8 +714,7 @@ class PlatformStore:
         if visibility not in ("public", "reserve", "deleted"):
             raise StoreError("invalid_visibility", "visibility must be public, reserve, or deleted")
         now = int(time.time())
-        with self._tx():
-            self._check_desk_visibility_locked(slug, visibility)
+        with self._desk_tx(slug, visibility):
             self._conn.execute(
                 """
                 INSERT INTO desks(slug, title_zh, title_en, description_zh, description_en, visibility, created_at, updated_at)
@@ -710,8 +741,7 @@ class PlatformStore:
             raise StoreError("invalid_visibility", "visibility must be public, reserve, or deleted")
         if slug == "goldbach" and visibility == "deleted":
             raise StoreError("protected_desk", "flagship desk 'goldbach' cannot be deleted", status=409)
-        with self._tx():
-            self._check_desk_visibility_locked(slug, visibility)
+        with self._desk_tx(slug, visibility):
             row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
             if not row:
                 raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
@@ -739,14 +769,15 @@ class PlatformStore:
     ) -> dict[str, Any]:
         if slug == "goldbach":
             raise StoreError("protected_desk", "flagship desk 'goldbach' cannot be deleted", status=409)
-        with self._tx():
-            self._check_desk_visibility_locked(slug, "deleted")
+        with self._desk_tx(slug, "deleted"):
             row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
             if not row:
                 raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
             task_cnt = self._conn.execute("SELECT COUNT(*) FROM tasks WHERE desk = ?", (slug,)).fetchone()[0]
             route_cnt = self._conn.execute("SELECT COUNT(*) FROM routes WHERE desk = ?", (slug,)).fetchone()[0]
-            if hard and task_cnt == 0 and route_cnt == 0:
+            # A migrated desk can have legacy cut tasks, leases or points even
+            # with zero platform tasks. Its identity must survive restoration.
+            if hard and self.three_db_lifecycle is None and task_cnt == 0 and route_cnt == 0:
                 self._conn.execute("DELETE FROM desks WHERE slug = ?", (slug,))
                 self._audit_locked("desk.delete", actor_handle, slug, {"hard": True, "reason": reason})
                 return {"deleted": True, "hard": True, "slug": slug, "visibility": "deleted"}
@@ -995,6 +1026,7 @@ class PlatformStore:
         query: str | None = None,
         visibility: str = "public",
         can_view_reserve: bool = False,
+        can_view_deleted: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -1024,6 +1056,8 @@ class PlatformStore:
             elif vis == "reserve":
                 clauses.append("(t.visibility = 'reserve' OR d.visibility = 'reserve')")
                 clauses.append("d.visibility != 'deleted'")
+            elif not can_view_deleted:
+                clauses.append("d.visibility != 'deleted'")
             if query:
                 q = f"%{query.strip()}%"
                 clauses.append("(t.id LIKE ? OR t.statement LIKE ? OR t.metadata_json LIKE ?)")
@@ -1041,7 +1075,8 @@ class PlatformStore:
             total = len(items)
             return {"total": total, "limit": limit, "offset": offset, "tasks": items[offset : offset + limit]}
 
-    def get_task(self, task_id: str, *, can_view_reserve: bool = True) -> dict[str, Any]:
+    def get_task(self, task_id: str, *, can_view_reserve: bool = True,
+                 can_view_deleted: bool = True) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute(
                 "SELECT t.*, d.visibility AS desk_visibility FROM tasks t JOIN desks d ON d.slug = t.desk WHERE t.id = ?",
@@ -1049,7 +1084,8 @@ class PlatformStore:
             ).fetchone()
             if not row:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
-            if not can_view_reserve and (row["visibility"] != "public" or row["desk_visibility"] != "public"):
+            if ((not can_view_reserve and (row["visibility"] != "public" or row["desk_visibility"] != "public"))
+                    or (not can_view_deleted and row["desk_visibility"] == "deleted")):
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
             proved_ids = {
                 r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'proved'").fetchall()
@@ -1623,10 +1659,11 @@ class PlatformStore:
     # One-Step Submissions (Zero Two-Phase Ticket / Zero Ping-Pong)
     # ------------------------------------------------------------------
 
-    def prepare_task_target(self, task_id: str, kind: str = "prove") -> dict[str, Any]:
+    def prepare_task_target(self, task_id: str, kind: str = "prove", *, can_view_reserve: bool = False,
+                            can_view_deleted: bool = False) -> dict[str, Any]:
         if kind not in ("prove", "refute", "cut"):
             raise StoreError("invalid_kind", "kind must be prove, refute, or cut")
-        task = self.get_task(task_id)
+        task = self.get_task(task_id, can_view_reserve=can_view_reserve, can_view_deleted=can_view_deleted)
         if task["status"] != "open":
             raise StoreError("task_not_open", f"task {task_id!r} is {task['status']}", status=409)
         if kind == "prove":
@@ -2062,6 +2099,10 @@ class PlatformStore:
             is_privileged = bool(
                 viewer and (viewer["actor_id"] == row["actor_id"] or "admin" in viewer.get("scopes", ()))
             )
+            if not is_privileged and not self._conn.execute(
+                f"SELECT 1 FROM submissions WHERE id=? AND {_PUBLIC_SUBMISSION}", (submission_id,)
+            ).fetchone():
+                raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
             out: dict[str, Any] = {
                 "id": row["id"],
                 "desk": row["desk"],
@@ -2093,9 +2134,10 @@ class PlatformStore:
                 out["manifest"] = json.loads(row["manifest_json"]) if row["manifest_json"] else None
             return out
 
-    def list_submissions(self, *, handle: str | None = None, task_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    def list_submissions(self, *, handle: str | None = None, task_id: str | None = None, limit: int = 30,
+                         public_only: bool = False) -> list[dict[str, Any]]:
         limit = max(1, min(200, int(limit)))
-        clauses: list[str] = []
+        clauses: list[str] = [_PUBLIC_SUBMISSION] if public_only else []
         params: list[Any] = []
         if handle:
             clauses.append("handle = ?")
@@ -2225,6 +2267,10 @@ class PlatformStore:
             scopes = set(viewer.get("scopes", ())) if viewer else set()
             is_owner = bool(viewer and row["owner_actor_id"] is not None and viewer["actor_id"] == row["owner_actor_id"])
             can_see_details = is_owner or ("admin" in scopes) or (row["kind"] == "check_statement" and "publish" in scopes)
+            if not can_see_details and not self._conn.execute(
+                f"SELECT 1 FROM jobs WHERE id=? AND {_PUBLIC_JOB}", (job_id,)
+            ).fetchone():
+                raise StoreError("job_not_found", f"job {job_id!r} not found", status=404)
             out: dict[str, Any] = {
                 "id": row["id"],
                 "kind": row["kind"],
@@ -2839,7 +2885,10 @@ class PlatformStore:
 
     def get_task_desk(self, task_id: str) -> str | None:
         with self._lock:
-            row = self._conn.execute("SELECT desk FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            row = self._conn.execute(
+                """SELECT t.desk FROM tasks t JOIN desks d ON d.slug=t.desk
+                   WHERE t.id=? AND t.visibility='public' AND d.visibility='public'""", (task_id,)
+            ).fetchone()
             return str(row["desk"]) if row else None
 
     def _active_assembly_jobs_locked(self, desk: str | None = None) -> list[tuple[str, str, str]]:
@@ -3460,20 +3509,19 @@ class PlatformStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def overview(self) -> dict[str, Any]:
+    def overview(self, *, public_only: bool = False) -> dict[str, Any]:
         with self._lock:
-            task_counts = dict(
-                self._conn.execute("SELECT status, COUNT(*) FROM tasks GROUP BY status").fetchall()
-            )
-            sub_counts = dict(
-                self._conn.execute("SELECT state, COUNT(*) FROM submissions GROUP BY state").fetchall()
-            )
-            job_counts = dict(
-                self._conn.execute("SELECT state, COUNT(*) FROM jobs GROUP BY state").fetchall()
-            )
+            task_filter = ("WHERE visibility='public' AND desk IN (SELECT slug FROM desks WHERE visibility='public')"
+                           if public_only else "")
+            sub_filter = f"WHERE {_PUBLIC_SUBMISSION}" if public_only else ""
+            job_filter = f"WHERE {_PUBLIC_JOB}" if public_only else ""
+            task_counts = dict(self._conn.execute(f"SELECT status, COUNT(*) FROM tasks {task_filter} GROUP BY status"))
+            sub_counts = dict(self._conn.execute(f"SELECT state, COUNT(*) FROM submissions {sub_filter} GROUP BY state"))
+            job_counts = dict(self._conn.execute(f"SELECT state, COUNT(*) FROM jobs {job_filter} GROUP BY state"))
             backend_inflight = dict(
                 self._conn.execute(
-                    "SELECT ci_backend, COUNT(*) FROM jobs WHERE state IN ('queued', 'running') GROUP BY ci_backend"
+                    "SELECT ci_backend, COUNT(*) FROM jobs WHERE state IN ('queued', 'running') "
+                    + (f"AND {_PUBLIC_JOB} " if public_only else "") + "GROUP BY ci_backend"
                 ).fetchall()
             )
             verified_count = self._conn.execute("SELECT COUNT(*) FROM verified_proofs").fetchone()[0]

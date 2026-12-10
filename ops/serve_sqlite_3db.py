@@ -20,46 +20,101 @@ def offline(event, args):
         raise PermissionError('Disabled outbound network in local preview')
 
 
-def catalogue(db, directory):
-    from web.control_plane.bridge import _normalize_plain_statement, _normalize_brief
-    docs = {'goldbach': json.loads((directory / 'gaps.json').read_text()),
-            **json.loads((directory / 'problems.json').read_text())}
-    visible = [r[0] for r in db.execute("SELECT slug FROM desks WHERE visibility='public'")]
-    docs = {slug: docs[slug] for slug in visible}
-    for slug, doc in docs.items():
-        old = {g['id']: g for g in doc['gaps']}
-        current = []
-        for row in db.execute("""SELECT * FROM tasks WHERE desk=? AND visibility='public'
-                                 ORDER BY created_at,id""", (slug,)):
-            meta = json.loads(row['metadata_json'] or '{}')
-            if meta.get('legacy_cut_task'):
-                continue  # reductions.catalogue supplies these in their own desk.
-            key = row['id']
-            src = old.get(key, {})
-            if src.get('statement') != row['statement']:
-                src = {}
-            g = dict(src, id=key, statement=row['statement'], file=row['file'], module=row['module'],
-                     imports=json.loads(row['imports_json'] or '[]'),
-                     depends_on=json.loads(row['depends_on_json'] or '[]'))
-            g['plain_statement'] = _normalize_plain_statement(meta.get('plain_statement') or src.get('plain_statement'), key)
-            g['brief'] = _normalize_brief(meta.get('brief') or src.get('brief'))
-            for field in ('source', 'program', 'role'):
-                g[field] = meta.get(field) or src.get(field) or ('lemma' if field == 'role' else '')
-            if row['route_id'] != 'default' or meta.get('route_overridden') or not src:
+def catalogue(db, directory, *, include_desks=()):
+    """Keep catalogue order and bytes; project only explicit control-plane changes."""
+    if __package__:
+        from deploy.web.dep_overlay import load_dependency_overlay
+        from deploy.web.control_plane.bridge import _normalize_plain_statement, _normalize_brief
+    else:
+        from web.dep_overlay import load_dependency_overlay
+        from web.control_plane.bridge import _normalize_plain_statement, _normalize_brief
+
+    problems = json.loads((directory / 'problems.json').read_bytes())
+    if 'goldbach' in problems:
+        raise ValueError('重复定义主桌')
+    documents = {'goldbach': json.loads((directory / 'gaps.json').read_bytes()), **problems}
+    states = dict(db.execute("SELECT slug,visibility FROM desks"))
+    visible = {slug for slug, state in states.items() if state == 'public'} | set(include_desks)
+    if 'goldbach' not in visible or not visible <= documents.keys() or not visible <= states.keys():
+        raise ValueError('公开研究桌与批准题库不匹配')
+    docs = {slug: doc for slug, doc in documents.items() if slug in visible}
+    source = {}
+    for doc in documents.values():
+        for g in doc['gaps']:
+            if g['id'] in source:
+                raise ValueError('题库任务 ID 重复')
+            source[g['id']] = g
+
+    # The old app populated ordered maps from JSON first. Hydration replaced the
+    # values of existing keys in place, then appended dynamic and moved tasks in
+    # creation/insertion order. Re-sorting every task changes pages and manifests.
+    extra_deps = (load_dependency_overlay(directory) or {}).get('extra_depends_on') or {}
+    dynamic_ids = {r[0] for r in db.execute("SELECT id FROM tasks WHERE origin!='seed'")}
+    projected = {slug: {} for slug in docs}
+    for row in db.execute("""SELECT * FROM tasks WHERE visibility='public'
+                             ORDER BY created_at, rowid"""):
+        slug, key = row['desk'], row['id']
+        if slug not in projected:
+            continue
+        meta = json.loads(row['metadata_json'] or '{}')
+        if meta.get('legacy_cut_task'):
+            continue  # reductions.catalogue supplies these in their own desk.
+        src = source.get(key)
+        if src and (src['statement'].strip() != row['statement'].strip() or
+                    src['module'] != row['module'] or src['file'] != row['file']):
+            raise ValueError('冻结声明或模块与控制面冲突: ' + key)
+        if row['origin'] == 'seed' and src:
+            # The platform historically strips whitespace and supplies defaults.
+            # Both alter declaration hashes and task roles if copied unconditionally.
+            g = dict(src)
+            if meta.get('meta_overridden'):
+                for field in ('source', 'program', 'role', 'plain_statement', 'brief'):
+                    if field in meta:
+                        g[field] = meta[field]
+            moved = meta.get('desk_overridden') or meta.get('route_overridden')
+            if moved:
                 g['track'] = row['route_id'] or 'default'
+            deps = json.loads(row['depends_on_json'] or '[]')
+            if meta.get('deps_overridden'):
+                g['depends_on'] = deps
+            else:
+                # Legacy seed sync rebuilt unmodified dependencies from the
+                # frozen catalogue and overlay, retaining online dynamic edges
+                # last. Reproduce that projection without updating history.
+                online = [d for d in deps if d in dynamic_ids]
+                if moved or online:
+                    g['depends_on'] = list(dict.fromkeys([
+                        *(src.get('depends_on') or []),
+                        *(d for d in extra_deps.get(key, []) if isinstance(d, str) and d != key),
+                        *online,
+                    ]))
+            if moved or meta.get('imports_overridden'):
+                g['imports'] = json.loads(row['imports_json'] or '[]')
+        else:
+            g = dict(id=key, statement=row['statement'], file=row['file'], module=row['module'],
+                     imports=json.loads(row['imports_json'] or '[]'), parallel=True, assumptions=[],
+                     depends_on=json.loads(row['depends_on_json'] or '[]'),
+                     plain_statement=_normalize_plain_statement(meta.get('plain_statement'), key),
+                     brief=_normalize_brief(meta.get('brief')), source=meta.get('source') or '',
+                     program=meta.get('program') or '', role=meta.get('role') or 'lemma',
+                     track=row['route_id'] or 'default')
             if row['origin'] != 'seed':
                 g.update(dynamic=True, depth=row['depth'] or 0)
             if row['parent_id']:
                 g['route_parent'] = row['parent_id']
-            if row['status'] == 'closed':
-                g['claims_closed'] = True
-                if row['closed_reason'] != 'seed_claims_closed':
-                    g['claims_closed_reason'] = row['closed_reason']
-            else:
-                g.pop('claims_closed', None)
-                g.pop('claims_closed_reason', None)
-            current.append(g)
-        doc['gaps'] = current
+        if row['status'] == 'closed':
+            g['claims_closed'] = True
+            if row['closed_reason'] and row['closed_reason'] != 'seed_claims_closed':
+                g['claims_closed_reason'] = row['closed_reason']
+        elif row['status'] == 'open':
+            g.pop('claims_closed', None)
+            g.pop('claims_closed_reason', None)
+        projected[slug][key] = g
+
+    for slug, doc in docs.items():
+        rows = projected[slug]
+        ordered = [rows.pop(g['id']) for g in doc['gaps'] if g['id'] in rows]
+        doc['gaps'] = [*ordered, *rows.values()]
     return docs
 
 
@@ -67,7 +122,7 @@ def build(work, directory, origin):
     from desk import Desk
     from presence import SitePresence
     from zhihu_oauth import ZhihuOAuth
-    from web import board, community, graph, pages, share, storage, metrics
+    from web import board, community, dep_overlay, graph, pages, share, storage, metrics
     from web.control_plane.store import PlatformStore
     from web.control_plane.three_db import callback_reader
     from web.desk.three_db_lifecycle import Lifecycle, _connect
@@ -83,10 +138,14 @@ def build(work, directory, origin):
         docs = catalogue(reader._conn, directory)
         routes = {s: PlatformStore.list_routes(reader, desk=s) for s in docs}
         pending = {s: reader.pending_v3_only_counts(s) for s in docs}
+    gold, problems = dep_overlay.apply_dependency_overlay(
+        docs['goldbach'], {s: d for s, d in docs.items() if s != 'goldbach'},
+        dep_overlay.load_dependency_overlay(directory))
+    docs = {'goldbach': gold, **problems}
     secret = secrets.token_bytes(32)
     desks = {s: Desk.from_three_db(work, d['gaps'], secret, slug=s) for s, d in docs.items()}
     primary, cache = desks['goldbach'], board.BoardCache()
-    app = SimpleNamespace(ROOT=ROOT, PUBLIC_SITE=origin+'/', ASSETS=storage.ASSETS,
+    app = SimpleNamespace(ROOT=ROOT, THREE_DB_DIR=work, PUBLIC_SITE=origin+'/', ASSETS=storage.ASSETS,
                           ASSET_VERSIONS=storage.build_asset_versions(ROOT),
                           RELEASE_SHA='local-'+info['workspace_id'][:12], CATALOGUE_ROOT=directory,
                           DESKS=desks, DESK=primary, GAPS=docs['goldbach']['gaps'],
@@ -130,7 +189,11 @@ def build(work, directory, origin):
         lang, prefix, app.presence_widget(lang, prefix, variant='footer'))
     app.site_dock = lambda lang, prefix, **kw: community.render_site_dock(
         lang, prefix, app.presence_widget(lang, prefix, variant='footer'), **kw)
-    app.graph = lambda slug: graph.query_graph_summary(graph_db, desk=slug)
+    # The frozen graph also covers reserve desks and predates online overrides.
+    # Expose only the currently visible projection in the preview and gate.
+    imports = directory / 'verified-imports.json'
+    index = graph.build_live_graph_index(desks, len(json.loads(imports.read_bytes())) if imports.is_file() else 0)
+    app.graph = lambda slug: graph.query_live_graph_summary(index, desk=slug)
     with lifecycle.activity_reader() as db:
         credits = db.execute('SELECT count(*) FROM display_heartbeat_credits').fetchone()[0]
     app.health = dict(status='ok', mode='local-read-only', public_desks=list(desks),

@@ -177,6 +177,16 @@ def desk_claim_counts_refresh(cache, desk):
     return counts
 
 
+def public_verdicts(conn):
+    """Filter before counting and pagination. Retired IDs absent from tasks stay public."""
+    hidden = conn.hidden_task_ids() if hasattr(conn, "hidden_task_ids") else frozenset()
+    if not hidden:
+        return "verdicts", ()
+    marks = ",".join("?" for _ in hidden)
+    return (f"(SELECT * FROM verdicts WHERE coalesce("
+            f"json_extract(CAST(body AS TEXT), '$.lemma_id') NOT IN ({marks}), 1))", tuple(hidden))
+
+
 def verdict_summary(prefix="", *, manifest=False):
     body = f"CAST({prefix}body AS TEXT)"
     fields = [
@@ -516,6 +526,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
     attempts = 0
     extra = {}
     gaps = []
+    hidden = ()
     if db.exists():
         merged = getattr(desk, "three_db_lifecycle", None) is not None
         reader = desk.transaction() if merged else closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True))
@@ -525,12 +536,13 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
             if desk is app.DESKS.get("quadratic-primes"):
                 extra["lpf_record"] = exponent_record(desk, conn)
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts'").fetchone():
+                source, hidden = public_verdicts(conn)
                 cache_key = None
                 cached_verdicts = None
                 if board and index:
                     sig = conn.execute("SELECT COUNT(*), MAX(run_id), MAX(attempt) FROM verdicts").fetchone()
                     with cache.verdict_lock:
-                        cache_key = (desk, cache.verdict_gen.get(desk, 0), sig[0], sig[1], sig[2])
+                        cache_key = (desk, cache.verdict_gen.get(desk, 0), sig[0], sig[1], sig[2], frozenset(hidden))
                         entry = cache.verdict_cache.get(desk)
                         if entry and entry[0] == cache_key:
                             cached_verdicts = entry[1]
@@ -539,8 +551,8 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                 else:
                     projection = verdict_summary() if board else "body"
                     results = [json.loads(body) for (body,) in conn.execute(
-                        f"SELECT {projection} FROM verdicts ORDER BY run_id DESC, attempt DESC LIMIT ?",
-                        (1 if board else 12,),
+                        f"SELECT {projection} FROM {source} ORDER BY run_id DESC, attempt DESC LIMIT ?",
+                        (*hidden, 1 if board else 12),
                     )]
                     payload = "json_remove(CAST(v.body AS TEXT), '$.manifest')" if compact else "v.body"
                     if index:
@@ -551,7 +563,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                                    json_extract(CAST(body AS TEXT), '$.lemma_id') AS lemma,
                                    json_extract(CAST(body AS TEXT), '$.verdict') AS verdict,
                                    coalesce(json_extract(CAST(body AS TEXT), '$.kind'),'prove') AS kind
-                            FROM verdicts
+                            FROM {source}
                         ), ranked AS (
                             SELECT run_id, attempt, lemma,
                                    ROW_NUMBER() OVER (
@@ -563,7 +575,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                         )
                         SELECT lemma, {payload}, proved, attempts FROM ranked
                         JOIN verdicts AS v USING (run_id, attempt) WHERE position = 1
-                    """)
+                    """, hidden)
                     for lemma, body, proved, count in rows:
                         latest[lemma] = (json.loads(body), bool(proved))
                         attempts += count
@@ -623,6 +635,10 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                 })
     accepted = sum(gap["proved"] for gap in gaps)
     desk_status = desk.public_status()
+    if hidden:
+        private_ids = frozenset(hidden)
+        desk_status["activities"] = [row for row in desk_status["activities"] if row.get("lemma_id") not in private_ids]
+        desk_status["assignments"] = {k: v for k, v in desk_status["assignments"].items() if k not in private_ids}
     rankings = desk_status["rankings"]
     agent_rankings = desk_status["agent_rankings"]
     now_m = time.monotonic()

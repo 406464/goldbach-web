@@ -190,6 +190,7 @@ def _load_site(snapshot, work):
         if work is not None:
             app.THREE_DB_DIR = work
             app.MERGED_CATALOGUES = documents
+            app.DESK_CATALOGUE = lambda db, slug: catalogue(db, snapshot, include_desks=(slug,))
         app.DATA_SNAPSHOT=snapshot
         app.VERIFIED_IMPORTS_MAP=verified_imports_map
         if overlay_from_fallback and runtime_overlay is not None:
@@ -269,7 +270,7 @@ def _load_site(snapshot, work):
                     cp_vi = 0
             key = (
                 tuple(
-                    (slug, len(d.gaps), cache.gen.get(d, 0) if cache is not None else 0)
+                    (slug, d, len(d.gaps), cache.gen.get(d, 0) if cache is not None else 0)
                     for slug, d in sorted(desks.items())
                 ),
                 cp_vi,
@@ -398,6 +399,8 @@ def _load_site(snapshot, work):
                         limit=max(1,min(int(q.get("limit",["20"])[0]),100))
                     except ValueError:
                         return self.reply(400,b'{"error":"invalid_limit"}')
+                    if work is not None and desk_filter and desk_filter not in app.DESKS:
+                        return self.reply(404,b'{"error":"unknown_desk"}')
                     live_idx = get_live_graph_index()
                     if live_idx is not None:
                         return self.reply(200,json.dumps(query_live_graph_summary(

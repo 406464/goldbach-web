@@ -170,6 +170,25 @@ class DeskConnection:
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 
+    def hidden_task_ids(self):
+        """Exclude explicitly hidden IDs anywhere, including old verdicts on a previous desk."""
+        return frozenset(row[0] for row in self._db.execute("""
+            SELECT t.id FROM main.tasks t LEFT JOIN main.desks d ON d.slug=t.desk
+            WHERE t.visibility IS NOT 'public' OR d.visibility IS NOT 'public'
+        """))
+
+    def ordered_cut_tasks(self):
+        """Preserve the original per-desk insertion order, independent of the PK index."""
+        # A historical descriptor must never re-introduce a task hidden by
+        # the control plane or moved to another desk. Native cuts can lack a
+        # platform row, so a missing join is not a reason to suppress them.
+        return self._db.execute("""
+            SELECT c.id,c.descriptor FROM main.cut_tasks c
+            JOIN main.desks d ON d.slug=c.desk AND d.visibility='public'
+            LEFT JOIN main.tasks t ON t.id=c.id
+            WHERE c.desk=? AND (t.id IS NULL OR (t.desk=c.desk AND t.visibility='public'))
+            ORDER BY c.rowid""", (self.desk_slug,))
+
     def open_tasks(self, gap=None):
         """Fetch the current versioned task identities inside the claim transaction."""
         if not self._versioned:

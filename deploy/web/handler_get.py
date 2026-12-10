@@ -19,7 +19,7 @@ except ImportError:
     from ..zhihu_oauth import BASE as ZHIHU_PATH
 
 from . import community_showcase, static_release
-from .board import accepts_gzip, desk_has_task, verdict_summary
+from .board import accepts_gzip, desk_has_task, public_verdicts, verdict_summary
 from .community import QR_CODES, qr_asset
 from .logging_util import emit_event
 from .pages import (
@@ -247,9 +247,10 @@ class GetRoutesMixin:
             return self.reply(400, b'{"error":"invalid record"}')
         try:
             with desk.transaction() as conn:
+                source, hidden = public_verdicts(conn)
                 row = conn.execute(
-                    "SELECT json_extract(CAST(body AS TEXT), '$.manifest') FROM verdicts WHERE run_id=? AND attempt=?",
-                    (int(run[0]), int(attempt[0])),
+                    f"SELECT json_extract(CAST(body AS TEXT), '$.manifest') FROM {source} WHERE run_id=? AND attempt=?",
+                    (*hidden, int(run[0]), int(attempt[0])),
                 ).fetchone()
         except sqlite3.Error:
             return self.reply(503, b'{"error":"record unavailable"}')
@@ -290,22 +291,23 @@ class GetRoutesMixin:
                 rows = []
                 total = 0
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='verdicts'").fetchone():
-                    total = conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0]
+                    source, hidden = public_verdicts(conn)
+                    total = conn.execute(f"SELECT COUNT(*) FROM {source}", hidden).fetchone()[0]
                     if use_page:
                         total_pages = max(1, (total + limit - 1) // limit)
                         page_num = min(page_num, total_pages)
                         offset = (page_num - 1) * limit
                         rows = conn.execute(
-                            f"SELECT run_id, attempt, {projection} FROM verdicts "
+                            f"SELECT run_id, attempt, {projection} FROM {source} "
                             "ORDER BY run_id DESC, attempt DESC LIMIT ? OFFSET ?",
-                            (limit + 1, offset),
+                            (*hidden, limit + 1, offset),
                         ).fetchall()
                     else:
                         where = "WHERE (run_id, attempt) < (?, ?)" if cursor else ""
                         rows = conn.execute(
-                            f"SELECT run_id, attempt, {projection} FROM verdicts {where} "
+                            f"SELECT run_id, attempt, {projection} FROM {source} {where} "
                             "ORDER BY run_id DESC, attempt DESC LIMIT 13",
-                            cursor,
+                            (*hidden, *cursor),
                         ).fetchall()
                 results = [json.loads(row[2]) for row in rows[:limit]]
                 desk.annotate_verdicts(results, conn)
@@ -547,7 +549,9 @@ class GetRoutesMixin:
         if url.path == ZHIHU_PATH or url.path.startswith(ZHIHU_PATH + "/"):
             return self.zhihu_request(url.path, url.query)
         twin_primes_path = f"/problems/{TWIN_PRIMES_SLUG}"
-        if url.path in {"/community", "/problems", twin_primes_path} or url.path.removeprefix("/problems/") in app.PROBLEMS:
+        demo = not getattr(app, "THREE_DB_DIR", None) and TWIN_PRIMES_SLUG not in app.PROBLEMS
+        if (url.path in {"/community", "/problems"} or (demo and url.path == twin_primes_path)
+                or url.path.removeprefix("/problems/") in app.PROBLEMS):
             self.send_response(308)
             suffix = "?" + url.query if url.query else ""
             self.send_header("Location", url.path.rsplit("/", 1)[-1] + "/" + suffix)
@@ -560,7 +564,7 @@ class GetRoutesMixin:
             return self.reply(200, page.encode(), "text/html", lang)
         if url.path == "/problems/":
             return self._get_problems_directory(url)
-        if url.path == twin_primes_path + "/" and TWIN_PRIMES_SLUG not in app.PROBLEMS:
+        if demo and url.path == twin_primes_path + "/":
             lang = self.language(url)
             return self.reply(200, app.version_assets(app.twin_primes_page(lang), "../../").encode(), "text/html", lang)
         desk, path, slug = self.scope(url.path)

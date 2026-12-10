@@ -1837,20 +1837,26 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
     goldbach_gaps = getattr(app, "GAPS", None)
     problems = getattr(app, "PROBLEMS", None)
 
+    projected = None
+    restored = set()
+    membership_changed = False
     for row in rows:
         slug = row["desk"]
-        desk_obj = desks.get(slug)
-        if desk_obj is None:
-            continue
         tid = row["id"]
         vis = str(row["visibility"] if "visibility" in row.keys() else "public")
         if vis != "public" or slug in hidden_desks:
             for dslug, dobj in desks.items():
                 if tid in dobj.gaps and remove_task_from_desk(app, dslug, tid, reason="reserve_pool", invalidate=False):
                     touched_desks.add(dslug)
+                    membership_changed = True
                     synced += 1
             continue
+        desk_obj = desks.get(slug)
+        if desk_obj is None:
+            continue
         meta = json.loads(row["metadata_json"] or "{}")
+        if tid not in desk_obj.gaps and not meta.get("legacy_cut_task"):
+            membership_changed = True
         status = str(row["status"] or "open")
         closed_reason = str(row["closed_reason"] or "").strip()
 
@@ -1873,6 +1879,16 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                         existing = dict(src_gap)
                         moved_from = src_slug
                         break
+                if existing is None and service is not None and hasattr(app, "_seed_projection"):
+                    if projected is None:
+                        with store._lock:
+                            projected, projected_routes = app._seed_projection()
+                    existing = projected.get(slug, {}).get(tid)
+                    if existing is None:  # A concurrent hide won the race.
+                        continue
+                    restored.add(slug)
+                    if isinstance(task_route, dict) and tid in projected_routes:
+                        task_route[tid] = projected_routes[tid]
                 if existing is None:
                     # Fallback: reconstruct from platform.sqlite3 row if already removed from source desk
                     existing = {
@@ -1904,7 +1920,7 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                 and not meta.get("imports_overridden")
                 and not meta.get("meta_overridden")
                 and closed_reason == "seed_claims_closed"
-                and existing.get("claims_closed")
+                and tid in desk_obj.gaps and existing.get("claims_closed")
             ):
                 continue
             gap = dict(existing)
@@ -1927,7 +1943,10 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                 or meta.get("route_overridden")
                 or meta.get("deps_overridden")
             ):
-                gap["depends_on"] = json.loads(row["depends_on_json"] or "[]")
+                # The merged catalogue has already applied the pinned overlay and
+                # retained dynamic dependencies. Only an explicit edit supersedes it.
+                if service is None or meta.get("deps_overridden"):
+                    gap["depends_on"] = json.loads(row["depends_on_json"] or "[]")
             if (
                 task_ids is not None
                 or moved_from is not None
@@ -1959,7 +1978,7 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                 gap.pop("claims_closed", None)
                 gap.pop("claims_closed_reason", None)
             desk_obj.gaps[tid] = gap
-            desk_obj.statement_hashes[tid] = hashlib.sha256(row["statement"].encode("utf-8")).hexdigest()
+            desk_obj.statement_hashes[tid] = hashlib.sha256(gap["statement"].encode("utf-8")).hexdigest()
             if isinstance(gap_desks, dict):
                 gap_desks[tid] = slug
             if slug == "goldbach":
@@ -2032,6 +2051,15 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
         touched_desks.add(slug)
         synced += 1
 
+    for slug in restored:
+        # A re-published seed belongs at its original position, not at the end
+        # of a previously paginated desk. Keep the other live, hydrated values.
+        live = desks[slug].gaps
+        ordered = {tid: live[tid] for tid in projected[slug] if tid in live}
+        desks[slug].gaps = {**ordered, **live}
+        gaps = goldbach_gaps if slug == "goldbach" else problems[slug]["gaps"]
+        gaps[:] = desks[slug].gaps.values()
+
     if task_ids is None:
         touched_desks |= _sync_control_plane_reductions(app, store, parent_ids=None)
         touched_desks |= _apply_control_plane_proof_imports(app, store)
@@ -2051,6 +2079,10 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                 related_parents.add(r["parent_id"])
         touched_desks |= _sync_control_plane_reductions(app, store, parent_ids=related_parents)
 
+    if service is not None and membership_changed:
+        # Old verdicts can belong to another desk after a move. Soft-expiring
+        # that desk would still allow a stale overview to disclose the task.
+        touched_desks.update(desks)
     board_cache = getattr(app, "BOARD_CACHE", None)
     if touched_desks:
         for slug in touched_desks:

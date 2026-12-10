@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import uuid
 
 
 BASE = Path('/opt/goldbach-web-compose')
@@ -60,11 +61,14 @@ class Site:
         return result
 
     def restart(self):
+        before = self.health()
         self.active()
         subprocess.run(['docker', 'restart', '--time', '30', self.container], check=True)
         for _ in range(30):
             try:
-                self.health()
+                current = self.health()
+                require(all(current.get(k) == before.get(k) for k in ('mode', 'writes_enabled', 'maintenance')),
+                        '重启后服务模式发生变化，请保持停写并检查授权及日志')
                 return
             except (subprocess.SubprocessError, json.JSONDecodeError):
                 time.sleep(1)
@@ -102,25 +106,32 @@ class Site:
             other = 'green' if self.slot == 'blue' else 'blue'
             running = read('docker', 'ps', '--format', '{{.Names}}').splitlines()
             require(f'goldbach-prod-{other}-web-1' not in running, '旧槽仍在运行')
-            args.append('--confirm-writers-stopped')
+            operation = uuid.uuid4().hex
+            args.extend(['--confirm-writers-stopped', '--operation-id', operation])
         if snapshot:
             cmd = self.command(args, snapshot, merged)
         else:
             cmd = ['docker', 'exec', self.container, 'python', *args]
         self.active()
-        subprocess.run(cmd, check=True)
         expected = {'hold': 'maintenance', 'open-readonly': 'three-db-readonly', 'open': 'three-db-readwrite'}
         try:
+            subprocess.run(cmd, check=True)
             result = self.health()
             require(result.get('mode') == expected[action] and result.get('writes_enabled') is (action == 'open'),
                     '切换后状态与预期不符，请检查当前槽和应用日志')
-        except (Exception, SystemExit):
+        except (Exception, SystemExit, KeyboardInterrupt):
             # An approved but unhealthy writer must not silently start on a later request.
             if action != 'hold':
                 print('放行后未能确认服务，尝试撤销本次授权，保留当前工作集')
-                subprocess.run(['docker', 'exec', self.container, 'python', '-B', GATE, 'hold',
-                                '--environment', 'production', '--state-dir', '/state',
-                                '--site-sha', self.sha], check=True)
+                try:
+                    subprocess.run(['docker', 'exec', self.container, 'python', '-B', GATE, 'hold',
+                                    '--environment', 'production', '--state-dir', '/state',
+                                    '--site-sha', self.sha, '--if-operation', operation], check=True)
+                    check = self.health()
+                    require(check.get('mode') == 'maintenance' and check.get('writes_enabled') is False,
+                            '无法确认已停写')
+                except (Exception, SystemExit) as err:
+                    raise SystemExit('放行未确认，不能假定已停写。立即核对活动槽和写入开关，必要时执行 hold') from err
             raise
 
 

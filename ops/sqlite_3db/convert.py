@@ -159,9 +159,11 @@ def import_one(target, path, name, info):
                 without_rowid = [col for col in new if col != "rowid"]
                 required = set(without_rowid) | ({"desk"} if desk else set())
                 require(set(columns(target, dest)) == required, f"{name}.{table} 目标字段不匹配")
+                # Legacy cuts were enumerated in insertion order. Preserve it across desks.
+                order = " ORDER BY rowid" if desk and table == "cut_tasks" else ""
                 target.execute(
                     f"INSERT INTO main.{quote(dest)} ({'desk,' if desk else ''}{fields(new)}) "
-                    f"SELECT {'?,' if desk else ''}{fields(old)} FROM old.{quote(table)}",
+                    f"SELECT {'?,' if desk else ''}{fields(old)} FROM old.{quote(table)}{order}",
                     (desk,) if desk else ())
             for entity, record in info["sequences"].items():
                 if desk:

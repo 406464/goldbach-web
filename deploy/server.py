@@ -14,6 +14,7 @@ import sqlite3
 import ssl
 import sys
 from threading import BoundedSemaphore, Event, Thread
+from types import SimpleNamespace
 import time
 from urllib.parse import parse_qs
 
@@ -300,19 +301,87 @@ def site_dock(lang, prefix, *, inline=False):
 
 
 # Encapsulated per-snapshot board cache & thin state-bound wrappers.
-BOARD_CACHE = _board.BoardCache()
-for _slug, _desk in DESKS.items():
-    _desk.external_resolved_fn = _board.external_resolved_for(BOARD_CACHE, DESKS, _desk)
-    _desk.external_refuted_fn = _board.external_refuted_for(BOARD_CACHE, DESKS, _desk)
-    _desk.external_pending_fn = (lambda s=_slug: CONTROL_PLANE.store.pending_v3_only_counts(s))
-    _desk.global_graph_fn = lambda: _board.global_graph_snapshot(BOARD_CACHE, DESKS)
-DETAIL_SLOTS = BOARD_CACHE.detail_slots
-STATUS_BUILD = BOARD_CACHE.status_build
-WEB_SNAPSHOTS = BOARD_CACHE.snapshots
-CLAIM_COUNTS_CACHE = BOARD_CACHE.claim_counts
-RANKINGS_SNAPSHOTS = BOARD_CACHE.rankings_snapshots
-TASK_ROUTE = _board.build_task_routes(DESKS, GAPS, PROBLEMS, GOLDBACH_CATALOGUE)
+def _publish_desks(desks, problems, routes):
+    # Swap collections, so requests already iterating the previous view can finish.
+    # A fresh cache also drops cross-desk graph edges, rankings and cached claims.
+    cache = _board.BoardCache()
+    for slug, desk in desks.items():
+        desk.external_resolved_fn = _board.external_resolved_for(cache, desks, desk)
+        desk.external_refuted_fn = _board.external_refuted_for(cache, desks, desk)
+        desk.external_pending_fn = lambda s=slug: CONTROL_PLANE.store.pending_v3_only_counts(s)
+        desk.global_graph_fn = lambda: _board.global_graph_snapshot(cache, desks)
+    globals().update(
+        DESKS=desks, PROBLEMS=problems, TASK_ROUTE=routes,
+        GAP_DESKS={gid: slug for slug, desk in desks.items() for gid in desk.gaps},
+        BOARD_CACHE=cache, DETAIL_SLOTS=cache.detail_slots, STATUS_BUILD=cache.status_build,
+        WEB_SNAPSHOTS=cache.snapshots, CLAIM_COUNTS_CACHE=cache.claim_counts,
+        RANKINGS_SNAPSHOTS=cache.rankings_snapshots,
+    )
+    with PRESENCE.agent_lock:
+        PRESENCE.desks = tuple(desks.values())
+        PRESENCE.refresh_at = 0
+
+
+def _seed_projection():
+    """Restore hidden seed rows from the approved catalogue, including route and order."""
+    docs = DESK_CATALOGUE(CONTROL_PLANE.store._conn, "goldbach")
+    gold, problems = _dep_overlay.apply_dependency_overlay(docs.pop("goldbach"), docs, DEPENDENCY_OVERLAY)
+    rows = {slug: {gap["id"]: gap for gap in doc["gaps"]} for slug, doc in {"goldbach": gold, **problems}.items()}
+    desks = {slug: SimpleNamespace(gaps=gaps) for slug, gaps in rows.items()}
+    return rows, _board.build_task_routes(desks, gold["gaps"], problems, gold)
+
+
+def _stage_desk_visibility(slug, visibility):
+    desks = dict(DESKS)
+    problems = dict(PROBLEMS)
+    routes = dict(TASK_ROUTE)
+    if visibility == "public":
+        try:
+            if not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", slug) or slug == DB.stem:
+                raise ValueError("invalid desk slug")
+            # Use the same pinned catalogue and overlay as cold startup. This is a
+            # read-only preflight; failed promotion must not create legacy files.
+            docs = DESK_CATALOGUE(CONTROL_PLANE.store._conn, slug)
+            _, enriched = _dep_overlay.apply_dependency_overlay({}, {slug: docs[slug]}, DEPENDENCY_OVERLAY)
+            doc = enriched[slug]
+            fields = ["title", "question", "summary"]
+            if doc.get("materials"):
+                fields.append("background")
+            if not isinstance(doc["formula"], str) or not all(
+                isinstance(doc[field][lang], str) for field in fields for lang in ("zh", "en")
+            ) or not all(isinstance(item[field], str) for item in doc.get("materials", [])
+                         for field in ("zh", "en", "url")):
+                raise ValueError("invalid problem page")
+            candidate = Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
+            if candidate.gaps.keys() & GAP_DESKS.keys():
+                raise ValueError("duplicate public task")
+            problems[slug] = doc
+            desks[slug] = candidate
+            problems = {key: problems[key] for key in docs if key != "goldbach"}
+            desks = {key: desks[key] for key in docs}
+            for lang in ("zh", "en"):
+                for key, _, _, tasks, _ in _board.desk_routes(
+                    slug, lang, desks=desks, gaps=GAPS, problems=problems, goldbach_catalogue=GOLDBACH_CATALOGUE,
+                ):
+                    routes.update(dict.fromkeys(tasks, key))
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+            raise _control_plane.StoreError(
+                "catalogue_unavailable", "desk requires a matching approved problem catalogue", status=409,
+            ) from error
+    else:
+        if slug not in desks:
+            return None
+        for tid in desks.pop(slug).gaps:
+            routes.pop(tid, None)
+        problems.pop(slug, None)
+    return lambda: _publish_desks(desks, problems, routes)
+
+
+_publish_desks(DESKS, PROBLEMS, _board.build_task_routes(DESKS, GAPS, PROBLEMS, GOLDBACH_CATALOGUE))
 CONTROL_PLANE.hydrate_dynamic_tasks()
+if THREE_DB_DIR:
+    CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
+
 
 attach_zhihu_profiles = lambda rows: _share.attach_zhihu_profiles(ZHIHU, rows)
 rankings_snapshot = lambda desk: _share.rankings_snapshot(BOARD_CACHE, desk)
@@ -444,6 +513,11 @@ class Handler(
         return self.reply(200, body, content_type, encoding=encoding, cache=cache, etag=etag, vary=vary)
 
     def public_json(self, payload, cache="public, max-age=10", *, catalogue=False):
+        # Keep ETag revalidation without allowing a cached public page to outlive a hide.
+        if THREE_DB_DIR and self.path.partition("?")[0].rsplit("/", 1)[-1] in {
+            "overview", "task", "tasks", "task-page", "task-search", "catalogue-status", "record-manifest",
+        }:
+            cache = "public, no-cache"
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
         if compress:

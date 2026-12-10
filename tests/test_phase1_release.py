@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SHA = 'e' * 40
 
 
-class ApprovalTests(SnapshotFixture):
+class ApprovalFixture(SnapshotFixture):
     def setUp(self):
         super().setUp()
         self.edit('platform', "UPDATE desks SET visibility='reserve' WHERE slug != 'goldbach'")
@@ -67,6 +67,8 @@ class ApprovalTests(SnapshotFixture):
                 proc.terminate()
                 proc.wait(timeout=10)
 
+
+class ApprovalTests(ApprovalFixture):
     def test_open_is_bound_to_verified_files_and_release_then_hold(self):
         options = ('--backup-root', str(self.root), '--merged-dir', str(self.out),
                    '--catalogue', str(self.catalogue))

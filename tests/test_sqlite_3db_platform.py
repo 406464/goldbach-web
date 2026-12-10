@@ -1,5 +1,6 @@
 """Exercise the writable platform with synthetic snapshots and separate attachment roots."""
 import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -26,6 +27,13 @@ class PlatformTests(unittest.TestCase):
         self.vault = Path(tmp.name) / "control-plane"
         self.work.mkdir()
         raw_copy(self.work)
+        self.erdos_cut = "L-erdos-cut-" + hashlib.sha256(b"erdos\nchild").hexdigest()[:24]
+        with database(self.work / CORE) as db:
+            db.execute("INSERT INTO goldbach_task_openings VALUES('erdos',?,0)", (self.erdos_cut,))
+            db.execute("INSERT INTO desk_reductions VALUES('erdos',11,'h','m','live',NULL)")
+            db.execute("INSERT INTO cut_premises VALUES('erdos',11,1,?)", (self.erdos_cut,))
+            db.execute("INSERT INTO cut_tasks VALUES('erdos',?,?)",
+                       (self.erdos_cut, json.dumps(dict(id=self.erdos_cut, statement="child"))))
         bootstrap(self.work)
         self.open_store()
 
@@ -72,15 +80,17 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(self.query(name, "PRAGMA foreign_key_check"), [])
 
     def test_desk_visibility_also_fences_cut_tasks(self):
+        with self.assertRaisesRegex(StoreError, "must remain public"):
+            self.store.set_desk_visibility("goldbach", "reserve", actor_handle="admin")
         for vis in ("reserve", "public"):
-            self.store.set_desk_visibility("goldbach", vis, actor_handle="admin")
+            self.store.set_desk_visibility("erdos", vis, actor_handle="admin")
             expected = "closed" if vis == "reserve" else "open"
-            self.assertEqual(self.life.ticket("goldbach", CUT)["status"], expected)
-            self.assertEqual(self.query(ACTIVITY, "SELECT DISTINCT status FROM task_fences WHERE desk='goldbach'"),
+            self.assertEqual(self.life.ticket("erdos", self.erdos_cut)["status"], expected)
+            self.assertEqual(self.query(ACTIVITY, "SELECT DISTINCT status FROM task_fences WHERE desk='erdos'"),
                              [(expected,)])
-        self.assertEqual(self.query(ACTIVITY, "SELECT DISTINCT task_rev FROM task_fences WHERE desk='goldbach'"),
+        self.assertEqual(self.query(ACTIVITY, "SELECT DISTINCT task_rev FROM task_fences WHERE desk='erdos'"),
                          [(3,)])
-        self.assertEqual(self.life.ticket("erdos", "h")["task_rev"], 1)
+        self.assertEqual(self.life.ticket("goldbach", CUT)["task_rev"], 1)
 
     def test_task_delivery_survives_lost_ack(self):
         def fail(point):

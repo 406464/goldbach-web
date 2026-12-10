@@ -91,6 +91,25 @@ class SiteTests(unittest.TestCase):
         self.assertIn('hold', self.commands[-1])
         self.assertEqual(self.mode, 'maintenance')
 
+    def test_error_after_open_revokes_only_that_operation(self):
+        def fail_after_write(cmd, check):
+            self.run_command(cmd, check)
+            if 'open' in cmd:
+                raise OSError('lost command reply')
+
+        with patch.object(site.subprocess, 'run', fail_after_write), self.assertRaises(OSError):
+            self.site.change('open', self.snapshot, self.merged)
+        grant, revoke = self.commands
+        self.assertEqual(grant[grant.index('--operation-id') + 1], revoke[revoke.index('--if-operation') + 1])
+        self.assertEqual(self.mode, 'maintenance')
+
+    def test_restart_checks_read_write_mode(self):
+        for mode, flag in (('maintenance', False), ('three-db-readwrite', False)):
+            with patch.object(self.site, 'health', side_effect=[
+                    dict(mode='three-db-readwrite', writes_enabled=True),
+                    dict(mode=mode, writes_enabled=flag)]), self.assertRaises(SystemExit):
+                self.site.restart()
+
     def test_refuse_unconfirmed_open_before_docker(self):
         with patch.object(site, 'Site') as factory, patch('sys.argv', ['site', 'open']):
             with self.assertRaises(SystemExit):
