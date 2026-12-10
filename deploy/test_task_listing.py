@@ -1,12 +1,37 @@
 import gzip
 import json
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 from deploy import _legacy_cli_fixture as goldbach
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from web.handler_get import GetRoutesMixin
+
 
 class TaskListingTests(unittest.TestCase):
+    def test_large_legacy_page_returns_notice_and_new_views_select_payload(self):
+        task = {"id": "L-example", "plain_statement": "x" * (256 * 1024), "statement_preview": "summary"}
+        handler = MagicMock()
+        handler.APP.available_tasks_cached.side_effect = lambda *args, **kwargs: {
+            "problem": "goldbach", "available": 1, "tasks": [task],
+        }
+        for query in ("", "?view=full", "?view=compact"):
+            GetRoutesMixin._get_api_tasks(handler, object(), urlsplit("/api/tasks" + query))
+            payload = handler.public_json.call_args.args[0]
+            if not query:
+                self.assertEqual(payload["tasks"], [])
+                self.assertTrue(payload["upgrade_required"])
+                self.assertIn("git pull", payload["cli_upgrade"])
+            elif query == "?view=full":
+                self.assertEqual(payload["tasks"], [task])
+                self.assertNotIn("cli_upgrade", payload)
+            else:
+                self.assertEqual(payload["tasks"], [{"id": "L-example", "statement_preview": "summary"}])
+
     def test_downloads_only_the_requested_count_from_the_tasks_api(self):
         payload = {"problem": "twin-primes", "available": 10, "tasks": [{"id": "one"}]}
         opener = MagicMock()
