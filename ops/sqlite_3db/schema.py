@@ -68,7 +68,7 @@ def _history(name):
 
 
 def create_empty(conn, name, *, include_recovery=False, include_click_targets=False,
-                 include_mirrored_logos=False, include_open_gap=False):
+                 include_mirrored_logos=False, include_desk_profiles=False, include_open_gap=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
     if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
@@ -78,6 +78,8 @@ def create_empty(conn, name, *, include_recovery=False, include_click_targets=Fa
             conn.executescript(_sections()["click-targets"])
         if name == "contributor-links" and include_mirrored_logos:
             conn.executescript(_sections()["mirrored-logos"])
+        if name == "platform" and include_desk_profiles:
+            conn.executescript(_sections()["desk-profiles"])
         return
     sections = ["desk", *_history(name)]
     if name != "hash-collision-lab":
@@ -194,6 +196,8 @@ def validate(conn, name):
         sections.append("click-targets")
     if name == "contributor-links" and ("table", "mirrored_cdn_logos") in actual:
         sections.append("mirrored-logos")
+    if name == "platform" and ("table", "desk_profiles") in actual:
+        sections.append("desk-profiles")
     unopened = False
     if name in ALL_DESKS:
         sections = ["desk"]

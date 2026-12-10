@@ -49,6 +49,23 @@ def normalize_compile_profile(raw: Any) -> str:
 
 TASK_ID_RE = re.compile(r"^L-[a-z0-9]+(?:-[a-z0-9]+)*$")
 DESK_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+DYNAMIC_DESK_SLUG_RE = re.compile(r"^[a-z]+(?:-[a-z]+)*$")
+MAX_DESK_SLUG_LENGTH = 32
+MAX_DESK_MATERIALS = 16
+RESERVED_DESK_SLUGS = frozenset({
+    "goldbach",
+    "verdicts",
+    "control-plane",
+    "activity",
+    "platform",
+    "actor-moderation",
+    "github-device",
+    "contributor-links",
+    "task-display",
+    "page-views",
+    "link-clicks",
+    "fact-graph",
+})
 ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 PROOF_MODULE_RE = re.compile(r"^Conjectures(?:\.[A-Z][A-Za-z0-9_]*){2,6}$")
 MODULE_RE = PROOF_MODULE_RE
@@ -424,6 +441,85 @@ def static_guard_files(
     }
 
 
+def validate_desk_slug(slug: Any) -> str:
+    """Validate a research desk slug compatible with URLs, three-db, and legacy reverse export."""
+    clean = str(slug or "").strip()
+    if (
+        not clean
+        or len(clean) > MAX_DESK_SLUG_LENGTH
+        or not DYNAMIC_DESK_SLUG_RE.fullmatch(clean)
+        or clean in RESERVED_DESK_SLUGS
+    ):
+        raise ValueError(
+            f"invalid desk slug {clean!r}: must be 1..{MAX_DESK_SLUG_LENGTH} lowercase ASCII words "
+            "separated by single hyphens and not a reserved name"
+        )
+    return clean
+
+
+def validate_desk_materials(raw_materials: Any) -> list[dict[str, str]]:
+    """Validate optional prior-research reference links for a desk page."""
+    if raw_materials is None:
+        return []
+    if not isinstance(raw_materials, list):
+        raise ValueError("materials must be a list of {zh, en, url} objects")
+    if len(raw_materials) > MAX_DESK_MATERIALS:
+        raise ValueError(f"materials exceeds max count {MAX_DESK_MATERIALS}")
+    out: list[dict[str, str]] = []
+    for idx, item in enumerate(raw_materials):
+        if not isinstance(item, dict):
+            raise ValueError(f"materials[{idx}] must be an object")
+        zh = str(item.get("zh") or "").strip()
+        en = str(item.get("en") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if not zh or not en:
+            raise ValueError(f"materials[{idx}] requires non-empty zh and en labels")
+        if len(zh) > 200 or len(en) > 200:
+            raise ValueError(f"materials[{idx}] label exceeds 200 chars")
+        if (
+            not url
+            or len(url) > 500
+            or not (url.startswith("https://") or url.startswith("http://"))
+            or any(ch.isspace() for ch in url)
+            or INVISIBLE_CHAR_RE.search(url)
+        ):
+            raise ValueError(f"materials[{idx}] url must be a valid http(s) URL")
+        if INVISIBLE_CHAR_RE.search(zh) or INVISIBLE_CHAR_RE.search(en):
+            raise ValueError(f"materials[{idx}] contains forbidden control or invisible characters")
+        out.append({"zh": zh, "en": en, "url": url})
+    return out
+
+
+def build_problem_doc_from_desk(desk: dict[str, Any]) -> dict[str, Any]:
+    """Build the canonical PROBLEMS[slug] document from a desk + profile record."""
+    title_zh = str(desk.get("title_zh") or desk.get("slug") or "").strip()
+    title_en = str(desk.get("title_en") or title_zh).strip()
+    summary_zh = str(desk.get("summary_zh") or desk.get("description_zh") or title_zh).strip()
+    summary_en = str(desk.get("summary_en") or desk.get("description_en") or title_en).strip()
+    question_zh = str(desk.get("question_zh") or summary_zh).strip()
+    question_en = str(desk.get("question_en") or summary_en).strip()
+    formula = str(desk.get("formula") or "").strip()
+    materials = desk.get("materials")
+    if not isinstance(materials, list):
+        materials = []
+    doc: dict[str, Any] = {
+        "title": {"zh": title_zh, "en": title_en},
+        "summary": {"zh": summary_zh, "en": summary_en},
+        "question": {"zh": question_zh, "en": question_en},
+        "formula": formula,
+        "roadmap": [],
+        "gaps": [],
+    }
+    bg_zh = str(desk.get("background_zh") or "").strip()
+    bg_en = str(desk.get("background_en") or "").strip()
+    if materials:
+        doc["background"] = {"zh": bg_zh or summary_zh, "en": bg_en or summary_en}
+        doc["materials"] = materials
+    elif bg_zh or bg_en:
+        doc["background"] = {"zh": bg_zh or summary_zh, "en": bg_en or summary_en}
+    return doc
+
+
 def export_policy_document(verified_imports_sha256: str) -> dict[str, Any]:
     return {
         "policy_version": POLICY_VERSION,
@@ -444,5 +540,10 @@ def export_policy_document(verified_imports_sha256: str) -> dict[str, Any]:
         "forbidden_patterns": list(FORBIDDEN_PATTERNS),
         "harnesses": list(HARNESS_NAMES),
         "compile_profiles": ["auto", *COMPILE_PROFILES],
+        "desk_slug_pattern": DYNAMIC_DESK_SLUG_RE.pattern,
+        "max_desk_slug_length": MAX_DESK_SLUG_LENGTH,
+        "max_desk_materials": MAX_DESK_MATERIALS,
+        "reserved_desk_slugs": sorted(RESERVED_DESK_SLUGS),
+        "desk_launch_scope": "publish",
         "verified_imports_sha256": verified_imports_sha256,
     }

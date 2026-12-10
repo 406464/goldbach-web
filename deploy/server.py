@@ -340,7 +340,54 @@ def _seed_projection():
     return rows, _board.build_task_routes(desks, gold["gaps"], problems, gold)
 
 
-def _stage_desk_visibility(slug, visibility):
+def _validate_problem_doc(doc):
+    fields = ["title", "question", "summary"]
+    if doc.get("materials"):
+        fields.append("background")
+    if not isinstance(doc["formula"], str) or not all(
+        isinstance(doc[field][lang], str) for field in fields for lang in ("zh", "en")
+    ) or not all(isinstance(item[field], str) for item in doc.get("materials", [])
+                 for field in ("zh", "en", "url")):
+        raise ValueError("invalid problem page")
+
+
+def _stage_desk_upsert(slug, doc):
+    desks = dict(DESKS)
+    problems = dict(PROBLEMS)
+    routes = dict(TASK_ROUTE)
+    try:
+        _control_plane.policy.validate_desk_slug(slug)
+        if slug == DB.stem:
+            raise ValueError("invalid desk slug")
+        doc = dict(doc)
+        if slug in desks:
+            existing_problem = problems.get(slug) or {}
+            doc["gaps"] = list(existing_problem.get("gaps") or [])
+            if existing_problem.get("roadmap"):
+                doc["roadmap"] = list(existing_problem["roadmap"])
+            _validate_problem_doc(doc)
+            problems[slug] = doc
+        else:
+            doc.setdefault("gaps", [])
+            doc.setdefault("roadmap", [])
+            _validate_problem_doc(doc)
+            candidate = (
+                Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
+                if THREE_DB_DIR
+                else Desk(DB.with_name(slug + ".sqlite3"), doc["gaps"], SECRET, OPENINGS, slug=slug)
+            )
+            if candidate.gaps.keys() & GAP_DESKS.keys():
+                raise ValueError("duplicate public task")
+            problems[slug] = doc
+            desks[slug] = candidate
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+        raise _control_plane.StoreError(
+            "invalid_desk", f"unable to stage desk {slug!r}: {error}", status=409,
+        ) from error
+    return lambda: _publish_desks(desks, problems, routes)
+
+
+def _stage_desk_visibility(slug, visibility, *, profile_override=None):
     desks = dict(DESKS)
     problems = dict(PROBLEMS)
     routes = dict(TASK_ROUTE)
@@ -348,26 +395,42 @@ def _stage_desk_visibility(slug, visibility):
         try:
             if not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", slug) or slug == DB.stem:
                 raise ValueError("invalid desk slug")
-            # Use the same pinned catalogue and overlay as cold startup. This is a
-            # read-only preflight; failed promotion must not create legacy files.
-            docs = DESK_CATALOGUE(CONTROL_PLANE.store._conn, slug)
-            _, enriched = _dep_overlay.apply_dependency_overlay({}, {slug: docs[slug]}, DEPENDENCY_OVERLAY)
-            doc = enriched[slug]
-            fields = ["title", "question", "summary"]
-            if doc.get("materials"):
-                fields.append("background")
-            if not isinstance(doc["formula"], str) or not all(
-                isinstance(doc[field][lang], str) for field in fields for lang in ("zh", "en")
-            ) or not all(isinstance(item[field], str) for item in doc.get("materials", [])
-                         for field in ("zh", "en", "url")):
-                raise ValueError("invalid problem page")
-            candidate = Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
-            if candidate.gaps.keys() & GAP_DESKS.keys():
-                raise ValueError("duplicate public task")
-            problems[slug] = doc
-            desks[slug] = candidate
-            problems = {key: problems[key] for key in docs if key != "goldbach"}
-            desks = {key: desks[key] for key in docs}
+            if THREE_DB_DIR:
+                # Use the same pinned catalogue and overlay as cold startup. This is a
+                # read-only preflight; failed promotion must not create legacy files.
+                docs = DESK_CATALOGUE(CONTROL_PLANE.store._conn, slug)
+                _, enriched = _dep_overlay.apply_dependency_overlay({}, {slug: docs[slug]}, DEPENDENCY_OVERLAY)
+                doc = dict(enriched[slug])
+                if profile_override:
+                    for key in ("title", "question", "summary", "formula"):
+                        if profile_override.get(key) is not None:
+                            doc[key] = profile_override[key]
+                    if "background" in profile_override:
+                        doc["background"] = profile_override["background"]
+                    if "materials" in profile_override:
+                        doc["materials"] = profile_override["materials"]
+                _validate_problem_doc(doc)
+                candidate = Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
+                if candidate.gaps.keys() & GAP_DESKS.keys():
+                    raise ValueError("duplicate public task")
+                problems[slug] = doc
+                desks[slug] = candidate
+                problems = {key: problems[key] for key in docs if key != "goldbach"}
+                desks = {key: desks[key] for key in docs}
+            else:
+                if profile_override is not None:
+                    doc = dict(profile_override)
+                elif slug in problems:
+                    doc = dict(problems[slug])
+                else:
+                    rec = CONTROL_PLANE.store.get_desk(slug, can_view_reserve=True, can_view_deleted=True)
+                    doc = _control_plane.policy.build_problem_doc_from_desk(rec)
+                doc.setdefault("gaps", [])
+                doc.setdefault("roadmap", [])
+                _validate_problem_doc(doc)
+                if slug not in desks:
+                    desks[slug] = Desk(DB.with_name(slug + ".sqlite3"), doc["gaps"], SECRET, OPENINGS, slug=slug)
+                problems[slug] = doc
             for lang in ("zh", "en"):
                 for key, _, _, tasks, _ in _board.desk_routes(
                     slug, lang, desks=desks, gaps=GAPS, problems=problems, goldbach_catalogue=GOLDBACH_CATALOGUE,
@@ -386,10 +449,19 @@ def _stage_desk_visibility(slug, visibility):
     return lambda: _publish_desks(desks, problems, routes)
 
 
+if not THREE_DB_DIR:
+    for _dyn_desk in CONTROL_PLANE.store.list_dynamic_desk_profiles(visibility="public"):
+        _dyn_slug = _dyn_desk["slug"]
+        if _dyn_slug in DESKS or _dyn_slug == DB.stem:
+            continue
+        _dyn_doc = _control_plane.policy.build_problem_doc_from_desk(_dyn_desk)
+        PROBLEMS[_dyn_slug] = _dyn_doc
+        DESKS[_dyn_slug] = _make_desk(_dyn_slug, _dyn_doc["gaps"])
+
 _publish_desks(DESKS, PROBLEMS, _board.build_task_routes(DESKS, GAPS, PROBLEMS, GOLDBACH_CATALOGUE))
 CONTROL_PLANE.hydrate_dynamic_tasks()
-if THREE_DB_DIR:
-    CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
+CONTROL_PLANE.store.stage_desk_upsert = _stage_desk_upsert
+CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
 
 
 attach_zhihu_profiles = lambda rows: _share.attach_zhihu_profiles(ZHIHU, rows)
