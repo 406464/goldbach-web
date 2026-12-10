@@ -146,7 +146,7 @@ def set_sequence(db, table, value):
     db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)", (table, value))
 
 
-def import_one(target, path, name, water):
+def import_one(target, path, name, info):
     desk = slug(name)
     with reader(path) as source:
         if not desk:
@@ -154,7 +154,7 @@ def import_one(target, path, name, water):
             schema.create_empty(target, name, include_click_targets=targets)
         target.execute("ATTACH DATABASE ? AS old", (uri(path),))
         with target:
-            for table in tables(source):
+            for table in info["tables"]:
                 dest, old, new = mapping(source, name, table)
                 without_rowid = [col for col in new if col != "rowid"]
                 required = set(without_rowid) | ({"desk"} if desk else set())
@@ -163,7 +163,7 @@ def import_one(target, path, name, water):
                     f"INSERT INTO main.{quote(dest)} ({'desk,' if desk else ''}{fields(new)}) "
                     f"SELECT {'?,' if desk else ''}{fields(old)} FROM old.{quote(table)}",
                     (desk,) if desk else ())
-            for entity, record in water.items():
+            for entity, record in info["sequences"].items():
                 if desk:
                     target.execute("INSERT INTO desk_sequences(desk,entity,last_id) VALUES(?,?,?)",
                                    (desk, entity, record["last_id"]))
@@ -185,7 +185,7 @@ def build(paths, directory, records):
             for table, info in records["platform"]["sequences"].items():
                 set_sequence(db, table, info["last_id"])
         for name in (*EXTRA_CORE, *schema.DESKS):
-            import_one(db, paths[name], name, records[name]["sequences"])
+            import_one(db, paths[name], name, records[name])
         # Refresh inherited platform estimates only after all 13 partitions and
         # indexes exist. Never run ANALYZE against an attached input or live DB.
         db.execute("PRAGMA analysis_limit=0")
@@ -198,5 +198,5 @@ def build(paths, directory, records):
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(RECEIPTS + OUTBOX.format(name="activity_outbox"))
         for name in ACTIVITY_SOURCES:
-            import_one(db, paths[name], name, records[name]["sequences"])
+            import_one(db, paths[name], name, records[name])
     shutil.copyfile(paths["fact-graph"], directory / GRAPH)

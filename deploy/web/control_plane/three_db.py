@@ -1,6 +1,10 @@
-"""Read-only control-plane binding for local Desk callbacks on a paired working set."""
+"""Control-plane bindings for a verified pair of working databases."""
 from contextlib import closing, contextmanager
+import hashlib
+import json
+import sqlite3
 import threading
+import time
 
 from ..desk.three_db_lifecycle import Lifecycle, LifecycleError, _connect
 from .store import PlatformStore
@@ -26,3 +30,227 @@ def callback_reader(directory):
         if lifecycle._identity(db) != lifecycle._workspace or db.execute('PRAGMA query_only').fetchone()[0] != 1:
             raise LifecycleError('未能安全打开同批次的只读控制面连接')
         yield CallbackReader(db)
+
+
+def check_desks(directory, desks):
+    service = Lifecycle(directory)
+    if not desks:
+        raise LifecycleError('缺少三库研究桌')
+    for slug, desk in desks.items():
+        other = getattr(desk, 'three_db_lifecycle', None)
+        if (other is None or slug != desk.slug or service.core_path != other.core_path
+                or service._workspace != other._workspace):
+            raise LifecycleError('控制面与研究桌必须使用同一批次')
+
+
+# TEMP triggers belong only to the platform writer. Lifecycle.close/reopen uses
+# its own protocol on a separate connection. Both write durable work to main.
+TASK_EVENT = 'platform.task.v1'
+TASK_TRIGGERS = """
+CREATE TEMP TRIGGER platform_task_added AFTER INSERT ON main.tasks
+BEGIN
+    INSERT OR IGNORE INTO goldbach_task_openings(desk,gap,opened_at)
+        VALUES(NEW.desk,NEW.id,NEW.opened_at);
+    INSERT INTO core_outbox(event_id,kind,payload_json,created_at)
+    VALUES(lower(hex(randomblob(16))), 'platform.task.v1',
+        json_object('gap',NEW.id,'desk',NEW.desk,'rev',
+                    coalesce((SELECT task_rev FROM lifecycle_cut_tasks WHERE desk=NEW.desk AND id=NEW.id),NEW.task_rev),
+                    'sha',NEW.statement_sha256,'status',
+                    (SELECT status FROM lifecycle_tasks WHERE desk=NEW.desk AND id=NEW.id)),unixepoch());
+END;
+CREATE TEMP TRIGGER platform_task_changed AFTER UPDATE OF desk,visibility,status ON main.tasks
+WHEN OLD.desk != NEW.desk OR OLD.visibility != NEW.visibility OR OLD.status != NEW.status
+BEGIN
+    SELECT CASE WHEN OLD.closing_event IS NOT NULL THEN RAISE(ABORT, 'task transition pending') END;
+    UPDATE tasks SET task_rev=task_rev+1 WHERE id=NEW.id AND (
+        OLD.desk != NEW.desk OR OLD.visibility != NEW.visibility
+        OR OLD.status='closed' OR NEW.status='closed');
+    INSERT OR IGNORE INTO goldbach_task_openings(desk,gap,opened_at)
+        VALUES(NEW.desk,NEW.id,NEW.opened_at);
+    UPDATE goldbach_leases SET released_at=unixepoch(), release_reason='superseded'
+        WHERE desk=OLD.desk AND gap=OLD.id AND task_rev=OLD.task_rev
+        AND (OLD.desk != NEW.desk OR NEW.visibility!='public' OR NEW.status='closed')
+        AND statement_sha256=OLD.statement_sha256 AND verdict IS NULL AND released_at IS NULL
+        AND finished_at IS NULL AND submitted_at IS NULL AND run_id IS NULL AND pr IS NULL
+        AND head IS NULL AND receipt_id IS NULL AND received_at IS NULL AND checking_at IS NULL
+        AND kernel_verified_at IS NULL AND points IS NULL;
+    INSERT INTO core_outbox(event_id,kind,payload_json,created_at)
+        SELECT lower(hex(randomblob(16))), 'platform.task.v1',
+            json_object('gap',id,'old_desk',OLD.desk,'old_rev',OLD.task_rev,'old_sha',OLD.statement_sha256,
+                        'desk',desk,'rev',task_rev,'sha',statement_sha256,'status',status),unixepoch()
+        FROM lifecycle_tasks WHERE desk=NEW.desk AND id=NEW.id;
+END;
+CREATE TEMP TRIGGER platform_desk_visibility AFTER UPDATE OF visibility ON main.desks
+WHEN OLD.visibility != NEW.visibility
+BEGIN
+    SELECT CASE WHEN EXISTS (SELECT 1 FROM lifecycle_tasks WHERE desk=NEW.slug AND closing_event IS NOT NULL)
+        THEN RAISE(ABORT, 'desk transition pending') END;
+    INSERT INTO core_outbox(event_id,kind,payload_json,created_at)
+        SELECT lower(hex(randomblob(16))), 'platform.task.v1',
+            json_object('gap',id,'old_desk',desk,'old_rev',task_rev,'old_sha',statement_sha256,
+                        'desk',desk,'rev',task_rev+1,'sha',statement_sha256,'status',status,'source',source),unixepoch()
+        FROM lifecycle_tasks WHERE desk=NEW.slug;
+    UPDATE goldbach_leases SET released_at=unixepoch(), release_reason='superseded'
+        WHERE desk=NEW.slug AND verdict IS NULL AND released_at IS NULL AND finished_at IS NULL
+        AND submitted_at IS NULL AND run_id IS NULL AND pr IS NULL AND head IS NULL
+        AND receipt_id IS NULL AND received_at IS NULL AND checking_at IS NULL
+        AND kernel_verified_at IS NULL AND points IS NULL
+        AND EXISTS (SELECT 1 FROM lifecycle_tasks t WHERE t.desk=NEW.slug AND t.id=goldbach_leases.gap
+                    AND t.task_rev=goldbach_leases.task_rev AND t.statement_sha256=goldbach_leases.statement_sha256);
+    UPDATE lifecycle_cut_tasks SET task_rev=task_rev+1 WHERE desk=NEW.slug;
+    UPDATE tasks SET task_rev=task_rev+1 WHERE desk=NEW.slug;
+END;
+CREATE TEMP TRIGGER platform_task_deleted AFTER DELETE ON main.tasks
+BEGIN
+    UPDATE goldbach_leases SET released_at=unixepoch(),release_reason='superseded'
+        WHERE desk=OLD.desk AND gap=OLD.id AND task_rev=OLD.task_rev
+        AND statement_sha256=OLD.statement_sha256 AND verdict IS NULL AND released_at IS NULL
+        AND finished_at IS NULL AND submitted_at IS NULL AND run_id IS NULL AND pr IS NULL
+        AND head IS NULL AND receipt_id IS NULL AND received_at IS NULL AND checking_at IS NULL
+        AND kernel_verified_at IS NULL AND points IS NULL;
+    INSERT INTO core_outbox(event_id,kind,payload_json,created_at)
+        VALUES(lower(hex(randomblob(16))), 'platform.task.v1',
+            json_object('gap',OLD.id,'old_desk',OLD.desk,'old_rev',OLD.task_rev,
+                        'old_sha',OLD.statement_sha256),unixepoch());
+END;
+"""
+
+
+def connect_store(service):
+    db = sqlite3.connect(service.core_path.as_uri() + '?mode=rw', uri=True, timeout=30,
+                         isolation_level=None, check_same_thread=False)
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA synchronous=FULL')
+        if (service._identity(db) != service._workspace
+                or db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal'):
+            raise LifecycleError('三库批次或 WAL 配置不符')
+        service.recover()
+        db.executescript(TASK_TRIGGERS)
+        sync_task_fences(db, service)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def sync_task_fences(db, service):
+    """Deliver ordered task changes after releasing the core writer. Replay on startup."""
+    entries = db.execute("""SELECT event_id,payload_json FROM core_outbox
+        WHERE kind=? AND processed_at IS NULL ORDER BY seq""", (TASK_EVENT,)).fetchall()
+    if not entries:
+        return
+    now = int(time.time())
+    with service._db(service.activity_path, 'platform.tasks') as activity:
+        for event_id, payload in entries:
+            request = hashlib.sha256(payload.encode()).hexdigest()
+            old = activity.execute('SELECT kind,request_hash FROM op_receipts WHERE op_id=?',
+                                   (event_id,)).fetchone()
+            if old:
+                if tuple(old) != (TASK_EVENT, request):
+                    raise LifecycleError('控制面活动回执不匹配')
+                continue
+            task = json.loads(payload)
+            if 'old_desk' in task:
+                old_key = task['old_desk'], task['gap'], task['old_rev'], task['old_sha']
+                deleted = activity.execute("""DELETE FROM task_fences
+                    WHERE desk=? AND gap=? AND task_rev=? AND statement_sha256=?""", old_key)
+                # A newly registered cut need not have been displayed yet.
+                if deleted.rowcount != 1 and not (task.get('source') == 'cut' and task['old_rev'] == 1):
+                    raise LifecycleError('控制面活动版本不匹配')
+                if task.get('rev') != task['old_rev']:
+                    activity.execute("""DELETE FROM task_display_leases
+                        WHERE desk=? AND gap=? AND task_rev=? AND statement_sha256=?""", old_key)
+            if 'desk' in task:
+                activity.execute("""INSERT INTO task_fences(desk,gap,task_rev,statement_sha256,status)
+                    VALUES(:desk,:gap,:rev,:sha,:status) ON CONFLICT(desk,gap) DO NOTHING""", task)
+                if not activity.execute("""SELECT 1 FROM task_fences WHERE desk=:desk AND gap=:gap
+                        AND task_rev=:rev AND statement_sha256=:sha AND status=:status""", task).fetchone():
+                    raise LifecycleError('控制面活动记录与现有版本冲突')
+            activity.execute("""INSERT INTO op_receipts(op_id,kind,request_hash,result_json,created_at)
+                VALUES(?,?,?,'{}',?)""", (event_id, TASK_EVENT, request, now))
+    with service._db(service.core_path, 'platform.ack') as core:
+        core.executemany("""UPDATE core_outbox SET processed_at=? WHERE event_id=? AND kind=?
+            AND processed_at IS NULL""", [(now, row[0], TASK_EVENT) for row in entries])
+
+
+def bind_submission(db, task, revision, head, handle, kind, module, files, now):
+    """Bind the signed upload and its job under the same BEGIN IMMEDIATE."""
+    from ..desk.protocol import submission_files_digest
+    from .store import StoreError
+
+    visible = db.execute("SELECT 1 FROM desks WHERE slug=? AND visibility='public'", (task['desk'],)).fetchone()
+    if not visible or task['visibility'] != 'public' or task['task_rev'] != revision or task['closing_event']:
+        raise StoreError('task_changed', 'task is hidden or its version changed', status=409)
+    if not head:
+        return  # Native bearer submissions have no Desk receipt.
+    already = db.execute("""SELECT 1 FROM jobs WHERE desk=? AND kind='verify'
+        AND json_extract(payload_json,'$.desk_submission_id')=?""", (task['desk'], head)).fetchone()
+    if already:
+        raise StoreError('duplicate_submission', 'receipt already has a verification job', status=409)
+    digest = files[0]['sha256'] if len(files) == 1 else submission_files_digest(files)
+    bound = db.execute("""UPDATE goldbach_leases SET received_at=coalesce(received_at,?),
+        checking_at=coalesce(checking_at,?) WHERE desk=? AND gap=? AND task_rev=? AND statement_sha256=?
+        AND handle=? COLLATE NOCASE AND kind=? AND target_module=? AND source_sha256=?
+        AND pr=0 AND head=? AND submitted_at IS NOT NULL AND finished_at IS NULL AND released_at IS NULL
+        AND verdict IS NULL AND run_id IS NULL AND (receipt_id=head OR
+            (receipt_id IS NULL AND reward_pool_id IS NULL))""",
+        (now,now,task['desk'],task['id'],revision,task['statement_sha256'],handle,kind,module,digest,head))
+    if bound.rowcount != 1:
+        raise StoreError('invalid_receipt', 'upload does not match a unique current desk lease', status=409)
+
+
+def record_native_refutation(db, task, sub, job_id, entry_sha, now):
+    """Keep the Desk's refutation index for bearer submissions with no ticket."""
+    from .bridge import _deterministic_run_id
+    run = _deterministic_run_id(
+        f"v3:{job_id}:{task['id']}:{sub['module']}:{entry_sha}", timestamp=now
+    )
+    sequence = db.execute("""UPDATE desk_sequences SET last_id=last_id+1
+        WHERE desk=? AND entity='goldbach_leases' RETURNING last_id""", (task['desk'],)).fetchone()
+    if not sequence:
+        raise LifecycleError('缺少正式租约序列')
+    db.execute("""INSERT INTO goldbach_leases(
+        desk,lease_seq,task_rev,token_hash,gap,statement_sha256,handle,ip_key,
+        claimed_at,expires_at,absolute_expires_at,run_id,kind,target_module,finished_at,verdict)
+        VALUES(?,?,?,?,?,?,?,'v3-worker',?,?,?,?,'refute',?,?,'ACCEPTED')""",
+        (task['desk'], sequence[0], task['task_rev'], f'v3ref:{run}', task['id'], task['statement_sha256'],
+         sub['handle'], now, now, now, run, sub['module'], now))
+
+
+def archive_job(store, job_id, module, payload, now):
+    """Archive only this job's modules and receipt, atomically with the event ID."""
+    import re
+    from .bridge import apply_bound_archives_locked
+    from .store import StoreError
+
+    db = store._conn
+    sha = str(payload.get('commit_sha') or '').strip().lower()
+    url = str(payload.get('pr_url') or '').strip()
+    if not re.fullmatch('[0-9a-f]{40}', sha):
+        raise StoreError('invalid_entry', 'expected a 40-hex commit_sha')
+    job = db.execute("""SELECT * FROM jobs WHERE id=? AND kind IN ('verify','assembly')
+        AND state='completed' AND json_extract(result_json,'$.verdict')='accepted'""", (job_id,)).fetchone()
+    if not job:
+        raise StoreError('invalid_archive', 'no matching accepted job', status=409)
+    ref = job['target_id']
+    data = json.loads(job['payload_json'])
+    if job['kind'] == 'assembly':
+        ref = 'legacy_asm:' + str(data.get('legacy_run', ref)) if data.get('legacy_assembly') else 'asm:' + ref
+    rows = db.execute("""SELECT module,archived_commit_sha FROM verified_proofs
+        WHERE desk=? AND submission_id=? AND (module=? OR instr(module,? || '.')=1)
+        ORDER BY module""", (job['desk'], ref, module, module)).fetchall()
+    modules = [row[0] for row in rows]
+    if module not in modules or any(row[1] not in (None, sha) for row in rows):
+        raise StoreError('invalid_archive', 'module or previous archive does not match job', status=409)
+    entries = []
+    for name in modules:
+        db.execute("""UPDATE verified_proofs SET archived_commit_sha=?,archived_pr_url=?,archived_at=?
+            WHERE module=? AND desk=? AND submission_id=?""", (sha, url, now, name, job['desk'], ref))
+        store._audit_locked('proof.archived', 'ci-v4', name, {'commit_sha': sha, 'pr_url': url})
+        entries.append(dict(module=name, commit_sha=sha, pr_url=url))
+    if data.get('desk_submission_id'):
+        apply_bound_archives_locked(db, entries, {job['desk']})
+    return dict(ok=True, archive_status='archived', module=module, entries=entries,
+                archived=len(entries), modules=modules)

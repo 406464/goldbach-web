@@ -279,18 +279,25 @@ class StoreError(Exception):
 class PlatformStore:
     """Thread-safe & multi-process-safe SQLite WAL store + immutable proof vault."""
 
-    def __init__(self, state_dir: Path | str, *, baseline_verified_imports: dict[str, str] | None = None):
+    def __init__(self, state_dir: Path | str, *, baseline_verified_imports: dict[str, str] | None = None,
+                 three_db_dir: Path | str | None = None):
         self.desk_task_status: Callable[[sqlite3.Row], str] | None = None
         self.state_dir = Path(state_dir).resolve()
         from ..three_db_guard import reject_three_db_target
-        reject_three_db_target(self.state_dir / "platform.sqlite3")
+        from ..desk.three_db_lifecycle import Lifecycle
+        self.three_db_lifecycle = Lifecycle(three_db_dir) if three_db_dir is not None else None
+        if self.three_db_lifecycle is None:
+            reject_three_db_target(self.state_dir / "platform.sqlite3")
+        elif self.state_dir.is_relative_to(self.three_db_lifecycle.core_path.parent):
+            raise ValueError("控制面附件目录必须与三库工作目录分开")
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._baseline_verified_imports: dict[str, str] = {
             k: v.lower()
             for k, v in (baseline_verified_imports or {}).items()
             if isinstance(k, str) and isinstance(v, str) and len(v) == 64
         }
-        self.db_path = self.state_dir / "platform.sqlite3"
+        self.db_path = (self.three_db_lifecycle.core_path if self.three_db_lifecycle is not None
+                        else self.state_dir / "platform.sqlite3")
         self.submissions_dir = self.state_dir / "submissions"
         self.proofs_dir = self.state_dir / "proofs"
         self.verified_index_path = self.state_dir / "verified-imports.json"
@@ -302,6 +309,15 @@ class PlatformStore:
         self._verified_index_cache: tuple[tuple[int, int] | None, bytes, str] | None = None
         self._pending_counts_cache: dict[str, tuple[float, dict[str, int]]] = {}
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
+        if self.three_db_lifecycle is not None:
+            from .three_db import connect_store
+            self._conn = connect_store(self.three_db_lifecycle)
+            try:
+                self._rebuild_verified_index()
+            except BaseException:
+                self._conn.close()
+                raise
+            return
         self._conn = sqlite3.connect(
             str(self.db_path),
             timeout=30.0,
@@ -437,15 +453,16 @@ class PlatformStore:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
+                if self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
-            else:
-                if self._conn.in_transaction:
-                    self._conn.execute("COMMIT")
-                # Invalidate cached pending counts atomically upon any committed write transaction.
-                self._pending_counts_cache = {}
+            self._pending_counts_cache = {}
+            if self.three_db_lifecycle is not None:
+                from .three_db import sync_task_fences
+                sync_task_fences(self._conn, self.three_db_lifecycle)
 
     def close(self) -> None:
         with self._lock:
@@ -633,6 +650,22 @@ class PlatformStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def _check_desk_visibility_locked(self, slug, visibility):
+        if self.three_db_lifecycle is None:
+            return
+        if not self._conn.execute("SELECT 1 FROM desks WHERE slug=? AND visibility!=?",
+                                  (slug, visibility)).fetchone():
+            return
+        pending = self._conn.execute("""
+            SELECT 1 FROM submissions WHERE desk=? AND state IN ('queued','running')
+            UNION ALL SELECT 1 FROM jobs WHERE desk=? AND state IN ('queued','running')
+            UNION ALL SELECT 1 FROM goldbach_leases l JOIN lifecycle_tasks t
+                ON t.desk=l.desk AND t.id=l.gap AND t.task_rev=l.task_rev
+                WHERE t.desk=? AND l.submitted_at IS NOT NULL AND l.finished_at IS NULL AND l.released_at IS NULL
+            LIMIT 1""", (slug, slug, slug)).fetchone()
+        if pending:
+            raise StoreError("task_in_flight", "finish or cancel in-flight submissions first", status=409)
+
     def upsert_desk(
         self,
         slug: str,
@@ -650,6 +683,7 @@ class PlatformStore:
             raise StoreError("invalid_visibility", "visibility must be public, reserve, or deleted")
         now = int(time.time())
         with self._tx():
+            self._check_desk_visibility_locked(slug, visibility)
             self._conn.execute(
                 """
                 INSERT INTO desks(slug, title_zh, title_en, description_zh, description_en, visibility, created_at, updated_at)
@@ -677,6 +711,7 @@ class PlatformStore:
         if slug == "goldbach" and visibility == "deleted":
             raise StoreError("protected_desk", "flagship desk 'goldbach' cannot be deleted", status=409)
         with self._tx():
+            self._check_desk_visibility_locked(slug, visibility)
             row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
             if not row:
                 raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
@@ -705,6 +740,7 @@ class PlatformStore:
         if slug == "goldbach":
             raise StoreError("protected_desk", "flagship desk 'goldbach' cannot be deleted", status=409)
         with self._tx():
+            self._check_desk_visibility_locked(slug, "deleted")
             row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
             if not row:
                 raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
@@ -1325,6 +1361,8 @@ class PlatformStore:
             imports = json.loads(row["imports_json"] or "[]")
             deps = json.loads(row["depends_on_json"] or "[]")
             if new_desk != old_desk:
+                if self.three_db_lifecycle is not None:
+                    self._check_task_idle_locked(task_id)
                 meta.setdefault("moved_from_desk", old_desk)
                 meta["desk_overridden"] = True
             if "route_id" in patch:
@@ -1335,6 +1373,8 @@ class PlatformStore:
                 vis = str(patch["visibility"]).strip().lower()
                 if vis not in ("public", "reserve"):
                     raise StoreError("invalid_visibility", "visibility must be 'public' or 'reserve'")
+                if self.three_db_lifecycle is not None and visibility != vis:
+                    self._check_task_idle_locked(task_id)
                 visibility = vis
             if "points_base" in patch:
                 points_base = max(1, int(patch["points_base"]))
@@ -1394,6 +1434,19 @@ class PlatformStore:
         out = self.get_task(task_id, can_view_reserve=True)
         out["_old_desk"] = old_desk
         return out
+
+    def _check_task_idle_locked(self, task_id: str) -> None:
+        """Never rebind a receipt or move the destination of an in-flight callback."""
+        queued = self._conn.execute("""
+            SELECT 1 FROM submissions WHERE task_id=? AND state IN ('queued','running')
+            UNION ALL SELECT 1 FROM jobs WHERE kind='assembly' AND state IN ('queued','running')
+                AND json_extract(payload_json,'$.parent_id')=?
+            UNION ALL SELECT 1 FROM goldbach_leases l JOIN tasks t ON t.desk=l.desk AND t.id=l.gap
+                WHERE t.id=? AND l.submitted_at IS NOT NULL AND l.finished_at IS NULL
+                    AND l.released_at IS NULL AND l.task_rev=t.task_rev
+            LIMIT 1""", (task_id,task_id,task_id)).fetchone()
+        if queued:
+            raise StoreError("task_in_flight", "finish or cancel in-flight submissions first", status=409)
 
     def _check_no_desk_dependents_locked(self, desk: str, task_id: str) -> None:
         for r in self._conn.execute("SELECT id, desk, depends_on_json FROM tasks WHERE id != ?", (task_id,)).fetchall():
@@ -1461,6 +1514,8 @@ class PlatformStore:
                 row = self._conn.execute("SELECT id, desk, visibility FROM tasks WHERE id = ?", (tid,)).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {tid!r} not found", status=404)
+                if self.three_db_lifecycle is not None and row["visibility"] != vis:
+                    self._check_task_idle_locked(tid)
                 self._conn.execute("UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?", (vis, now, tid))
                 self._audit_locked(
                     "task.visibility",
@@ -1489,6 +1544,8 @@ class PlatformStore:
             if row["status"] in ("proved", "refuted"):
                 raise StoreError("task_resolved", f"cannot change status of resolved task ({row['status']})", status=409)
             new_status = "closed" if closed else "open"
+            if self.three_db_lifecycle is not None and row["status"] != new_status:
+                self._check_task_idle_locked(task_id)
             self._conn.execute(
                 "UPDATE tasks SET status=?, closed_reason=?, updated_at=? WHERE id=?",
                 (new_status, reason if closed else "", int(time.time()), task_id),
@@ -1517,6 +1574,8 @@ class PlatformStore:
                 )
             if row["status"] in ("proved", "refuted"):
                 raise StoreError("task_resolved", f"cannot delete resolved task ({row['status']})", status=409)
+            if self.three_db_lifecycle is not None:
+                self._check_task_idle_locked(task_id)
             self._check_no_desk_dependents_locked(row["desk"], task_id)
             child = self._conn.execute("SELECT id FROM tasks WHERE parent_id = ? LIMIT 1", (task_id,)).fetchone()
             if child:
@@ -1678,6 +1737,7 @@ class PlatformStore:
                 task_imports = json.loads(row["imports_json"] or "[]")
                 task_statement = row["statement"]
                 task_statement_sha256 = row["statement_sha256"]
+                task_rev = row["task_rev"] if self.three_db_lifecycle is not None else None
                 if kind == "prove":
                     module = row["module"]
                     entry_file = row["file"]
@@ -1781,6 +1841,10 @@ class PlatformStore:
                     if live_cnt >= policy.MAX_LIVE_CUTS_PER_PARENT:
                         raise StoreError("cut_limit_reached", "max live cuts reached for this task", status=409)
 
+                if self.three_db_lifecycle is not None:
+                    from .three_db import bind_submission
+                    bind_submission(self._conn, row, task_rev, desk_submission_id, actor["handle"],
+                                    kind, module, file_records, now)
                 old_active = self._conn.execute(
                     "SELECT id FROM submissions WHERE actor_id=? AND task_id=? AND kind=? AND state IN ('queued', 'running')",
                     (actor["actor_id"], task_id, kind),
@@ -1845,6 +1909,7 @@ class PlatformStore:
                     "files": file_records,
                     "uses_grh": guard["uses_grh"],
                     **({"desk_submission_id": desk_submission_id} if desk_submission_id else {}),
+                    **({"task_rev": task_rev} if task_rev is not None else {}),
                     **({"compile_profile": norm_compile_profile} if norm_compile_profile else {}),
                 }
                 self._conn.execute(
@@ -1878,7 +1943,10 @@ class PlatformStore:
                     **({"_cancelled_v4_job_ids": cancelled_v4_job_ids} if cancelled_v4_job_ids else {}),
                 }
         except BaseException:
-            # Clean up any staged files if transaction rolled back
+            # A post-commit activity sync may fail. A committed job still owns its bundle.
+            with self._lock:
+                if self._conn.execute("SELECT 1 FROM submissions WHERE id=?", (sub_id,)).fetchone():
+                    raise
             for p in written_files:
                 p.unlink(missing_ok=True)
             try:
@@ -2315,6 +2383,9 @@ class PlatformStore:
                         sub, manifest, now, ci_backend=job_ci_backend
                     )
                     points_awarded = self._task_points(task, now)
+                    if self.three_db_lifecycle is not None and not payload.get("desk_submission_id"):
+                        from .three_db import record_native_refutation
+                        record_native_refutation(self._conn, task, sub, job_id, entry_sha, now)
                     self._conn.execute(
                         """
                         UPDATE tasks
@@ -2448,6 +2519,11 @@ class PlatformStore:
             outcome["verdict"] = final_verdict
             outcome["diagnostic"] = final_diag
 
+        if self.three_db_lifecycle is not None and job["kind"] in ("verify", "assembly"):
+            from .bridge import queue_bound_job
+            files = [(dest.relative_to(self.proofs_dir).as_posix(), policy.sha256_bytes(data))
+                     for dest, data in post_commit_writes]
+            queue_bound_job(self._conn, job, outcome["verdict"], now, files=files)
         return outcome, post_commit_writes, rebuild_index
 
     def _cancel_competing_submissions_locked(
@@ -3210,6 +3286,9 @@ class PlatformStore:
                         """,
                         (target_sub_state, now, diag, diag, job["target_id"]),
                     )
+                    if self.three_db_lifecycle is not None:
+                        from .bridge import queue_bound_job
+                        queue_bound_job(self._conn, job, "cancelled", now)
                 return {"ok": True, "job_id": parent_job_id, "event_type": "cancelled"}
 
             # event_type == "completed"
@@ -3313,6 +3392,14 @@ class PlatformStore:
                 "INSERT INTO ci_v4_events(event_id, job_id, event_type, received_at) VALUES(?,?,?,?)",
                 (event_id, job_id, f"archive:{archive_status}", now),
             )
+
+            if self.three_db_lifecycle is not None:
+                if archive_status == "conflict":
+                    self._audit_locked("proof.archive_conflict", "ci-v4", module,
+                                       {"job_id": job_id, "error": str(payload.get("error") or "")[:500]})
+                    return {"ok": True, "archive_status": "conflict", "module": module, "entries": []}
+                from .three_db import archive_job
+                return archive_job(self, job_id, module, payload, now)
 
         if archive_status != "archived":
             with self._tx():

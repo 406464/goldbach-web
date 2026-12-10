@@ -1,4 +1,4 @@
-"""Phase-one release. No legacy service startup, HTTP unlock or business writer."""
+"""Offline approval and runtime routing for maintenance, read-only and read-write service."""
 import argparse
 import base64
 import fcntl
@@ -15,12 +15,17 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import uuid
+
+if __package__:
+    from . import phase1_writer as writer
+else:
+    import phase1_writer as writer
 
 OPS = Path(__file__).resolve().parent
 WEB = OPS.parent / 'deploy'
 CATALOGUE = ('revision', 'gaps.json', 'problems.json', 'history.json')
+OPTIONAL = ('openings.json', 'verified-imports.json', 'proof-base-revision', 'dependency-overlay.json', 'ROADMAP.md')
 DATABASES = ('goldbach.sqlite3', 'activity.sqlite3', 'fact-graph.sqlite', 'workspace.json')
 FILES = tuple('work/' + x for x in DATABASES) + tuple('catalogue/' + x for x in CATALOGUE)
 
@@ -75,13 +80,17 @@ def authorize(args, folder):
     """Re-run the independent checks before creating a new, immutable approval."""
     from prepare_sqlite_3db import prepare, snapshot
     from sqlite_3db.files import safe_output
-    if os.path.lexists(folder/'approved.json'):
+    if args.action == 'open-readonly' and os.path.lexists(folder/'approved.json'):
         raise ValueError('Already open. Pause before replacing the batch.')
     batch = uuid.uuid4().hex
     root = safe_output(folder / batch, (args.backup_root, args.merged_dir, args.catalogue))
     root.mkdir(mode=0o700)
     before = snapshot(args.merged_dir)
-    catalog_hashes = {n:digest(args.catalogue/n) for n in CATALOGUE}
+    names = list(CATALOGUE)
+    if args.action == 'open':
+        names.extend(n for n in OPTIONAL if os.path.lexists(args.catalogue/n))
+        key_hash = writer.key_digest(folder.parent)
+    catalog_hashes = {n:digest(args.catalogue/n) for n in names}
     for name in ('verify_sqlite_3db', 'audit_sqlite_3db_history', 'compare_sqlite_3db_results'):
         cmd = [sys.executable, '-B', str(OPS/(name+'.py')), '--backup-root', str(args.backup_root),
                '--merged-dir', str(args.merged_dir), '--report', str(root/(name+'.json'))]
@@ -94,14 +103,14 @@ def authorize(args, folder):
     if snapshot(args.merged_dir) != before or prepared['source_sha256'] != before:
         raise ValueError('Frozen migration batch changed')
     (root/'catalogue').mkdir(mode=0o700)
-    for name in CATALOGUE:
+    for name in names:
         src = args.catalogue / name
         if not src.is_file() or src.is_symlink():
             raise ValueError('Missing catalogue file: ' + name)
         shutil.copyfile(src, root/'catalogue'/name)
         if digest(root/'catalogue'/name) != catalog_hashes[name]:
             raise ValueError('Catalogue changed during verification')
-    if args.environment != 'local':
+    if args.environment != 'local' or args.action == 'open':
         graph = args.catalogue/'fact-graph.sqlite'
         if digest(graph) != before['fact-graph.sqlite']:
             raise ValueError('Catalogue graph does not match the frozen graph')
@@ -114,22 +123,72 @@ def authorize(args, folder):
         raise ValueError('Read probe changed working set')
     receipt = dict(version=1, environment=args.environment, site_revision=args.site_sha, batch=batch,
                    hashes={name:digest(root/name) for name in FILES})
-    with (root/'approval.json').open('x') as f:
-        json.dump(receipt, f, sort_keys=True)
-        f.flush()
-        os.fsync(f.fileno())
-    # One atomic decision, only after all checks. Keep the original evidence.
-    temp = root/'approval.tmp'
-    shutil.copyfile(root/'approval.json', temp)
-    os.replace(temp, folder/'approved.json')
-    print('已放行三库只读浏览，写入仍关闭。验收记录', root)
+    if args.action == 'open':
+        receipt.update(version=2, owner=args.site_sha, enabled=True, key_hash=key_hash)
+        receipt['hashes'].update({'catalogue/' + name: value for name, value in catalog_hashes.items()})
+        writer.atomic_json(root / 'approval.json', receipt)
+        writer.validate_writer(folder.parent, receipt)
+        # A missing binding must never silently re-seed an already written pair.
+        writer.atomic_json(writer.pin_path(folder.parent, args.environment), writer.pin(receipt))
+        writer.atomic_json(writer.writer_path(folder.parent, args.environment), receipt)
+        (folder / 'approved.json').unlink(missing_ok=True)
+        print('已批准三库读写。请核对 /health 的模式和版本。验收记录', root)
+    else:
+        writer.atomic_json(root / 'approval.json', receipt)
+        writer.atomic_json(folder / 'approved.json', receipt)
+        print('已放行三库只读浏览，写入仍关闭。验收记录', root)
+
+
+def operate(args, state, folder):
+    binding = writer.writer_path(state, args.environment)
+    bound = os.path.lexists(binding)
+    if not bound and os.path.lexists(writer.pin_path(state, args.environment)):
+        raise ValueError('可写工作集绑定已丢失，禁止重新导入，请核对原批次并恢复绑定')
+    marker = folder / 'approved.json'
+    if args.action == 'status':
+        if bound:
+            doc = writer.read_binding(binding, args.environment)
+            if doc['enabled'] and doc['site_revision'] == args.site_sha:
+                print('已批准三库读写，请核对 /health')
+                return
+        elif marker.is_file():
+            print('存在只读放行记录，请核对 /health')
+            return
+        print('维护中')
+        return
+    if args.action == 'hold':
+        if bound:
+            doc = writer.read_binding(binding, args.environment)
+            # Revocation is environment-wide, including a retired release after a slot change.
+            writer.atomic_json(binding, dict(doc, enabled=False))
+        marker.unlink(missing_ok=True)
+        with writer.writer_lock(state, args.environment, wait=90):
+            print('维护中，站点写进程已退出。保留原工作库及验收档案。')
+        return
+    if not args.confirm_writers_stopped:
+        raise ValueError('请确认旧槽和独立写入任务均已停止，并传入 --confirm-writers-stopped')
+    with writer.writer_lock(state, args.environment):
+        if bound:
+            if args.action != 'open' or any((args.backup_root, args.merged_dir, args.catalogue)):
+                raise ValueError('已有可写工作集，禁止重新导入或退回旧只读快照。用 open 恢复现有数据')
+            doc = writer.read_binding(binding, args.environment)
+            if doc['enabled']:
+                raise ValueError('请先对原写端执行 hold')
+            writer.validate_writer(state, doc)
+            writer.atomic_json(binding, dict(doc, enabled=True, site_revision=args.site_sha))
+            print('已恢复原三库工作集的读写授权，请核对 /health')
+            return
+        if not args.backup_root or not args.merged_dir:
+            raise ValueError('首次放行需要 --backup-root 和 --merged-dir')
+        args.catalogue = args.catalogue or args.backup_root / 'content/current'
+        authorize(args, folder)
 
 
 def main():
     os.umask(0o077)
     sys.path.insert(0, str(WEB))
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=('status','hold','open-readonly'))
+    p.add_argument('action', choices=('status','hold','open-readonly','open'))
     p.add_argument('--state-dir', type=Path, required=True)
     p.add_argument('--environment', choices=('local','staging','production'), required=True)
     p.add_argument('--site-sha', required=True)
@@ -142,29 +201,32 @@ def main():
     folder = control(state, args.environment, args.site_sha)
     if folder.is_symlink():
         p.error('Refusing control directory symlink')
-    if args.action == 'status':
-        print('存在只读放行记录，请核对 /health' if (folder/'approved.json').is_file() else '维护中')
-        return
-    if args.action == 'open-readonly':
-        if not all((args.backup_root, args.merged_dir, args.catalogue, args.confirm_writers_stopped)):
-            p.error('Provide --backup-root, --merged-dir, --catalogue and --confirm-writers-stopped')
-        for source in (args.backup_root,args.merged_dir,args.catalogue):
-            if state.is_relative_to(source.resolve(strict=True)):
-                p.error('State directory must be separate from protected input')
-    folder.mkdir(mode=0o700, exist_ok=True)
-    with (folder/'operator.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if args.action == 'hold':
-            (folder/'approved.json').unlink(missing_ok=True)
-            print('维护中，放行记录已撤销。保留数据库及验收档案。')
-        else:
-            authorize(args, folder)
+    try:
+        if args.action == 'status':
+            operate(args, state, folder)
+            return
+        for source in (args.backup_root, args.merged_dir, args.catalogue):
+            if source is not None:
+                source = source.resolve(strict=True)
+                if state.is_relative_to(source) or source.is_relative_to(state):
+                    raise ValueError('State directory must be separate from protected input')
+        folder.mkdir(mode=0o700, exist_ok=True)
+        with (state / f'phase1-{args.environment}-operator.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            operate(args, state, folder)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        p.error(str(exc))
 
 
 class Gate:
-    def __init__(self, state, env, sha, origin, creds, active_slot):
+    def __init__(self, state, env, sha, origin, creds, active_slot, *, writer_factory=None):
         self.folder = control(state, env, sha)
         self.env, self.sha, self.creds, self.origin = env, sha, creds, origin
+        self.binding = writer.writer_path(state, env)
+        self.writer_factory = writer_factory
+        # The Compose socket runner supplies this after binding its private candidate.
+        self.is_active = lambda: os.getenv('STATE_DIRECTORY') != '/state'
+        self.writer = None
         self.slot = active_slot
         self.template = (WEB/'web/maintenance.html').read_text(encoding='utf-8')
         self.closed = self.wrap(BaseHTTPRequestHandler, None)
@@ -173,6 +235,15 @@ class Gate:
         # Called at each request boundary by both the Unix and TCP runners.
         marker = self.folder / 'approved.json'
         try:
+            if os.path.lexists(self.binding):
+                doc = writer.read_binding(self.binding, self.env)
+                if not doc['enabled'] or doc['site_revision'] != self.sha or self.writer_factory is None or not self.is_active():
+                    return self.closed
+                if self.writer is None or self.writer.done.is_set():
+                    self.writer = writer.Writer(self.binding, doc, self.writer_factory, self.closed, self.is_active)
+                return self.writer if self.writer.doc == doc and self.writer.valid() else self.closed
+            if os.path.lexists(writer.pin_path(self.folder.parent, self.env)):
+                return self.closed
             if self.folder.is_symlink() or regular(marker)[2] > 8192:
                 return self.closed
             raw = marker.read_bytes()
@@ -248,6 +319,7 @@ class Gate:
                     code, frontend = static_release.health(gate.sha)
                     self.respond(code, dict(frontend, environment=gate.env, site_revision=gate.sha,
                         active_slot=gate.slot(), maintenance=app is None, writes_enabled=False,
+                        writer_slot_active=gate.is_active(),
                         mode='maintenance' if app is None else 'three-db-readonly',
                         catalogue_revision=app.RELEASE_SHA if app else None, proof_base_revision=None))
                 elif not read or (app is None and ('/api/' in path or path.startswith(('/internal/', '/downloads/')))):

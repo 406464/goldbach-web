@@ -147,18 +147,19 @@ class Desk(
     _DESK_MOD = _DESK_MOD
 
     @classmethod
-    def from_three_db(cls, directory, gaps, secret, *, slug="goldbach", upload_url=None):
-        """Use only an explicitly bootstrapped local working set. Never run legacy DDL."""
+    def from_three_db(cls, directory, gaps, secret, *, slug="goldbach", upload_url=None,
+                      openings=None, sync_catalogue=False):
+        """Bind this desk to a verified workspace. Read-only callers skip catalogue updates."""
         if __package__:
             from .web.desk.three_db_lifecycle import Lifecycle
         else:
             from web.desk.three_db_lifecycle import Lifecycle
         lifecycle = Lifecycle(directory)
-        return cls(lifecycle.core_path, gaps, secret, slug=slug, upload_url=upload_url,
-                   _lifecycle=lifecycle)
+        return cls(lifecycle.core_path, gaps, secret, openings, slug=slug, upload_url=upload_url,
+                   _lifecycle=lifecycle, _sync_catalogue=sync_catalogue)
 
     def __init__(self, db_path, gaps, secret, openings=None, *, slug="goldbach", upload_url=None,
-                 _lifecycle=None):
+                 _lifecycle=None, _sync_catalogue=False):
         if _lifecycle is None:
             if __package__:
                 from .web.three_db_guard import reject_three_db_target
@@ -192,9 +193,9 @@ class Desk(
         if _lifecycle is not None:
             self.display_db = _lifecycle.activity_path
             self.moderation_db = _lifecycle.core_path
-            with self.transaction() as db:
-                self.openings = dict(db.execute("SELECT gap, opened_at FROM goldbach_task_openings"))
-                self.refutation_targets = dict(db.execute("SELECT gap, target FROM goldbach_resolution_targets"))
+            self.openings, self.refutation_targets = _three_db.catalogue_bindings(
+                self, openings, sync=_sync_catalogue,
+            )
             return
         self.display_db = Path(db_path).with_name("task-display.sqlite3")
         _schema.init_display_db(self.display_db)
@@ -300,7 +301,8 @@ class Desk(
         if path == "/api/desk/submit-direct":
             return self.submit_direct(body, headers.get("Authorization", ""), headers.get("X-Goldbach-Auth"), client_ip, now)
         if path in {"/api/desk/display-register", "/api/desk/display-renew", "/api/desk/display-switch"}:
-            return self.display_lease(path.rsplit("-", 1)[1], body, headers.get("X-Goldbach-Auth"), now)
+            return self.display_lease(path.rsplit("-", 1)[1], body, headers.get("X-Goldbach-Auth"), now,
+                                      realtime=True)
         if path == "/api/desk/auth-challenge":
             return self.auth_challenge(body, client_ip, now)
         if path == "/api/desk/auth-verify":

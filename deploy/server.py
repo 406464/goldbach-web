@@ -143,23 +143,33 @@ SITE_REVISION_FILE = ROOT / ".site-revision"
 SITE_REVISION = SITE_REVISION_FILE.read_text(encoding="ascii").strip() if SITE_REVISION_FILE.is_file() else None
 CREDS = Path(os.environ["CREDENTIALS_DIRECTORY"])
 SECRET = (CREDS / "webhook").read_bytes().strip()
-DB = Path(os.environ["STATE_DIRECTORY"]) / "verdicts.sqlite3"
+STATE_ROOT = Path(os.environ["STATE_DIRECTORY"])
+# Only the approved runtime injects an initialized, paired workspace.
+THREE_DB_DIR = globals().get("THREE_DB_DIR")
+DB = THREE_DB_DIR / "goldbach.sqlite3" if THREE_DB_DIR else STATE_ROOT / "verdicts.sqlite3"
 oauth_credential = CREDS / "zhihu-oauth"
 github_client_id = os.environ.get("GOLDBACH_GITHUB_CLIENT_ID")
-GITHUB_DEVICE = GithubDeviceAuth(DB.with_name("github-device.sqlite3"), github_client_id) if github_client_id else None
+GITHUB_DEVICE = GithubDeviceAuth(
+    DB if THREE_DB_DIR else DB.with_name("github-device.sqlite3"),
+    github_client_id, prepared=bool(THREE_DB_DIR),
+) if github_client_id else None
 ZHIHU = ZhihuOAuth(
-    DB.with_name("contributor-links.sqlite3"),
+    DB if THREE_DB_DIR else DB.with_name("contributor-links.sqlite3"),
     json.loads(oauth_credential.read_bytes()) if oauth_credential.is_file() else None,
-    github_device=GITHUB_DEVICE,
+    github_device=GITHUB_DEVICE, prepared=bool(THREE_DB_DIR),
 )
 CATALOGUE_ROOT = globals().get("DATA_SNAPSHOT", ROOT)
 RELEASE_SHA = (CATALOGUE_ROOT / "revision").read_text() if CATALOGUE_ROOT != ROOT else None
 
 catalogue_openings = lambda: _storage.catalogue_openings(CATALOGUE_ROOT, RELEASE_SHA)
 OPENINGS = catalogue_openings()
-GOLDBACH_CATALOGUE = json.loads((CATALOGUE_ROOT / "gaps.json").read_text(encoding="utf-8"))
 PROBLEM_FILE = CATALOGUE_ROOT / "problems.json"
-PROBLEMS = json.loads(PROBLEM_FILE.read_text(encoding="utf-8")) if PROBLEM_FILE.exists() else {}
+if THREE_DB_DIR:
+    GOLDBACH_CATALOGUE = MERGED_CATALOGUES["goldbach"]
+    PROBLEMS = {slug: doc for slug, doc in MERGED_CATALOGUES.items() if slug != "goldbach"}
+else:
+    GOLDBACH_CATALOGUE = json.loads((CATALOGUE_ROOT / "gaps.json").read_text(encoding="utf-8"))
+    PROBLEMS = json.loads(PROBLEM_FILE.read_text(encoding="utf-8")) if PROBLEM_FILE.exists() else {}
 DEPENDENCY_OVERLAY = globals().get("DEPENDENCY_OVERLAY_OVERRIDE")
 if DEPENDENCY_OVERLAY is None:
     DEPENDENCY_OVERLAY = _dep_overlay.load_dependency_overlay(CATALOGUE_ROOT)
@@ -167,27 +177,37 @@ GOLDBACH_CATALOGUE, PROBLEMS = _dep_overlay.apply_dependency_overlay(
     GOLDBACH_CATALOGUE, PROBLEMS, DEPENDENCY_OVERLAY
 )
 GAPS = GOLDBACH_CATALOGUE["gaps"]
-DESK = Desk(DB, GAPS, SECRET, OPENINGS)
+
+
+def _make_desk(slug, gaps):
+    if THREE_DB_DIR:
+        return Desk.from_three_db(THREE_DB_DIR, gaps, SECRET, slug=slug, openings=OPENINGS, sync_catalogue=True)
+    path = DB if slug == "goldbach" else DB.with_name(slug + ".sqlite3")
+    return Desk(path, gaps, SECRET, OPENINGS, slug=slug)
+
+
+DESK = _make_desk("goldbach", GAPS)
 PUBLIC_SITE = os.getenv("PUBLIC_ORIGIN", "http://localhost").rstrip("/") + "/"
 problem_ids = {gap["id"] for gap in GAPS}
 for slug, problem in PROBLEMS.items():
     if slug in {"goldbach", DB.stem} or not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", slug):
         raise ValueError(f"Invalid problem slug: {slug}")
     for gap in problem["gaps"]:
-        if gap["id"] in problem_ids or not gap["id"].startswith(f"L-{slug}-"):
+        if gap["id"] in problem_ids or (not THREE_DB_DIR and not gap["id"].startswith(f"L-{slug}-")):
             raise ValueError(f"Invalid or duplicate task: {gap['id']}")
         problem_ids.add(gap["id"])
 DESKS = {
     "goldbach": DESK,
     **{
-        slug: Desk(DB.with_name(slug + ".sqlite3"), problem["gaps"], SECRET, OPENINGS, slug=slug)
+        slug: _make_desk(slug, problem["gaps"])
         for slug, problem in PROBLEMS.items()
     },
 }
 GAP_DESKS = {gap_id: slug for slug, desk in DESKS.items() for gap_id in desk.gaps}
 
 CONTROL_PLANE = _control_plane.init_control_plane(
-    DB.parent,
+    STATE_ROOT,
+    three_db_dir=THREE_DB_DIR,
     desks=DESKS,
     public_origin=PUBLIC_SITE.rstrip("/"),
     catalogue_docs={"goldbach": GOLDBACH_CATALOGUE, **PROBLEMS},
@@ -205,7 +225,10 @@ def gap_desk(gap):
 
 
 PRESENCE = SitePresence(DESKS.values())
-PAGE_VIEWS_DB, IP_KEY_PATH, IP_KEY, LINK_CLICKS_DB = _storage.init_telemetry_stores(DB)
+PAGE_VIEWS_DB, IP_KEY_PATH, IP_KEY, LINK_CLICKS_DB = _storage.init_telemetry_stores(
+    DB, activity=THREE_DB_DIR / "activity.sqlite3" if THREE_DB_DIR else None,
+    key_path=STATE_ROOT / "ip-count.key",
+)
 record_link_click = lambda key, target=None: _storage.record_link_click(LINK_CLICKS_DB, key, target)
 read_link_clicks = lambda: _storage.read_link_clicks(LINK_CLICKS_DB, TRACK_KEYS)
 read_presence_counts = lambda visitor=None: _storage.read_presence_counts(PRESENCE, PAGE_VIEWS_DB, visitor)
@@ -222,16 +245,22 @@ def refresh_presence_counts():
 
 
 _PRESENCE_THREAD = Thread(target=refresh_presence_counts, name="presence-counts", daemon=True)
-_PRESENCE_THREAD.start()
-_LOGO_THREAD = sponsors.logo_publication.start(ZHIHU.db, sponsors.render_public_logo, _PRESENCE_STOP)
-_DONATIONS_THREAD = donations.start(ZHIHU.db, _PRESENCE_STOP)
+_LOGO_THREAD = _DONATIONS_THREAD = None
 ANALYTICS = globals().get('SHARED_ANALYTICS')
 if ANALYTICS is None:
     _ANALYTICS_DSN = os.getenv('GOLDBACH_ANALYTICS_DSN')
     _ANALYTICS_ROUTE = globals().get('ANALYTICS_ROUTE')
     ANALYTICS = _analytics.Analytics(_ANALYTICS_DSN, os.getenv('WEB_ENV'), active=(
         _analytics.ActiveSocket(*_ANALYTICS_ROUTE) if _ANALYTICS_DSN and _ANALYTICS_ROUTE else None))
-    ANALYTICS.start()
+
+
+def start_background_threads():
+    global _LOGO_THREAD, _DONATIONS_THREAD
+    _PRESENCE_THREAD.start()
+    _LOGO_THREAD = sponsors.logo_publication.start(ZHIHU.db, sponsors.render_public_logo, _PRESENCE_STOP)
+    _DONATIONS_THREAD = donations.start(ZHIHU.db, _PRESENCE_STOP)
+    if not globals().get('SHARED_ANALYTICS'):
+        ANALYTICS.start()
 
 
 def stop_background_threads(timeout=2.0, *, close_analytics=True):
@@ -524,6 +553,10 @@ class Server(ThreadingHTTPServer):
         if isinstance(exc, (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError, TimeoutError)):
             return
         super().handle_error(request, client_address)
+
+
+if not THREE_DB_DIR:
+    start_background_threads()
 
 
 if __name__ == "__main__":

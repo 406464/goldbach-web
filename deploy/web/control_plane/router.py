@@ -384,13 +384,13 @@ class ControlPlane:
     def hydrate_dynamic_tasks(self) -> int:
         if self.app_view is None:
             return 0
-        return bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store)
+        count = bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store)
+        bridge.recover_bound_jobs(self.app_view, self.store)
+        return count
 
     def close(self) -> None:
-        try:
-            self.ci_v4_dispatcher.stop()
-        except Exception:
-            pass
+        # Drain any running dispatch before allowing maintenance to copy the database.
+        self.ci_v4_dispatcher.stop(timeout=None)
         self.store.close()
 
     @staticmethod
@@ -855,6 +855,8 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_event(body)
+                    if res.get("duplicate") or res.get("ignored"):
+                        bridge.recover_bound_jobs(self.app_view, self.store)
                     if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
                         if res.get("verdict") in ("accepted", "rejected", "error"):
                             self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
@@ -891,7 +893,8 @@ class ControlPlane:
                     res = self.store.apply_ci_v4_archived(body)
                     entries = res.get("entries") or []
                     if self.app_view is not None and entries and not res.get("duplicate"):
-                        bridge.sync_archived_to_desk(self.app_view, self.store, entries)
+                        if self.store.three_db_lifecycle is None:
+                            bridge.sync_archived_to_desk(self.app_view, self.store, entries)
                         queued_asms = bridge.enqueue_ready_legacy_assemblies(self.app_view, self.store)
                         if queued_asms:
                             self.ci_v4_dispatcher.wake()
@@ -1170,7 +1173,8 @@ class ControlPlane:
             desk_submission_id=desk_sub_id,
             compile_profile=str(ticket.get("compile_profile") or ""),
         )
-        if desk_obj is not None and desk_sub_id and has_desk_lease:
+        if (desk_obj is not None and desk_sub_id and has_desk_lease
+                and self.store.three_db_lifecycle is None):
             with desk_obj.transaction(write=True) as dconn:
                 dconn.execute(
                     "UPDATE goldbach_leases SET received_at = COALESCE(received_at, ?), "

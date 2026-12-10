@@ -1,6 +1,6 @@
 # Goldbach 三库离线迁移操作手册
 
-本工具把同一停写窗口的 21 个 SQLite 快照转换成一批经核对的本地文件。入口为 `ops/migrate_sqlite_3db.py`。它不启动服务、不改配置、不接 Redis，也不切换文件指针。**当前 dev 服务不能直接打开新库。** 接入前必须处理[独立的应用接入清单](sqlite-3db-integration.md)。
+本工具把同一停写窗口的 21 个 SQLite 快照转换成一批经核对的本地文件。入口为 `ops/migrate_sqlite_3db.py`。它不启动服务、不改配置、不接 Redis，也不切换文件指针。旧服务不能直接打开新库。部署后由维护入口另建工作副本并核准写入。原接入风险记录见[接入清单](sqlite-3db-integration.md)。
 
 迁移完成后按[本地复测手册](sqlite-3db-local.md)做独立逐值核查、业务对照、性能测试与工作副本初始化。关题和重开的操作约定见[跨库协议](sqlite-3db-lifecycle.md)。
 
@@ -55,6 +55,7 @@ python3 ops/migrate_sqlite_3db.py \
 | `fact-graph.sqlite` | 1 库 3 表，按字节复制，权限 0400 | 无 |
 
 - 源文件名以 `.sqlite3` 结尾，图谱除外。研究桌的 `verdicts` 对应 `goldbach`。其余为 `erdos`、`hash-collision-lab`、`joshi-abc`、`legendre`、`log-rank`、`neg-moments`、`no-three-in-line`、`odd-perfect`、`quadratic-primes`、`sieve-parity`、`square-packing`、`twin-primes`。必须与平台的 13 个 `desks.slug` 完全一致。
+- 对已知辅助库中附带的一整套 14 张空桌表，逐项核对结构、索引、数据与自增序列。另行审计 state 根目录的零字节 platform.sqlite3 和只有相同空表的 control_plane.sqlite3。它们不计入 21 个业务源。真正的平台库仍为 state/control-plane/platform.sqlite3。仅接受白名单中的完整空结构，不删除文件。有数据、旧序列、异常结构或这些兼容项带旁文件时中止。
 - 以平台的 SQLite 备份为核心起点，保留平台 `reductions`。桌内同名表写入 `desk_reductions`。租约 38 列有多种顺序，显式按字段名迁入。原 `rowid` 存为 `lease_seq`。保留 `device_starts.rowid`。每个桌内主键、唯一约束和奖励关联都包含桌号，奖池份额引用同桌奖池，两个奖励视图逐桌比对。每个业务写连接都须开启 `PRAGMA foreign_keys=ON`。
 - `goldbach_leases`、`reward_pools`、`point_adjustments`、`additional_proofs`、`dynamic_task_audit` 每桌分别记录高水位，取原自增序列与现存最大编号的较大值，空表无旧序列时取 0。用原生自增的全局表也核对序列。展示租约另取全部历史积分引用的最大租约号参与比较。积分不设指向当前展示租约的级联外键。
 - 已审核的源结构在 `ops/sqlite_3db/source_schemas.sql`，目标桌结构在 `ops/sqlite_3db/desks.sql`。兼容缺少 `consumed_recover_challenges` 的旧桌，该桌目标分区留空。有表时逐条复制。旧 `hash-collision-lab` 可缺非唯一索引 `accepted_lemma`，目标统一建索引。按桌验证历史表组合并保存清单。全新 dev 布局须全批均无历史表且已有找回表。尚未首次建 `verdicts` 的新桌、未知桌和预发专用表均拒绝，先核对版本再扩展白名单及测试。
@@ -65,7 +66,7 @@ python3 ops/migrate_sqlite_3db.py \
 退出码 0 才可进入人工复核。脚本在输出的同级私有临时目录构建、关闭并重新打开三库。验证通过后整目录排他重命名。批次目录权限 0700，图谱以外的文件 0600。报告含本地路径与摘要，也应按敏感数据保管。不要把数据库或报告提交到版本库。
 
 - 检查 `report.json` 的 `summary`、`inputs`、`source_sha256_before/after` 和 `converter_sha256`。每个源库列出原表清单、目标、桌号、序列和各表的行数、源与目标摘要。按字段区分 NULL、整数、浮点、文本及 BLOB，逐行做 SHA-256，再将行摘要排序后整体哈希，保留重复行。分页游标纳入比较。源、目标及拆回副本均须通过 `integrity_check` 和 `foreign_key_check`。
-- 20 个可写源逐一按原结构拆回临时库，核对数据、视图与续编高水位后丢弃临时副本。图谱保持原文件内容。**静态拆回不能用于切库后新写入的回退**，尚未提供在线消费者或增量反向脚本。迁移成品的待办与回执为空，关题协议只在另建的工作副本启用。
+- 20 个可写源逐一按原结构拆回临时库，核对数据、视图与续编高水位后丢弃临时副本。图谱保持原文件内容。**静态拆回不能用于切库后新写入的回退**，尚未提供增量反向脚本。迁移成品的待办与回执为空，关题协议只在另建的工作副本启用。
 - 非空 WAL、回滚日志、源文件变化、结构漂移、未知库、重复文件、断边、冲突、摘要不符或检查异常均中止。不要删日志强行重试。重新获取同一停写窗口的完整快照，调查差异后换新批次名。常规失败会清理本次临时目录。断电或强杀后可能留下隐藏的 `.3db-*`，禁止当成成品或自动接管。
 - 停写期间保留旧数据及原配置。尚无新写入时才可按原批次恢复旧环境。启动自动回填、回调、试写均算新写入。已写入或状态不明时继续停写并保全最新数据，核实回调位置，演练反向恢复，禁止用旧备份覆盖。
 

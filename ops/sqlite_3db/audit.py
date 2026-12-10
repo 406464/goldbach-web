@@ -65,8 +65,10 @@ def inspect_sources(paths):
     records = {}
     for name, path in paths.items():
         with reader(path) as db:
-            schema.validate(db, name)
-            info = dict(target=DESTINATIONS[name], desk=slug(name), tables=tables(db),
+            incidental = schema.validate(db, name)
+            business = [t for t in tables(db) if t not in incidental]
+            info = dict(target=DESTINATIONS[name], desk=slug(name), tables=business,
+                        verified_empty_desk_tables=incidental,
                         sequences=high_water(db, name), **check(db, name))
             if name == "platform":
                 slugs = [r[0] for r in db.execute("SELECT slug FROM desks")]
@@ -82,7 +84,7 @@ def inspect_sources(paths):
     return records
 
 
-def restore(source, name, target_path, split, water):
+def restore(source, name, target_path, split, info):
     """Reconstruct one frozen source in disposable storage. Never a live rollback."""
     for (sql,) in source.execute("""
         SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'
@@ -91,10 +93,11 @@ def restore(source, name, target_path, split, water):
         split.execute(sql)  # Single DDL statements already matched the reviewed catalog.
     split.execute("ATTACH DATABASE ? AS merged", (uri(target_path),))
     desk = slug(name)
+    water = info["sequences"]
     with split:
         split.execute("BEGIN")
         split.execute("PRAGMA defer_foreign_keys=ON")
-        for table in tables(source):
+        for table in info["tables"]:
             dest, old, new = mapping(source, name, table)
             split.execute(
                 f"INSERT INTO main.{quote(table)} ({fields(old)}) "
@@ -104,7 +107,8 @@ def restore(source, name, target_path, split, water):
             if table in tables(source) and table not in ("goldbach_leases", "reward_pools"):
                 set_sequence(split, table, item["last_id"])
     split.execute("DETACH DATABASE merged")
-    schema.validate(split, name)
+    require(schema.validate(split, name) == info["verified_empty_desk_tables"],
+            f"{name} 拆回附带研究桌表不一致")
     restored = high_water(split, name)
     for key, item in water.items():
         require(restored[key]["last_id"] == item["last_id"], f"{name}.{key} 拆回序列异常")
@@ -168,7 +172,7 @@ def verify(paths, directory, records):
                     with tempfile.TemporaryDirectory(dir=directory) as scratch, closing(
                             sqlite3.connect(Path(scratch) / "split.db", uri=True)) as split:
                         split.execute("PRAGMA foreign_keys=ON")
-                        info["split"] = restore(source, name, directory / file, split, info["sequences"])
+                        info["split"] = restore(source, name, directory / file, split, info)
                         verify_one(source, target, split, name, info)
                 for table in info["tables"]:
                     item = info["checks"][table]

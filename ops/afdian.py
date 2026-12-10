@@ -26,6 +26,8 @@ def main(argv=None):
     parser.add_argument("--db", default=None, help="path to contributor-links.sqlite3 (default: $STATE_DIRECTORY)")
     args = parser.parse_args(argv)
     path = database(args.db)
+    if any(Path(path).resolve().parent.glob("phase1-*-origin.json")):
+        parser.error("已绑定三库，请使用站内捐赠同步，禁止访问旧库")
     if args.action == "status":
         try:
             print(json.dumps(donations.sync_state(path), ensure_ascii=False, sort_keys=True))

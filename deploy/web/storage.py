@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sqlite3
+from .three_db_guard import connect_service
 
 try:
     import sponsors
@@ -109,17 +110,17 @@ def catalogue_openings(catalogue_root, release_sha):
     return openings
 
 
-def init_telemetry_stores(db_path):
+def init_telemetry_stores(db_path, *, activity=None, key_path=None):
     """Initialize page-view, unique-visitor HMAC key, daily-bucketed telemetry, and link-click SQLite stores."""
-    page_views_db = db_path.with_name("page-views.sqlite3")
-    ip_key_path = db_path.with_name("ip-count.key")
-    if not ip_key_path.exists():
+    page_views_db = activity or db_path.with_name("page-views.sqlite3")
+    ip_key_path = key_path or db_path.with_name("ip-count.key")
+    if activity is None and not ip_key_path.exists():
         with os.fdopen(os.open(ip_key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as key_file:
             key_file.write(os.urandom(32))
     ip_key = ip_key_path.read_bytes()
     if len(ip_key) != 32:
         raise ValueError("Invalid IP statistics key")
-    with closing(sqlite3.connect(page_views_db, timeout=10)) as conn, conn:
+    with closing(connect_service(page_views_db, timeout=10)) as conn, conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("CREATE TABLE IF NOT EXISTS visitor_ips (digest BLOB PRIMARY KEY) WITHOUT ROWID")
@@ -130,8 +131,8 @@ def init_telemetry_stores(db_path):
             "CREATE TABLE IF NOT EXISTS visitor_ips_daily (day TEXT NOT NULL, digest BLOB NOT NULL, PRIMARY KEY (day, digest)) WITHOUT ROWID"
         )
 
-    link_clicks_db = db_path.with_name("link-clicks.sqlite3")
-    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn, conn:
+    link_clicks_db = activity or db_path.with_name("link-clicks.sqlite3")
+    with closing(connect_service(link_clicks_db, timeout=10)) as conn, conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("CREATE TABLE IF NOT EXISTS link_clicks (key TEXT PRIMARY KEY, total INTEGER NOT NULL DEFAULT 0)")
@@ -151,7 +152,7 @@ def record_page_view(page_views_db, ip_key, ip_obj, now=None):
     day = utc_day(now)
     mapped = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
     digest = None if (mapped is None or mapped.is_loopback) else hmac.digest(ip_key, mapped.packed, "sha256")
-    with closing(sqlite3.connect(page_views_db, timeout=10)) as conn, conn:
+    with closing(connect_service(page_views_db, timeout=10)) as conn, conn:
         conn.execute("UPDATE page_views SET total = total + 1 WHERE source = 'live'")
         conn.execute(
             "INSERT INTO page_views_daily (day, total) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET total = total + 1",
@@ -164,7 +165,7 @@ def record_page_view(page_views_db, ip_key, ip_obj, now=None):
 
 def record_link_click(link_clicks_db, key, target=None, now=None):
     day = utc_day(now)
-    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn, conn:
+    with closing(connect_service(link_clicks_db, timeout=10)) as conn, conn:
         conn.execute(
             "INSERT INTO link_clicks (key, total) VALUES (?, 1) ON CONFLICT(key) DO UPDATE SET total = total + 1",
             (key,),
@@ -189,7 +190,7 @@ def record_link_click(link_clicks_db, key, target=None, now=None):
 
 def read_link_click_targets(link_clicks_db, key, limit=100):
     """Per-destination totals for one tracked key, most clicked first."""
-    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn:
+    with closing(connect_service(link_clicks_db, timeout=10)) as conn:
         return [
             {"target": target, "total": total}
             for target, total in conn.execute(
@@ -204,7 +205,7 @@ def read_daily_link_targets(link_clicks_db, key, days=7, now=None):
     now_ts = datetime.now(timezone.utc).timestamp() if now is None else float(now)
     cutoff_day = utc_day(now_ts - (limit - 1) * 86400)
     daily = {}
-    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn:
+    with closing(connect_service(link_clicks_db, timeout=10)) as conn:
         for day, target, total in conn.execute(
             "SELECT day, target, total FROM link_click_targets_daily WHERE key = ? AND day >= ? ORDER BY day DESC, total DESC",
             (key, cutoff_day),
@@ -215,7 +216,7 @@ def read_daily_link_targets(link_clicks_db, key, days=7, now=None):
 
 def read_link_clicks(link_clicks_db, track_keys=TRACK_KEYS):
     clicks = dict.fromkeys(track_keys, 0)
-    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn:
+    with closing(connect_service(link_clicks_db, timeout=10)) as conn:
         for key, total in conn.execute("SELECT key, total FROM link_clicks"):
             if key in clicks:
                 clicks[key] = total
@@ -228,7 +229,7 @@ def read_daily_telemetry(page_views_db, link_clicks_db, days=7, track_keys=TRACK
     cutoff_day = utc_day(now_ts - (limit - 1) * 86400)
     daily_pv = {}
     daily_uv = {}
-    with closing(sqlite3.connect(page_views_db, timeout=10)) as conn:
+    with closing(connect_service(page_views_db, timeout=10)) as conn:
         for day, total in conn.execute(
             "SELECT day, total FROM page_views_daily WHERE day >= ? ORDER BY day DESC LIMIT ?",
             (cutoff_day, limit),
@@ -241,7 +242,7 @@ def read_daily_telemetry(page_views_db, link_clicks_db, days=7, track_keys=TRACK
             daily_uv[day] = total
     daily_clicks = {}
     allowed = set(track_keys)
-    with closing(sqlite3.connect(link_clicks_db, timeout=10)) as conn:
+    with closing(connect_service(link_clicks_db, timeout=10)) as conn:
         for day, key, total in conn.execute(
             "SELECT day, key, total FROM link_clicks_daily WHERE day >= ? ORDER BY day DESC, key",
             (cutoff_day,),
@@ -263,7 +264,7 @@ def read_daily_telemetry(page_views_db, link_clicks_db, days=7, track_keys=TRACK
 def read_presence_counts(presence, page_views_db, visitor=None):
     counts = presence.snapshot(visitor)
     try:
-        with closing(sqlite3.connect(page_views_db, timeout=10)) as conn:
+        with closing(connect_service(page_views_db, timeout=10)) as conn:
             counts["page_views"] = conn.execute("SELECT sum(total) FROM page_views").fetchone()[0]
             counts["unique_ips"] = conn.execute("SELECT count(*) FROM visitor_ips").fetchone()[0]
     except sqlite3.Error:

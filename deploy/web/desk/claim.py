@@ -333,8 +333,6 @@ class ClaimMixin:
             bound = conn.open_tasks(requested_gap) if getattr(conn, "desk_slug", None) else None
 
             def unavailable(gap_id):
-                if bound is not None and bound.get(gap_id) != reductions.digest(gaps[gap_id]["statement"]):
-                    return "task_closed"
                 if gap_id in inactive:
                     return "cut_inactive"
                 if gap_id in superseded:
@@ -345,6 +343,8 @@ class ClaimMixin:
                     return "refutation_" + refutation["status"]
                 if gap.get("claims_closed"):
                     return "claims_closed"
+                if bound is not None and bound.get(gap_id) != reductions.digest(gap["statement"]):
+                    return "task_closed"
                 if kind == "cut":
                     return reductions.cut_reason(gap, live.get(gap_id, 0), cut_depths.get(gap_id, 0))
                 return None

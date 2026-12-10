@@ -6,6 +6,7 @@ import hmac
 import json
 import re
 import sqlite3
+from .three_db_guard import connect_service
 import time
 from urllib.parse import urlsplit
 
@@ -429,7 +430,7 @@ class PostRoutesMixin:
             self.connection.settimeout(8)
             payload = json.loads(self.rfile.read(size))
             order = donations.verify_webhook(payload)
-            with closing(sqlite3.connect(app.ZHIHU.db, timeout=30)) as db, db:
+            with closing(connect_service(app.ZHIHU.db, timeout=30)) as db, db:
                 donations.store_orders(db, [order], source="webhook", confirmed=0)
         except (ValueError, OSError) as exc:
             reason = str(exc)

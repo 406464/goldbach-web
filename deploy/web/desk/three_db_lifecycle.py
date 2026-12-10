@@ -1,5 +1,5 @@
-"""Explicit local three-DB working copies only. No implicit creation or service startup."""
-from contextlib import closing, contextmanager
+"""Verified three-DB workspaces only. No implicit creation or service startup."""
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -104,10 +104,18 @@ def _install_cut_bindings(db):
         closed_reason TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
         task_rev INTEGER NOT NULL DEFAULT 1, closing_event TEXT, PRIMARY KEY(desk,id))""")
     db.execute("""CREATE VIEW lifecycle_tasks AS
-        SELECT desk,id,statement_sha256,status,task_rev,closing_event,'platform' AS source FROM tasks
+        SELECT t.desk,t.id,t.statement_sha256,
+               CASE WHEN (d.visibility!='public' OR t.visibility!='public') AND t.closing_event IS NULL
+                    THEN 'closed' ELSE t.status END AS status,
+               t.task_rev,t.closing_event,'platform' AS source
+        FROM tasks t JOIN desks d ON d.slug=t.desk
         UNION ALL
-        SELECT desk,id,statement_sha256,status,task_rev,closing_event,'cut'
-        FROM lifecycle_cut_tasks c WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=c.id)""")
+        SELECT c.desk,c.id,c.statement_sha256,
+               CASE WHEN d.visibility!='public' AND c.closing_event IS NULL
+                    THEN 'closed' ELSE c.status END,
+               c.task_rev,c.closing_event,'cut'
+        FROM lifecycle_cut_tasks c JOIN desks d ON d.slug=c.desk
+        WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=c.id)""")
     candidates = db.execute("""SELECT c.desk,c.id,c.descriptor FROM cut_tasks c
         JOIN goldbach_task_openings o ON o.desk=c.desk AND o.gap=c.id
         WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=c.id)
@@ -319,14 +327,24 @@ class Lifecycle:
 
     @staticmethod
     def _task(db, desk, gap):
-        row = db.execute("""SELECT desk,id AS gap,statement_sha256,task_rev,status,source
-            FROM lifecycle_tasks WHERE desk=? AND id=? AND statement_sha256<>''""", (desk, gap)).fetchone()
+        row = db.execute("""SELECT desk,id AS gap,statement_sha256,task_rev,status,source,
+                EXISTS(SELECT 1 FROM cut_tasks c WHERE c.desk=t.desk AND c.id=t.id) AS is_cut
+            FROM lifecycle_tasks t WHERE desk=? AND id=? AND statement_sha256<>''""", (desk, gap)).fetchone()
         _require(row, "未知任务或无可靠的原桌绑定")
         return dict(row)
 
     def ticket(self, desk, gap):
         with self._db(self.core_path) as db:
             return self._task(db, desk, gap)
+
+    @staticmethod
+    def _ensure_cut_fence(db, desk, gap, sha):
+        # New cut premises are committed with their parent in the core. The
+        # first display or close materializes revision 1 in its own transaction.
+        # A delayed first display can never replace a later close/reopen fence.
+        db.execute("""INSERT INTO task_fences(desk,gap,task_rev,statement_sha256,status)
+                      VALUES(?,?,1,?,'open') ON CONFLICT(desk,gap) DO NOTHING""",
+                   (desk, gap, sha))
 
     def _begin(self, desk, gap, event_id, expected_rev, action, reason, now):
         _require(isinstance(event_id, str) and event_id.strip() and positive_id(expected_rev, 2**63-2)
@@ -349,7 +367,8 @@ class Lifecycle:
                 WHERE desk=? AND id=? AND task_rev=? AND status=? AND closing_event IS NULL""",
                 (intermediate, event_id, ts, desk, gap, expected_rev, initial))
             _require(changed.rowcount == 1, "任务已有进行中的操作")
-            payload = _json(dict(request=request, statement_sha256=task["statement_sha256"], source=task["source"]))
+            payload = _json(dict(request=request, statement_sha256=task["statement_sha256"],
+                                 source=task["source"], is_cut=task["is_cut"]))
             db.execute("INSERT INTO core_outbox(event_id,kind,payload_json,created_at) VALUES(?,?,?,?)",
                        (event_id, KIND, payload, ts))
         return dict(event_id=event_id, task_rev=expected_rev+1, status=intermediate)
@@ -390,6 +409,8 @@ class Lifecycle:
                          (event_id,version+1,final), "回执版本不符")
             else:
                 _require(event["processed_at"] is None, "已完成事件缺少回执")
+                if payload.get("is_cut", payload["source"] == "cut") and version == 1 and initial == "open":
+                    self._ensure_cut_fence(db, desk, gap, sha)
                 changed = db.execute("""UPDATE task_fences SET task_rev=task_rev+1,status=?
                     WHERE desk=? AND gap=? AND task_rev=? AND status=? AND statement_sha256=?""",
                     (final,desk,gap,version,initial,sha))
@@ -454,17 +475,32 @@ class Lifecycle:
             return {(g,s): n for g,s,n in db.execute(sql + " GROUP BY l.gap,l.statement_sha256",args)}
 
     @staticmethod
-    def _display_info(db, task, now):
-        """Desk-scoped equivalent of the checks available in the migrated SQLite snapshot."""
+    def _display_info(db, task, now, catalogue):
+        """Check the served catalogue as well as the authoritative core snapshot."""
         desk, gap = task["desk"], task["gap"]
         if not db.execute("SELECT 1 FROM goldbach_task_openings WHERE desk=? AND gap=?", (desk,gap)).fetchone():
-            return None
+            return dict(closed=True, gap_status="removed")
         if task["status"] != "open":
-            return None
+            return dict(closed=True, gap_status=task["status"])
+        if catalogue is not None:
+            item = catalogue.get(gap)
+            if item is None:
+                row = db.execute("SELECT descriptor FROM cut_tasks WHERE desk=? AND id=?", (desk,gap)).fetchone()
+                if not row:
+                    return dict(closed=True, gap_status="removed")
+                if __package__.startswith("deploy."):
+                    from ... import reductions
+                else:
+                    import reductions
+                item = reductions.cut_descriptor(row[0])
+            if _hash(item["statement"]) != task["statement_sha256"]:
+                return dict(closed=True, gap_status="statement_changed")
+            if item.get("claims_closed") or item.get("refutation"):
+                return dict(closed=True, gap_status="refuted" if item.get("refutation") else "claims_closed")
         if db.execute("""SELECT 1 FROM cut_tasks WHERE desk=? AND id=? AND NOT EXISTS (
                 SELECT 1 FROM cut_premises p JOIN desk_reductions r USING(desk,run)
                 WHERE p.desk=? AND p.child=? AND r.state='live')""", (desk,gap,desk,gap)).fetchone():
-            return None
+            return dict(closed=True, gap_status="cut_inactive")
         alias = db.execute("SELECT target FROM goldbach_resolution_targets WHERE desk=? AND gap=?",
                            (desk,gap)).fetchone()
         target = alias[0] if alias else gap
@@ -472,7 +508,7 @@ class Lifecycle:
         if alias:
             binding = db.execute("SELECT statement_sha256 FROM lifecycle_tasks WHERE desk=? AND id=?", (desk,target)).fetchone()
             if not binding:
-                return None
+                return dict(closed=True, gap_status="removed")
             target_sha = binding[0]
         pool = db.execute("SELECT closes_at FROM reward_pools WHERE desk=? AND target=? AND version=?",
                           (desk,target,target_sha)).fetchone()
@@ -481,14 +517,17 @@ class Lifecycle:
             keys = [target] + [r[0] for r in db.execute(
                 "SELECT gap FROM goldbach_resolution_targets WHERE desk=? AND target=?", (desk,target))]
             params = ",".join("?" for _ in keys)
-            for sql in (f"SELECT 1 FROM assembled_proofs WHERE desk=? AND gap IN ({params})",
-                        f"""SELECT 1 FROM goldbach_leases WHERE desk=? AND gap IN ({params})
-                            AND kind='refute' AND verdict='ACCEPTED'""",
-                        f"""SELECT 1 FROM verdicts WHERE desk=? AND json_extract(CAST(body AS TEXT),'$.lemma_id')
-                            IN ({params}) AND json_extract(CAST(body AS TEXT),'$.verdict')='ACCEPTED'
-                            AND coalesce(json_extract(CAST(body AS TEXT),'$.kind'),'prove')='prove'"""):
+            checks = (
+                ("proved", f"SELECT 1 FROM assembled_proofs WHERE desk=? AND gap IN ({params})"),
+                ("refuted", f"""SELECT 1 FROM goldbach_leases WHERE desk=? AND gap IN ({params})
+                                AND kind='refute' AND verdict='ACCEPTED'"""),
+                ("proved", f"""SELECT 1 FROM verdicts WHERE desk=? AND json_extract(CAST(body AS TEXT),'$.lemma_id')
+                               IN ({params}) AND json_extract(CAST(body AS TEXT),'$.verdict')='ACCEPTED'
+                               AND coalesce(json_extract(CAST(body AS TEXT),'$.kind'),'prove')='prove'"""),
+            )
+            for status, sql in checks:
                 if db.execute(sql + " LIMIT 1", (desk,*keys)).fetchone():
-                    return None
+                    return dict(closed=True, gap_status=status)
         active, pending = db.execute("""SELECT count(*)-count(submitted_at),count(submitted_at)
             FROM goldbach_leases WHERE desk=? AND gap=? AND (expires_at>? OR
             (reward_pool_id IS NOT NULL AND received_at IS NOT NULL)) AND released_at IS NULL
@@ -496,12 +535,13 @@ class Lifecycle:
         return dict(active_claims=active, pending_verifications=pending, reward_closes_at=cutoff,
                     gap_status="open" if cutoff is None else "reward_window_open")
 
-    def display(self, action, *, uid, handle, desk, gap=None, lease_id=None, now=None, ticket=None):
+    def display(self, action, *, uid, handle, desk, gap=None, lease_id=None, now=None, ticket=None,
+                catalogue=None):
         """Internal authenticated entry. An optional expected ticket is never trusted as current state."""
         with self._slots:
-            return self._display(action, uid, handle, desk, gap, lease_id, now, ticket)
+            return self._display(action, uid, handle, desk, gap, lease_id, now, ticket, catalogue)
 
-    def _display(self, action, uid, handle, desk, gap, lease_id, now, ticket):
+    def _display(self, action, uid, handle, desk, gap, lease_id, now, ticket, catalogue):
         handle = canonical_handle(handle)
         if not positive_id(uid) or not handle:
             return error(400, "invalid_identity")
@@ -520,6 +560,21 @@ class Lifecycle:
             gap = lease["gap"]
         if not isinstance(gap, str) or not gap:
             return error(400, "invalid_gap")
+
+        def closed(status, activity=None):
+            result = dict(error="task_closed", task_closed=True, gap=gap, gap_status=status)
+            if action == "renew" and catalogue is not None:
+                # The public Desk contract releases the reporting slot. Match the
+                # exact lease observed before waiting, including its generation.
+                writer = nullcontext(activity) if activity is not None else self._db(self.activity_path, "display")
+                with writer as conn:
+                    deleted = conn.execute("""DELETE FROM task_display_leases
+                        WHERE lease_id=? AND github_uid=? AND desk=? AND gap=?
+                          AND task_rev=? AND statement_sha256=?""",
+                        (lease_id, uid, desk, gap, lease["task_rev"], lease["statement_sha256"]))
+                    result["lease_released"] = deleted.rowcount == 1
+            return 409, result
+
         with self._db(self.core_path) as db:
             ts = _now(now)
             if db.execute("""SELECT 1 FROM actor_bans WHERE
@@ -532,20 +587,22 @@ class Lifecycle:
                 return error(404, "unknown_gap")
             if ticket is not None and task != ticket:
                 return error(409, "stale_task_version")
-            info = self._display_info(db,task,ts)
+            info = self._display_info(db,task,ts,catalogue)
         sha, rev = task["statement_sha256"], task["task_rev"]
-        if info is None:
-            return 409, dict(error="task_closed", task_closed=True, gap=gap, gap_status=task["status"])
+        if info.get("closed"):
+            return closed(info["gap_status"])
         self._checkpoint("display.after_read")
         with self._db(self.activity_path, "display") as db:
             # Read time again after acquiring the write lock. A delayed renewal must
             # respect BOTH the activity fence and the lease/reward deadlines.
             ts = _now(now)
+            if task["is_cut"] and rev == 1 and action != "renew":
+                self._ensure_cut_fence(db, desk, gap, sha)
             if not db.execute("""SELECT 1 FROM task_fences WHERE desk=? AND gap=? AND task_rev=?
                     AND statement_sha256=? AND status='open'""", (desk,gap,rev,sha)).fetchone():
                 return error(409, "stale_task_version")
             if info["reward_closes_at"] is not None and ts >= info["reward_closes_at"]:
-                return 409, dict(error="task_closed", task_closed=True, gap=gap, gap_status="reward_window_closed")
+                return closed("reward_window_closed", db)
             returning = " RETURNING lease_id,gap,statement_sha256,created_at,renewed_at,expires_at,credited_hours"
             deadline = ts + WORKBENCH_WINDOW
             if action == "renew":
@@ -561,8 +618,7 @@ class Lifecycle:
                         AND task_rev IS NOT NULL AND expires_at>?""", (lease_id,uid,ts))
                     if not changed.rowcount:
                         return error(409, "stale_display_lease")
-                db.execute("DELETE FROM task_display_leases WHERE github_uid=? AND expires_at<=? "
-                           "AND task_rev IS NOT NULL", (uid,ts))
+                db.execute("DELETE FROM task_display_leases WHERE expires_at<=? AND task_rev IS NOT NULL", (ts,))
                 row = db.execute("""INSERT INTO task_display_leases(github_uid,desk,gap,statement_sha256,
                     created_at,renewed_at,expires_at,handle,task_rev) VALUES(?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(github_uid) DO UPDATE SET handle=excluded.handle,

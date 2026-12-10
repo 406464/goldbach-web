@@ -4,11 +4,12 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
-from .schema import SOURCES
+from . import schema
 
 
 def digest(path):
@@ -19,19 +20,47 @@ def digest(path):
     return h.hexdigest()
 
 
+def require_no_sidecars(path):
+    if any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError(f"{path.name} 兼容空表或占位文件存在旁文件")
+
+
+def empty_placeholders(state, platform):
+    """Accept only the two known inactive root files beside the actual platform DB."""
+    found = {}
+    for name in ("platform.sqlite3", "control_plane.sqlite3"):
+        path = state / name
+        if path == platform:
+            continue
+        require_no_sidecars(path)
+        if not os.path.lexists(path):
+            continue
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError(f"{name} 占位文件不是独立普通文件")
+        if name == "platform.sqlite3":
+            if path.stat().st_size:
+                raise ValueError("state/platform.sqlite3 占位文件非空")
+        else:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                schema.validate_empty_control_plane(db)
+        found["state/" + name] = path
+    return found
+
+
 def inputs(state, platform, graph):
-    paths = {name: state / (name + ".sqlite3") for name in SOURCES}
+    paths = {name: state / (name + ".sqlite3") for name in schema.SOURCES}
     paths.update(platform=platform, **{"fact-graph": graph})
+    audited = {**paths, **empty_placeholders(state, platform)}
     # Known snapshot layout only. Archives in other subdirectories are never imported.
     for directory in {state, state / "control-plane", platform.parent}:
         if not directory.exists():
             continue
         for path in directory.iterdir():
-            if path.suffix.lower() in {".sqlite", ".sqlite3", ".db"} and path not in paths.values():
+            if path.suffix.lower() in {".sqlite", ".sqlite3", ".db"} and path not in audited.values():
                 raise ValueError(f"未知源库 {path}")
     seen = set()
     hashes = {}
-    for name, path in paths.items():
+    for name, path in audited.items():
         if not path.is_file() or path.is_symlink():
             raise ValueError(f"缺少源库或文件为符号链接 {path}")
         stat = path.stat()
@@ -50,6 +79,11 @@ def inputs(state, platform, graph):
                 if not sidecar.is_file() or (suffix != "-shm" and sidecar.stat().st_size):
                     raise ValueError(f"存在未合并日志 {sidecar}，请停写后用 SQLite backup 重新取快照")
                 hashes[name + suffix] = digest(sidecar)
+        # Comparison and benchmark entry points also use this inventory independently.
+        if name in schema.SHARED_STORES:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                if schema.validate(db, name):
+                    require_no_sidecars(path)
     return paths, hashes
 
 

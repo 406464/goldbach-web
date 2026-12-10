@@ -41,7 +41,7 @@ from web.registry import build_registry_payload, render_cli_bytes
 POOL = Path(os.environ["DATA_ROOT"])
 STATE = Path(os.environ["RELEASE_ROOT"])
 STAGING = os.environ["WEB_ENV"] == "staging"
-guard = threading.Lock()
+guard = threading.RLock()
 generation = None
 handler = None
 current_app = None
@@ -52,10 +52,11 @@ def _build_access_logger():
     return get_jsonl_logger("web.access", "access.jsonl")
 
 
-# The deployed phase-one entry never imports server.py or opens the legacy stores.
+# The maintenance and read-only paths never start the full application.
 ACCESS_LOGGER = None
 phase1 = Gate(Path(os.environ["STATE_DIRECTORY"]), os.environ["WEB_ENV"], os.environ["SITE_SHA"],
-              os.environ["PUBLIC_ORIGIN"], Path(os.environ["CREDENTIALS_DIRECTORY"]), lambda: _active_slot())
+              os.environ["PUBLIC_ORIGIN"], Path(os.environ["CREDENTIALS_DIRECTORY"]), lambda: _active_slot(),
+              writer_factory=lambda root: _start_writer(root))
 
 
 def _active_slot():
@@ -141,24 +142,54 @@ def request_handler():
 
 def legacy_request_handler():
     """Retain the old stack for isolated compatibility tests, never as a fallback."""
+    return _load_site((POOL / "current").resolve(strict=True), None)
+
+
+def _start_writer(root):
+    def stop():
+        global current_app, handler, generation
+        with guard:
+            app = current_app
+            current_app = handler = generation = None
+        if app is not None:
+            app.stop_background_threads(timeout=None)
+
+    site = _load_site(root / "catalogue", root / "work")
+    return site, stop
+
+
+def _load_site(snapshot, work):
     global generation, handler, current_app, ACCESS_LOGGER
     if ACCESS_LOGGER is None:
         ACCESS_LOGGER = _build_access_logger()
     with guard:
-        snapshot=(POOL/"current").resolve(strict=True)
-        if generation==snapshot: return handler
+        if generation == (snapshot, work):
+            return handler
         old_app = current_app
         verified_imports_path=snapshot/"verified-imports.json"
         verified_imports_raw=verified_imports_path.read_bytes() if verified_imports_path.exists() else None
         verified_imports_map=json.loads(verified_imports_raw) if verified_imports_raw else {}
         verified_imports_gz=gzip.compress(verified_imports_raw,compresslevel=6,mtime=0) if verified_imports_raw is not None else None
         catalogue_rev=(snapshot/"revision").read_text(encoding="ascii").strip() if (snapshot/"revision").exists() else snapshot.name
-        runtime_overlay, overlay_from_fallback = _resolve_runtime_overlay(snapshot, catalogue_rev)
+        if work is None:
+            runtime_overlay, overlay_from_fallback = _resolve_runtime_overlay(snapshot, catalogue_rev)
+        else:
+            # Use the approved graph and overlay, never a different moving Git head.
+            from web.desk.three_db_lifecycle import Lifecycle
+            from web.control_plane.three_db import callback_reader
+            from serve_sqlite_3db import catalogue
+            runtime_overlay, overlay_from_fallback = None, False
+            Lifecycle(work).recover()
+            with callback_reader(work) as reader:
+                documents = catalogue(reader._conn, snapshot)
         spec=importlib.util.spec_from_file_location("goldbach_site",WEB/"server.py")
         app=importlib.util.module_from_spec(spec)
         app.ANALYTICS_ROUTE=analytics_route
         if analytics_route is not None and old_app is not None:
             app.SHARED_ANALYTICS=getattr(old_app, 'ANALYTICS', None)
+        if work is not None:
+            app.THREE_DB_DIR = work
+            app.MERGED_CATALOGUES = documents
         app.DATA_SNAPSHOT=snapshot
         app.VERIFIED_IMPORTS_MAP=verified_imports_map
         if overlay_from_fallback and runtime_overlay is not None:
@@ -172,9 +203,9 @@ def legacy_request_handler():
                 proof_base_rev=hashlib.sha256(verified_imports_raw).hexdigest()[:16]
             else:
                 proof_base_rev=None
-            graph_db_path=snapshot/"fact-graph.sqlite"
+            graph_db_path = (work or snapshot) / "fact-graph.sqlite"
             need_cached_graph = (not graph_db_path.is_file()) or (overlay_from_fallback and runtime_overlay is not None)
-            if need_cached_graph and os.getenv("STATE_DIRECTORY"):
+            if work is None and need_cached_graph and os.getenv("STATE_DIRECTORY"):
                 cache_dir=Path(os.environ["STATE_DIRECTORY"])/"graph-cache"
                 try:
                     cache_dir.mkdir(parents=True,exist_ok=True)
@@ -196,8 +227,15 @@ def legacy_request_handler():
                 snapshot_dir=snapshot,
                 verified_imports=verified_imports_map,
             )).encode("utf-8")
+            if work is not None:
+                app.start_background_threads()
         except Exception:
-            if hasattr(app, "stop_background_threads"):
+            if work is not None and hasattr(app, "CONTROL_PLANE"):
+                if hasattr(app, "stop_background_threads"):
+                    app.stop_background_threads(timeout=None)
+                else:
+                    app.CONTROL_PLANE.close()
+            elif hasattr(app, "stop_background_threads"):
                 if getattr(app, 'SHARED_ANALYTICS', None) is None:
                     app.stop_background_threads()
                 else:
@@ -342,6 +380,8 @@ def legacy_request_handler():
                         "catalogue_revision":catalogue_rev,
                         "proof_base_revision":proof_base_rev,
                     }
+                    if work is not None:
+                        payload.update(maintenance=False, writes_enabled=True, mode="three-db-readwrite")
                     slot=_active_slot()
                     if slot:
                         payload["active_slot"]=slot
@@ -401,7 +441,7 @@ def legacy_request_handler():
                         compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
                         body=gzip.compress(raw,compresslevel=6,mtime=0) if compress else raw
                     else:
-                        raw=verified_imports_raw if verified_imports_raw is not None else (snapshot/"verified-imports.json").read_bytes()
+                        raw = verified_imports_raw if verified_imports_raw is not None else b"{}"
                         compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
                         body=(verified_imports_gz if verified_imports_gz is not None else gzip.compress(raw,compresslevel=6,mtime=0)) if compress else raw
                     return self.public_conditional(body,encoding="gzip" if compress else None,cache="public, max-age=60",vary=True)
@@ -420,7 +460,9 @@ def legacy_request_handler():
                         return self.reply(400,b'{"error":"Invalid or unavailable revision or path"}')
                 return super().do_GET()
             do_HEAD=do_GET
-        handler=Site;generation=snapshot;current_app=app
+        handler = Site
+        generation = (snapshot, work)
+        current_app = app
         if old_app is not None and hasattr(old_app, "stop_background_threads"):
             try:
                 if analytics_route is None:

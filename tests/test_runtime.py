@@ -363,7 +363,7 @@ from unittest.mock import patch
 sys.path[:0] = ['ops', 'deploy']
 from types import SimpleNamespace
 runtime = sys.modules['runtime'] = SimpleNamespace(
-    request_handler=None, analytics_route=None, current_app=None,
+    request_handler=None, analytics_route=None, current_app=None, phase1=SimpleNamespace(),
 )
 from compose import socket_server
 from web.analytics import ActiveSocket
@@ -388,6 +388,9 @@ with tempfile.TemporaryDirectory() as folder:
             def inspect():
                 route = runtime.analytics_route
                 assert bool(route) == expected, (env, bool(route))
+                if env in ('staging', 'production'):
+                    assert callable(runtime.phase1.is_active)
+                    assert not runtime.phase1.is_active()  # Private candidate, no active route.
                 if route:
                     path, fd = route
                     assert path == '/routing/active.sock'
@@ -452,6 +455,9 @@ from threading import Thread
 import unittest
 
 sys.path.insert(0, 'ops')
+# Analytics probes exercise the legacy application inside this disposable fixture.
+import runtime
+runtime.request_handler = runtime.legacy_request_handler
 from compose.socket_server import Gateway, connect_to
 from frontend_probe import check_candidate
 from runtime import request_handler

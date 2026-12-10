@@ -111,17 +111,19 @@ class DisplayMixin:
             "reward_closes_at": cutoff,
         }
 
-    def display_lease(self, action, body, auth, now):
+    def display_lease(self, action, body, auth, now, *, realtime=False):
         identity = verify_contributor_pass(self.secret, auth, now)
         if not identity:
             return error(401, "contributor_auth_required")
         uid, handle = identity
         lifecycle = getattr(self, "three_db_lifecycle", None)
         if lifecycle is not None:
-            # Authentication stays here. The opt-in backend checks moderation and
-            # task state in the paired core, never via the old per-desk files.
+            # HTTP requests must re-read the clock after waiting for the activity
+            # writer. Tests and offline replays can still provide a fixed time.
             status, result = lifecycle.display(action, uid=uid, handle=handle, desk=self.slug,
-                                               gap=body.get("gap"), lease_id=body.get("lease_id"), now=now)
+                                               gap=body.get("gap"), lease_id=body.get("lease_id"),
+                                               now=None if realtime else now,
+                                               catalogue=getattr(self, "gaps", None))
             if status == 200:
                 result["pending_verifications"] += self._external_pending_for(result["gap"])
             return status, result

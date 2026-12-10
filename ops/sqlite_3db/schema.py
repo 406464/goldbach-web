@@ -20,6 +20,8 @@ SOURCES = DESKS + (
 
 
 CLICK_TARGETS = frozenset({"link_click_targets", "link_click_targets_daily"})
+SHARED_STORES = frozenset({"actor-moderation", "github-device", "contributor-links",
+                           "task-display", "page-views", "link-clicks"})
 
 
 def has_click_targets(tables):
@@ -120,6 +122,34 @@ def _expected(sections):
         return _catalog(db)
 
 
+@lru_cache(maxsize=1)
+def _empty_desk_catalog():
+    # The auxiliary files found on 2026-12-10 contain the entire desk schema
+    # except verdicts and its indexes. Match declarations, not just table names.
+    return {key: entry for key, entry in _expected(("desk", "recovery")).items()
+            if entry[0] != "verdicts"}
+
+
+def _check_empty_desk(conn, name, business):
+    extra = sorted(t for kind, t in _empty_desk_catalog() if kind == "table" and t != "sqlite_sequence")
+    for table in extra:
+        if conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
+            raise ValueError(f"{name}.{table} 附带研究桌表非空，无法确定归属")
+    for table, in conn.execute("SELECT name FROM sqlite_sequence"):
+        if ("table", table) not in business:
+            raise ValueError(f"{name} 附带研究桌表或未知表含序列记录")
+    return extra
+
+
+def validate_empty_control_plane(conn):
+    if _catalog(conn) != _empty_desk_catalog():
+        raise ValueError("control_plane.sqlite3 占位库结构不符")
+    _check_empty_desk(conn, "control_plane.sqlite3", {})
+    if (conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+            or conn.execute("PRAGMA foreign_key_check").fetchone()):
+        raise ValueError("control_plane.sqlite3 占位库完整性异常")
+
+
 def validate_history(records):
     """A freshly initialized desk must not silently replace a historical one."""
     existing = {name for name in DESKS if "dynamic_tasks" in records[name]["tables"]}
@@ -129,7 +159,7 @@ def validate_history(records):
 
 
 def validate(conn, name):
-    """Reject extra/missing objects and definition drift, including triggers and views."""
+    """Validate all objects and return only the proven-empty incidental desk tables."""
     if name not in SOURCES:
         raise ValueError(f"未知源库 {name}")
     actual = _catalog(conn)
@@ -153,7 +183,9 @@ def validate(conn, name):
         # accepted_proved_lemma are still mandatory, even if they contain no rows.
         if fresh or name != "hash-collision-lab" or ("index", "accepted_lemma") in actual:
             sections.append("accepted_lemma")
-    expected = _expected(tuple(sections))
+    business = _expected(tuple(sections))
+    incidental = name in SHARED_STORES and ("table", "goldbach_leases") in actual
+    expected = {**business, **_empty_desk_catalog()} if incidental else business
     missing = sorted(expected.keys() - actual.keys())
     extra = sorted(actual.keys() - expected.keys())
     changed = sorted(key for key in actual.keys() & expected.keys() if actual[key] != expected[key])
@@ -161,3 +193,4 @@ def validate(conn, name):
         raise ValueError(
             f"{name} 源库结构不符，缺少 {missing}，多出 {extra}，定义不同 {changed}"
         )
+    return _check_empty_desk(conn, name, business) if incidental else []

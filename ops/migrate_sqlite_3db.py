@@ -37,6 +37,8 @@ def migrate(state, platform, graph, output, backup_root=None):
         summary = {
             "source_databases": len(records),
             "source_tables": sum(len(r["tables"]) for r in records.values()),
+            "verified_empty_desk_tables": sum(len(r["verified_empty_desk_tables"]) for r in records.values()),
+            "verified_empty_files": sorted(key for key in before if key.startswith("state/")),
             "source_views_checked": sum(len(r["checks"]) - len(r["tables"]) for r in records.values()),
             "static_splits_checked": sum("split" in r for r in records.values()),
             "missing_recovery_desks": [r["desk"] for r in records.values() if r.get("missing_recovery")],

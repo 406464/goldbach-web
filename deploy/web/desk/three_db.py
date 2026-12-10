@@ -1,4 +1,4 @@
-"""Local three-file Desk adapter. Only the Desk's own SQL is supported.
+"""Three-file Desk adapter. Only the Desk's own SQL is supported.
 
 A connection is bound to one slug for its entire lifetime. SQLite resolves
 unqualified reads (including joins, windows and nested SELECTs) through TEMP
@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager, nullcontext
 from functools import lru_cache
 import re
 import sqlite3
+import time
 
 from .sqlite_util import db_write_lock
 from .three_db_lifecycle import _paths, LifecycleError
@@ -189,6 +190,19 @@ class DeskConnection:
             WHERE l.desk=? AND l.token_hash=? AND t.status='open' AND t.closing_event IS NULL""",
             (self.desk_slug, token_hash)).fetchone() is not None
 
+    def bind_cut(self, gap, statement_sha256):
+        """Register a newly committed premise in the same transaction as the cut."""
+        if not self._write or not self._versioned or not self._db.in_transaction:
+            raise LifecycleError('New cuts require a writable, versioned desk transaction')
+        inserted = self._db.execute("""
+            INSERT INTO main.lifecycle_cut_tasks(desk,id,statement_sha256,status)
+            SELECT c.desk,c.id,?,'open' FROM main.cut_tasks c
+            JOIN main.goldbach_task_openings o ON o.desk=c.desk AND o.gap=c.id
+            WHERE c.desk=? AND c.id=? AND NOT EXISTS (SELECT 1 FROM main.tasks WHERE id=c.id)
+        """, (statement_sha256, self.desk_slug, gap))
+        if inserted.rowcount != 1:
+            raise sqlite3.IntegrityError('Cut already owned by a platform task or missing its opening')
+
     def rollback(self):
         self._db.rollback()
 
@@ -310,6 +324,43 @@ class DeskConnection:
 
 def scoped_connection(db, desk, *, write=False):
     return DeskConnection(db, desk, write)
+
+
+def catalogue_bindings(desk, openings, *, sync):
+    """Keep historical timestamps and targets. Never infer ownership from the catalogue alone."""
+    def read():
+        with desk.transaction() as conn:
+            return (
+                dict(conn.execute("SELECT gap, opened_at FROM goldbach_task_openings")),
+                dict(conn.execute("SELECT gap, target FROM goldbach_resolution_targets")),
+            )
+
+    times, targets = read()
+    if not sync:
+        return times, targets
+    missing = desk.gaps.keys() - times.keys()
+    aliases = desk.refutation_targets.keys() - targets.keys()
+    if not missing and not aliases:
+        return times, targets
+    now = int(time.time())
+    lifecycle = desk.three_db_lifecycle
+    with lifecycle._db(lifecycle.core_path, "catalogue") as db:
+        db.executemany("""
+            INSERT INTO goldbach_task_openings(desk,gap,opened_at)
+            SELECT desk,id,coalesce(?,opened_at) FROM tasks
+            WHERE desk=? AND id=? AND statement_sha256=?
+            ON CONFLICT(desk,gap) DO NOTHING
+        """, [(min(now, openings[gap]) if openings and gap in openings else None,
+               desk.slug, gap, desk.statement_hashes[gap])
+              for gap in missing])
+        db.executemany("""
+            INSERT INTO goldbach_resolution_targets(desk,gap,target)
+            SELECT a.desk,a.id,t.id FROM tasks a JOIN tasks t ON t.desk=a.desk
+            WHERE a.desk=? AND a.id=? AND a.statement_sha256=? AND t.id=? AND t.statement_sha256=?
+            ON CONFLICT(desk,gap) DO NOTHING
+        """, [(desk.slug, gap, desk.statement_hashes[gap], target, desk.statement_hashes[target])
+              for gap, target in desk.refutation_targets.items() if gap in aliases])
+    return read()
 
 
 @contextmanager

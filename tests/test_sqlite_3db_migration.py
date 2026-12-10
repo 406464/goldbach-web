@@ -56,6 +56,95 @@ class SnapshotFixture(unittest.TestCase):
 
 
 class MigrationTests(SnapshotFixture):
+    def add_incidental_tables(self, path):
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(schema._sections()["desk"] + schema._sections()["recovery"])
+            db.execute("DROP TABLE verdicts")
+
+    def test_empty_desk_objects_are_checked_without_preprocessing(self):
+        from ops import verify_sqlite_3db as independent
+        from ops.benchmark_sqlite_3db import load_paths
+
+        for name in (*convert.ACTIVITY_SOURCES, *convert.EXTRA_CORE):
+            self.add_incidental_tables(self.paths[name])
+        self.edit("github-device", "INSERT INTO device_starts(rowid,network,started) VALUES(77,'n',1)")
+        self.edit("link-clicks", schema._sections()["click-targets"] +
+                  "INSERT INTO link_click_targets VALUES('key','target',3)")
+        self.edit("task-display", "INSERT INTO sqlite_sequence VALUES('task_display_leases',91)")
+        self.add_incidental_tables(self.state / "control_plane.sqlite3")
+        (self.state / "platform.sqlite3").touch()
+        before = self.snapshot()
+        report = self.migrate()
+        self.assertEqual(report["summary"]["verified_empty_desk_tables"], 84)
+        self.assertEqual(report["summary"]["verified_empty_files"],
+                         ["state/control_plane.sqlite3", "state/platform.sqlite3"])
+        self.assertEqual(report["outputs"][convert.ACTIVITY]["business_tables"], 10)
+        with convert.reader(self.out / convert.CORE) as db:
+            self.assertEqual(db.execute("SELECT rowid FROM device_starts").fetchall(), [(77,)])
+        with convert.reader(self.out / convert.ACTIVITY) as db:
+            self.assertEqual(convert.sequences(db)["task_display_leases"], 91)
+            self.assertEqual(db.execute("SELECT total FROM link_click_targets").fetchall(), [(3,)])
+        verified = dict(sources={}, targets={}, integrity={})
+        independent.verify(self.root, self.out, verified)
+        _, _, hashes = load_paths(self.root, self.out)
+        for label in report["summary"]["verified_empty_files"]:
+            for digest in (report["source_sha256_before"], report["source_sha256_after"],
+                           verified["sha256_before"], verified["sha256_after"], hashes):
+                self.assertEqual(digest[label], before[self.root / label])
+        self.assertEqual(self.snapshot(), before)
+        self.edit("github-device", "INSERT INTO consumed_recover_challenges VALUES('a',9,1)")
+        with self.assertRaisesRegex(ValueError, "附带研究桌表非空"):
+            independent.verify(self.root, self.out, dict(sources={}, targets={}, integrity={}))
+
+    def test_reject_partial_or_nonempty_incidental_tables(self):
+        for name, sql, reason in (
+            ("actor-moderation", "DROP VIEW posted_reward_shares", "结构不符"),
+            ("contributor-links", "INSERT INTO sqlite_sequence VALUES('additional_proofs',0)", "序列记录"),
+            ("page-views", "INSERT INTO workbench_sessions VALUES('a','b',2)", "非空"),
+            ("task-display", "ALTER TABLE cut_tasks ADD COLUMN other BLOB", "结构不符"),
+        ):
+            with self.subTest(name=name):
+                path = self.paths[name]
+                clean = path.read_bytes()
+                self.add_incidental_tables(path)
+                self.edit(name, sql)
+                before = self.snapshot()
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.migrate()
+                self.assert_clean()
+                self.assertEqual(self.snapshot(), before)
+                path.write_bytes(clean)
+
+    def test_reject_ambiguous_root_databases_and_sidecars(self):
+        self.add_incidental_tables(self.paths["github-device"])
+        old_index = Path(str(self.paths["github-device"]) + "-shm")
+        old_index.touch()
+        with self.assertRaisesRegex(ValueError, "存在旁文件"):
+            self.migrate()
+        old_index.unlink()
+        stub = self.state / "platform.sqlite3"
+        stub.write_bytes(b"data")
+        with self.assertRaisesRegex(ValueError, "占位文件非空"):
+            self.migrate()
+        stub.unlink()
+        stub.symlink_to(self.platform)
+        with self.assertRaisesRegex(ValueError, "独立普通文件"):
+            self.migrate()
+        stub.unlink()
+        extra = self.state / "control_plane.sqlite3"
+        self.add_incidental_tables(extra)
+        for suffix in ("-wal", "-journal", "-shm"):
+            side = Path(str(extra) + suffix)
+            side.touch()
+            with self.assertRaisesRegex(ValueError, "占位文件存在旁文件"):
+                self.migrate()
+            side.unlink()
+        with closing(sqlite3.connect(extra)) as db, db:
+            db.execute("INSERT INTO consumed_recover_challenges VALUES('a',9,1)")
+        with self.assertRaisesRegex(ValueError, "附带研究桌表非空"):
+            self.migrate()
+        self.assert_clean()
+
     def test_round_trip_data_cursors_history_and_sequences(self):
         for desk in ("verdicts", "erdos"):
             self.edit(desk, """

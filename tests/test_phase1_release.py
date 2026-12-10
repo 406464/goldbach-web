@@ -1,9 +1,11 @@
 """Exercise operator approval and its revocation using synthetic source files only."""
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
+import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
@@ -30,6 +32,11 @@ class ApprovalTests(SnapshotFixture):
         for name, data in [('gaps.json','{"gaps": [], "tracks": []}'),('problems.json','{}'),
                            ('history.json','[]'),('revision','d'*40)]:
             (self.catalogue/name).write_text(data)
+        from deploy.web.dep_overlay import empty_overlay
+        for name, content in [('openings.json', '{}'), ('verified-imports.json', '{}'),
+                              ('proof-base-revision', hashlib.sha256(b'{}').hexdigest()[:16]),
+                              ('dependency-overlay.json', json.dumps(empty_overlay('d' * 40)))]:
+            (self.catalogue / name).write_text(content)
         self.marker = self.control / ('phase1-production-'+SHA) / 'approved.json'
 
     def command(self, action, *extra, ok=True):
@@ -48,9 +55,9 @@ class ApprovalTests(SnapshotFixture):
                               stdout=subprocess.PIPE, text=True) as proc:
             try:
                 port = int(proc.stdout.readline())
-                def get(url='/health', method='GET', expected=200):
+                def get(url='/health', method='GET', expected=200, body=None):
                     with closing(HTTPConnection('127.0.0.1',port,timeout=10)) as conn:
-                        conn.request(method,url)
+                        conn.request(method, url, body=body, headers={'Host':'127.0.0.1'})
                         resp = conn.getresponse()
                         self.assertEqual(resp.status,expected)
                         data = resp.read()
@@ -84,6 +91,67 @@ class ApprovalTests(SnapshotFixture):
             self.assertFalse(self.marker.exists())
             self.assertTrue((batch/'work/goldbach.sqlite3').exists())
             self.assertTrue(get()['maintenance'])
+
+    def test_one_step_write_approval_drain_and_restart_keep_the_same_pair(self):
+        (self.parent / 'webhook').write_bytes(b'fixture-webhook')
+        (self.parent / 'zhihu-oauth').write_text('{"app_id":"fixture","app_key":"fixture"}')
+        options = ('--backup-root', str(self.root), '--merged-dir', str(self.out),
+                   '--confirm-writers-stopped')
+        binding = self.control / 'phase1-production-writer.json'
+        key = self.control / 'ip-count.key'
+        self.command('open', *options, ok=False)
+        self.assertFalse(binding.exists())
+        key.write_bytes(b'k' * 32)
+        original = self.snapshot()
+        payload = b'{"key":"github-outbound","target":"fixture"}'
+        with self.running() as get:
+            get('/api/track', 'POST', 503, payload)
+            self.command('open', *options)
+            self.assertEqual(get()['mode'], 'three-db-readwrite')
+            self.assertTrue(get()['writes_enabled'])
+            get('/api/track', 'POST', 200, payload)
+            get('/auth/zhihu')
+            with self.running() as second:
+                self.assertTrue(second()['maintenance'])
+                second('/api/track', 'POST', 503, payload)
+            with self.running('a' * 40) as other:
+                self.assertTrue(other()['maintenance'])
+        work = self.marker.parent / json.loads(binding.read_bytes())['batch'] / 'work'
+        with self.running() as restarted:
+            self.assertTrue(restarted()['writes_enabled'])
+            self.command('hold')
+            self.assertTrue(restarted()['maintenance'])
+            restarted('/api/track', 'POST', 503, payload)
+            self.command('open', *options, ok=False)
+            self.command('open-readonly', *options, ok=False)
+            key.write_bytes(b'x' * 32)
+            self.command('open', '--confirm-writers-stopped', ok=False)
+            key.write_bytes(b'k' * 32)
+            self.command('open', '--confirm-writers-stopped')
+            self.assertTrue(restarted()['writes_enabled'])
+            restarted('/api/track', 'POST', 200, payload)
+            self.command('hold')
+        # A deployment can also revoke a previous SHA before resuming its pair.
+        self.command('open', '--confirm-writers-stopped')
+        self.command('hold', '--site-sha', 'f' * 40)
+        self.assertFalse(json.loads(binding.read_bytes())['enabled'])
+        binding.unlink()
+        self.command('open', *options, ok=False)
+        self.assertFalse(binding.exists())
+        with closing(sqlite3.connect(work / 'activity.sqlite3')) as db:
+            self.assertEqual(db.execute("SELECT target,total FROM link_click_targets").fetchall(),
+                             [('fixture', 2)])
+        with closing(sqlite3.connect(work / 'goldbach.sqlite3')) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone()[0], 1)
+        self.assertEqual(self.snapshot(), original)
+        self.assertEqual(set(self.control.rglob('*.sqlite3')),
+                         {work / 'goldbach.sqlite3', work / 'activity.sqlite3'})
+
+    def test_reject_overlapping_output_before_creating_files(self):
+        before = set(self.root.rglob('*'))
+        self.command('open', '--state-dir', str(self.root / 'state'), '--backup-root', str(self.root),
+                     '--merged-dir', str(self.out), '--confirm-writers-stopped', ok=False)
+        self.assertEqual(before, set(self.root.rglob('*')))
 
     def test_damaged_batch_and_broken_approval_never_start_legacy(self):
         with (self.out/'activity.sqlite3').open('ab') as f:
