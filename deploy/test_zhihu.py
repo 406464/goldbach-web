@@ -277,10 +277,11 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn('href="https://www.zhihu.com/people/example-author"',pending)
         self.assertIn("UID 123",pending)
         self.assertNotIn("提交人",self.request("GET",desk,{},user)[2].decode())
-        self.assertNotIn("ifdian.net", pending)
-        self.assertNotIn("爱发电赞助", pending)
-        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
-            pending_with_tip = self.request("GET",desk,{"view":"pending"},admin)[2].decode()
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
+            hidden = self.request("GET",desk,{"view":"pending"},admin)[2].decode()
+        self.assertNotIn("ifdian.net", hidden)
+        self.assertNotIn("爱发电赞助", hidden)
+        pending_with_tip = self.request("GET",desk,{"view":"pending"},admin)[2].decode()
         self.assertIn('class="tip-button" href="https://ifdian.net/a/lifesize/plan"',pending_with_tip)
         self.assertIn('class="tip-logo"',pending_with_tip)
         self.assertIn("爱发电赞助（用于服务器运营成本）",pending_with_tip)
