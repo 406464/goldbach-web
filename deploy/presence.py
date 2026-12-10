@@ -20,6 +20,16 @@ class SitePresence:
         self.reported_count = None
         self.refresh_at = 0
 
+    def knows_visitor(self, visitor):
+        """Return whether `visitor` is already active in the current window without mutating state."""
+        if visitor is None:
+            return False
+        with self.lock:
+            now = time.monotonic()
+            while self.visitors and next(iter(self.visitors.values())) <= now - self.window:
+                self.visitors.popitem(last=False)
+            return visitor in self.visitors
+
     def visitor_count(self, visitor=None):
         with self.lock:
             now = time.monotonic()
