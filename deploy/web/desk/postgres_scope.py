@@ -33,6 +33,7 @@ class PostgresDesk(DeskConnection):
         self._db, self.desk_slug, self._literal, self._write = db, desk, "'" + desk + "'", write
         self._versioned = True
         scope = "scope_" + db.schema.removeprefix("core_")
+        db.read_schema = scope
         with db.pg.cursor() as cursor:
             cursor.execute("SELECT set_config('goldbach.desk',%s,false)", (desk,))
             cursor.execute(f"SET search_path TO {scope}, {db.schema}, pg_catalog")

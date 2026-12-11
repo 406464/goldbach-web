@@ -51,6 +51,8 @@ def records(cursor):
 def raw_connection(path, target, *, read_only=False, platform=False, timeout=10):
     import psycopg
     schema, workspace = target
+    if json.loads((Path(path).parent / "workspace.json").read_bytes()).get("postgres_preview"):
+        read_only = True
     dsn = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "core-postgres").read_text().strip()
     pg = psycopg.connect(dsn, autocommit=True, connect_timeout=timeout, prepare_threshold=None,
                          options=f"-c search_path={schema},pg_catalog -c synchronous_commit=on "
@@ -203,10 +205,10 @@ class Cursor:
                 self.lastrowid = row[0] if row else None
             return self
         except psycopg.IntegrityError as exc:
-            raise sqlite3.IntegrityError(str(exc)) from exc
+            raise sqlite3.IntegrityError(exc.diag.message_primary) from None
         except psycopg.Error as exc:
             # Diagnostics can contain signed payloads or tokens. Log the SQLSTATE and type only.
-            raise sqlite3.OperationalError(f"PostgreSQL {type(exc).__name__} ({exc.sqlstate})") from exc
+            raise sqlite3.OperationalError(f"PostgreSQL {type(exc).__name__} ({exc.sqlstate})") from None
 
     def pragma(self, cmd):
         if cmd in ("FOREIGN_KEYS","FOREIGN_KEYS=ON"):
@@ -223,7 +225,7 @@ class Cursor:
             self.cur.execute("""SELECT ordinal_position-1 AS cid,column_name AS name,data_type AS type,
                 (is_nullable='NO')::int AS notnull,column_default AS dflt_value
                 FROM information_schema.columns WHERE table_schema=%s AND table_name=%s ORDER BY ordinal_position""",
-                (self.db.schema,m[1].lower()))
+                (self.db.schema if cmd.startswith("MAIN.") else self.db.read_schema,m[1].lower()))
         else:
             raise ValueError("Unsupported core PRAGMA " + cmd)
         return self
@@ -250,6 +252,7 @@ class Connection:
     def __init__(self, pg, path, target, implicit):
         self.pg, self.path, self.implicit = pg, Path(path).resolve(), implicit
         self.schema, self.workspace = target
+        self.read_schema = self.schema
         self.row_factory = sqlite3.Row
 
     @property
