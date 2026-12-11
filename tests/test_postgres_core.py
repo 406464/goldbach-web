@@ -81,7 +81,26 @@ class PostgresFixture:
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
 class PostgresHTTPTests(PostgresFixture, http.ThreeDatabaseHTTPTests):
-    pass
+    def test_submission_priority_survives_legacy_template_and_reimport(self):
+        import psycopg
+
+        self.test_native_submission_and_signed_completion()
+        output = self.parent / "with-priority.sqlite3"
+        second = "core_" + uuid.uuid4().hex
+        with closing(psycopg.connect(TEST_DSN, autocommit=True)) as pg:
+            table = ident(self.schema) + ".submissions"
+            self.assertEqual(pg.execute(f"SELECT priority FROM {table}").fetchall(), [(0,)])
+            pg.execute(f"UPDATE {table} SET priority=7")
+            export_sqlite(self.template, output, pg, self.schema)
+            with closing(sqlite3.connect(output)) as sl:
+                read_schema(sl)
+                self.assertEqual(sl.execute("SELECT priority FROM submissions").fetchall(), [(7,)])
+            try:
+                import_sqlite(output, pg, second, pg.info.user)
+                self.assertEqual(pg.execute(f"SELECT priority FROM {ident(second)}.submissions").fetchall(), [(7,)])
+            finally:
+                pg.execute("DROP SCHEMA IF EXISTS " + ident("scope_" + second[5:]) + " CASCADE")
+                pg.execute("DROP SCHEMA IF EXISTS " + ident(second) + " CASCADE")
 
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")

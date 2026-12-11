@@ -4,7 +4,11 @@ import hashlib
 import re
 
 
-SCHEMA_SIGNATURE = "05839139e06de58716828834d216f311a4c6197289e47a0230a2ef8f1e2e0761"
+SCHEMA_SIGNATURES = {
+    "05839139e06de58716828834d216f311a4c6197289e47a0230a2ef8f1e2e0761",  # Before submission priority.
+    "9c7ec74f2ada0f894c512bf8cfa3e9a70853b1156126abe88bec67b059306167",  # SQLite ALTER TABLE.
+    "93d922a6f43db39793f6c35efed6b4253492b49d71521abf8e67256e38933b65",  # Current CREATE TABLE.
+}
 ROWID_TABLES = {"device_starts", "cut_tasks", "tasks", "pending_task_drafts"}
 
 
@@ -36,7 +40,7 @@ def read_schema(db):
         schema[kind][name] = ddl
     statements = sorted(" ".join(ddl.rstrip(";").split()) for objects in schema.values() for ddl in objects.values())
     signature = hashlib.sha256("\n".join(statements).encode()).hexdigest()
-    if signature != SCHEMA_SIGNATURE:
+    if signature not in SCHEMA_SIGNATURES:
         raise ValueError(f"Unsupported Goldbach schema {signature}")
     parents = {t: {r[2] for r in db.execute(f'PRAGMA foreign_key_list({ident(t)})') if r[2] != t}
                for t in schema["table"]}

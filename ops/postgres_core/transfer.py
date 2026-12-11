@@ -92,6 +92,8 @@ def import_sqlite(source, pg, schema, web_role):
         saved = dict(sl.execute("SELECT name,seq FROM sqlite_sequence"))
         for t in tables:
             pg.execute(table_ddl(t))
+            if t.name == "submissions" and "priority" not in t.columns:
+                pg.execute("ALTER TABLE submissions ADD COLUMN priority bigint NOT NULL DEFAULT 0")
             with pg.cursor().copy(f"COPY {ident(t.name)} ({t.fields()}) FROM STDIN") as cp:
                 for row in sl.execute(f"SELECT {t.fields()} FROM {ident(t.name)}"):
                     cp.write_row(row)
@@ -142,6 +144,15 @@ def export_sqlite(template, output, pg, schema):
             sl.execute("BEGIN IMMEDIATE")
             for t in tables:
                 sl.execute(t.ddl)
+                if t.name == "submissions" and "priority" not in t.columns:
+                    # Older receipts keep the source DDL. Preserve priority if the PG writer supports it.
+                    has_priority = pg.execute(
+                        "SELECT 1 FROM information_schema.columns WHERE table_schema=%s "
+                        "AND table_name='submissions' AND column_name='priority'", (schema,),
+                    ).fetchone()
+                    if has_priority:
+                        sl.execute("ALTER TABLE submissions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+                        t.columns.append("priority")
                 sql = f"SELECT {t.fields()} FROM {ident(t.name)}"
                 marks = ",".join("?" for _ in t.fields().split(","))
                 with pg.cursor(name="export_core") as cur:
