@@ -153,7 +153,7 @@ def problem_page(app, page, slug, lang):
     if slug == "quadratic-primes":
         translations["target"] = "大素因子指数" if zh else "Large prime factor exponent"
     page = page.replace('<body id="top">', f'<body id="top" data-problem="{slug}">')
-    page = re.sub(r"<title>[^<]*</title>", f"<title>{title}</title>", page, count=1)
+    page = re.sub(r"<title>[^<]*</title>", lambda _: f"<title>{title}</title>", page, count=1)
     page = re.sub(r'<meta (?:name|property)="(?:description|og:[^"]+|twitter:[^"]+)"[^>]*>\n?', "", page)
     page = re.sub(r'(<a href="#top" class="brand">.*?</span>)[^<]+', lambda m: m[1] + title, page, count=1)
     formula = problem_formula(data)
