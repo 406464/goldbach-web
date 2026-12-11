@@ -181,7 +181,7 @@ def operate(args, state, folder):
     maintenance = writer.manual_hold_path(state, args.environment)
     if args.action == 'hold' and not args.if_operation:
         # Make an explicit hold visible even when damaged data cannot be sealed.
-        writer.atomic_json(maintenance, dict(environment=args.environment))
+        writer.atomic_json(maintenance, dict(environment=args.environment, site_revision=args.site_sha))
     if not bound and os.path.lexists(writer.pin_path(state, args.environment)):
         raise ValueError('可写工作集绑定已丢失，禁止重新导入，请核对原批次并恢复绑定')
     marker = folder / 'approved.json'

@@ -139,9 +139,22 @@ def problem_formula(data):
     return escape(formula)
 
 
+def problem_question(app, slug, data, lang):
+    question = data["question"][lang]
+    if (
+        slug == "planar-jacobian"
+        and lang == "zh"
+        and app.PUBLIC_SITE == "https://staging.goldbach.tech/"
+        and question == "特征零域上的二元多项式映射若雅可比行列式为非零常数，是否必有双侧多项式逆？"
+    ):
+        return "人类历史上最多伪证的猜想之一。LLMs能否跨越人类幻觉的苦海到达彼岸？"
+    return question
+
+
 def problem_page(app, page, slug, lang):
     data = app.PROBLEMS[slug]
-    title, question, description = (escape(data[key][lang]) for key in ("title", "question", "summary"))
+    title, description = (escape(data[key][lang]) for key in ("title", "summary"))
+    question = escape(problem_question(app, slug, data, lang))
     zh = lang == "zh"
     translations = {
         "map": "研究地图" if zh else "Research map",
@@ -264,9 +277,10 @@ def problem_card(app, slug, data, lang):
     snapshot, claim counts and route scan made the directory tens of seconds to minutes under load."""
     url = "../" if slug == "goldbach" else slug + "/"
     anchor = "#lemmas" if slug == "goldbach" else "#roadmap"
+    question = escape(problem_question(app, slug, data, lang))
     return (
         f'<a class="problem-card" href="{url}?lang={lang}{anchor}"><span class="problem-formula">{problem_formula(data)}</span>'
-        f'<h2>{escape(data["title"][lang])}</h2><p>{escape(data["question"][lang])}</p></a>'
+        f'<h2>{escape(data["title"][lang])}</h2><p>{question}</p></a>'
     )
 
 

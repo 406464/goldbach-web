@@ -4,7 +4,7 @@ The host runs the public data mirror and the release controller. Each release mo
 
 The operator installs the controller, Compose file and runner from a reviewed revision. Build the runtime from the repository root with `docker build -f ops/compose/Dockerfile -t goldbach-staging:runtime .`. Set the host paths in the staging environment file. A systemd timer invokes `control.py update` every minute. Each successful candidate records its exact SHA and retains the other slot for rollback.
 
-For a bound three-database site, follow the [staging and production release procedure](THREE_DB_RELEASES.md). A manual hold survives a deploy. Switching the route alone is unsafe for a live writer.
+For a bound three-database site, follow the [staging and production release procedure](THREE_DB_RELEASES.md). A manual hold survives a deploy. Switching the route alone is unsafe for a live writer. For the core SQLite to PostgreSQL migration, use the [staging cutover and rollback runbook](POSTGRES_CORE_CUTOVER.md).
 
 For the older, unbound staging layout, run `sudo systemctl start goldbach-compose-rollback.service` to switch to the preceding healthy slot. The controller holds that rollback until the remote dev SHA changes or the operator runs `sudo systemctl start goldbach-compose-resume.service`.
 

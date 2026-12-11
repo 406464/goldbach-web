@@ -114,9 +114,8 @@ def connection(args, parser, legacy, *, desk=True):
             with transaction(service, args.desk, write=not args.list) as conn:
                 yield conn
         else:
-            mode = "ro" if args.list else "rw"
-            with closing(sqlite3.connect(service.core_path.as_uri() + "?mode=" + mode,
-                                         uri=True, timeout=15)) as db, db:
+            from deploy.web.desk.three_db_lifecycle import _connect
+            with closing(_connect(service.core_path, write=not args.list)) as db, db:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")

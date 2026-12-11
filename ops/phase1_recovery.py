@@ -16,10 +16,12 @@ import uuid
 OPS = Path(__file__).resolve().parent
 if __package__:
     from . import phase1_writer as writer
+    from .postgres_core import workspace as pg_core
     from .sqlite_3db import files
 else:
     sys.path[:0] = [str(OPS.parent), str(OPS.parent / 'deploy')]
     import phase1_writer as writer
+    from postgres_core import workspace as pg_core
     from sqlite_3db import files
 
 
@@ -88,6 +90,7 @@ def clone(root, dest, doc):
             digest = doc['held_hashes'][Path(name).name]
         copy_verified(root / name, dest / name, digest)
     (dest / 'work/fact-graph.sqlite').chmod(0o400)
+    return pg_core.materialize(dest / 'work')
 
 
 def preflight(root):
@@ -104,7 +107,7 @@ def preflight(root):
 
 
 @contextmanager
-def candidate(state, root, doc, *, preview=False):
+def candidate(state, root, doc, *, preview=False, backend=None):
     """One immutable lineage pin, one atomic current pointer. Always leave the service held."""
     batch = uuid.uuid4().hex
     stage = root.parent / batch
@@ -112,8 +115,11 @@ def candidate(state, root, doc, *, preview=False):
     binding = writer.writer_path(state, doc['environment'])
     published = False
     try:
+        previous_core = pg_core.core_postgres.binding(root / 'work/goldbach.sqlite3')
         clone(root, stage, doc)
         yield stage
+        if backend == 'postgresql' or (backend is None and previous_core):
+            pg_core.promote(stage / 'work', doc['environment'])
         hashes = writer.pair_hashes(stage, checkpoint=True)
         allowed = {'work/' + name: writer.digest(stage / 'work' / name)
                    for name in (*writer.DATA_FILES, 'fact-graph.sqlite', 'workspace.json')}
@@ -133,7 +139,15 @@ def candidate(state, root, doc, *, preview=False):
             sync_dir(stage.parent)
             # Never remove the candidate if replace succeeded but directory fsync failed.
             published = True
-            writer.atomic_json(binding, next_doc)
+            if previous_core:
+                schema, high = doc['held_hashes']['postgres'].split(':')
+                pg_core.set_writable(schema, int(high), False, doc['environment'])
+            try:
+                writer.atomic_json(binding, next_doc)
+            except BaseException:
+                if previous_core and writer.read_binding(binding, doc['environment']) == doc:
+                    pg_core.set_writable(schema, int(high), True, doc['environment'])
+                raise
     finally:
         if not published:
             shutil.rmtree(stage)
@@ -216,15 +230,25 @@ def backup(state, env, output):
     with writer.maintenance(state, env) as (root, doc), publish_directory(output, (state,)) as stage:
         data = stage / 'state'
         dest = data / root.relative_to(state)
-        clone(root, dest, doc)
+        exported = clone(root, dest, doc)
+        original = doc
+        if exported is not None:
+            hashes = dict(doc['hashes'])
+            for name in ('work/workspace.json','work/goldbach.sqlite3'):
+                hashes[name] = writer.digest(dest / name)
+            doc = dict(doc, hashes=hashes, held_hashes=writer.pair_hashes(dest, checkpoint=True),
+                       data_ids=writer.data_ids(dest))
         copy_assets(state, data)
-        copy_verified(root / 'approval.json', dest / 'approval.json', writer.digest(root / 'approval.json'))
+        if exported is None:
+            copy_verified(root / 'approval.json', dest / 'approval.json', writer.digest(root / 'approval.json'))
+        else:
+            writer.atomic_json(dest / 'approval.json', doc)
         hold = writer.manual_hold_path(state, env)
         if os.path.lexists(hold):
             copy_verified(hold, writer.manual_hold_path(data, env), writer.digest(hold))
         writer.atomic_json(writer.pin_path(data, env), writer.pin(doc))
         writer.atomic_json(writer.writer_path(data, env), doc)
-        writer.verify_hold(root, doc)
+        writer.verify_hold(root, original)
         manifest = dict(format=1, environment=env, batch=doc['batch'], checkpoint=uuid.uuid4().hex,
                         files=inventory(data), watermarks=watermarks(dest / 'work'))
         writer.atomic_json(stage / 'manifest.json', manifest)

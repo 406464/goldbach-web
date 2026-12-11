@@ -195,17 +195,20 @@ HARD_FLAGS_DDL = ";\n".join(HARD_FLAGS_STATEMENTS) + ";\n"
 
 
 def connect_store(service):
-    db = sqlite3.connect(service.core_path.as_uri() + '?mode=rw', uri=True, timeout=30,
+    from ..core_postgres import connect
+    pg = connect(service.core_path, platform=True, timeout=30)
+    db = pg or sqlite3.connect(service.core_path.as_uri() + '?mode=rw', uri=True, timeout=30,
                          isolation_level=None, check_same_thread=False)
     try:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA synchronous=FULL')
         if (service._identity(db) != service._workspace
-                or db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal'):
+                or (pg is None and db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal')):
             raise LifecycleError('三库批次或 WAL 配置不符')
         service.recover()
-        db.executescript(TASK_TRIGGERS)
+        if pg is None:
+            db.executescript(TASK_TRIGGERS)
         sync_task_fences(db, service)
         return db
     except BaseException:
