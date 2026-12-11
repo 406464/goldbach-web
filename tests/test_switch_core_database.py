@@ -82,6 +82,14 @@ class OperatorConnectionTests(unittest.TestCase):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, "approved TCP endpoint"):
                     with workspace.operator_connections("production"):
                         self.fail("wrong target")
+            self.target.write_text(json.dumps(dict(self.profile, sslmode="disable")))
+            self.owner.write_text(self.dsn + " user=migrator sslmode=verify-full")
+            with self.assertRaisesRegex(ValueError, "sslmode=disable"), workspace.operator_connections("production"):
+                self.fail("mismatched pinned sslmode")
+            self.target.write_text(json.dumps(dict(self.profile, sslmode="bogus")))
+            with self.assertRaisesRegex(ValueError, "Unsupported PostgreSQL target sslmode"), \
+                    workspace.operator_connections("production"):
+                self.fail("invalid sslmode")
             connect.assert_not_called()
 
     @unittest.skipUnless(os.environ.get("GOLDBACH_TEST_POSTGRES"), "requires disposable PostgreSQL")
