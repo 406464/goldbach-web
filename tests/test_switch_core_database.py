@@ -97,4 +97,3 @@ class OperatorConnectionTests(unittest.TestCase):
             self.owner.write_text(make_conninfo(dsn, dbname="template1" if database != "template1" else "postgres"))
             with self.assertRaisesRegex(ValueError, "databases differ"), workspace.operator_connections("staging"):
                 self.fail("accepted two different databases")
-

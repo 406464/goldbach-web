@@ -80,12 +80,13 @@ health
 ```bash
 backup() {
   local tag="$1" digest
+  if [[ -e "$run/$tag.receipt" ]]; then echo "请为重试选择新的备份名" >&2; return 1; fi
   op ops/phase1_recovery.py backup --environment staging --state-dir /state \
     --output "/backup/$tag" > "$run/$tag.receipt" || return 1
   digest=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["manifest_sha256"])' \
     < "$run/$tag.receipt") || return 1
   op ops/phase1_recovery.py verify --environment staging \
-    --backup "/backup/$tag" --manifest-sha256 "$digest"
+    --backup "/backup/$tag" --manifest-sha256 "$digest" | tee "$run/$tag.verified.json"
 }
 switch_core() {
   op ops/switch_core_database.py --environment staging --state-dir /state --to "$1"
@@ -193,4 +194,3 @@ ssh "$STAGE_SSH" 'sudo -n cat /srv/goldbach-staging/credentials/core-postgres'
 ```
 
 应用和迁移 DSN 均显式填写相同的主端点、端口和数据库名，使用不同角色、`sslmode=verify-full` 和受信任 CA。须给操作容器接入 RDS 私网。本页的 `--network none` 适用于同机 Unix 套接字。正式维护窗口以生产同规模副本和同规格测试 RDS 的完整演练结果为准。
-
