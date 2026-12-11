@@ -139,7 +139,7 @@ def translate(sql, schema):
                  lambda m: "IS DISTINCT FROM " if m[1] else "IS NOT DISTINCT FROM ", sql, flags=re.I)
     sql = re.sub(r"(\w+)\s*=\s*\?\s+COLLATE NOCASE",
                  r'lower(\1 COLLATE "C")=lower(?::text COLLATE "C")', sql, flags=re.I)
-    sql = re.sub(r"\b(MAX|MIN)\(\s*(?=\d+\s*,|\w+\s*,)", lambda m:
+    sql = re.sub(r"\b(MAX|MIN)\(\s*(?=(?:\d+|\w+|\?)\s*,)", lambda m:
                  "greatest(" if m[1].upper()=="MAX" else "least(", sql, flags=re.I)
     sql = re.sub(r"\bMAX\((\w+\s+IS\s+NOT\s+NULL|verdict = 'ACCEPTED' AND kind = 'prove')\)",
                  r"bool_or(\1)", sql, flags=re.I)
