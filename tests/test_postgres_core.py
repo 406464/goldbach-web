@@ -89,15 +89,16 @@ class PostgresHTTPTests(PostgresFixture, http.ThreeDatabaseHTTPTests):
         second = "core_" + uuid.uuid4().hex
         with closing(psycopg.connect(TEST_DSN, autocommit=True)) as pg:
             table = ident(self.schema) + ".submissions"
-            self.assertEqual(pg.execute(f"SELECT priority FROM {table}").fetchall(), [(0,)])
-            pg.execute(f"UPDATE {table} SET priority=7")
+            expected = pg.execute(f"SELECT id, priority FROM {table}").fetchall()
+            self.assertEqual(len(expected), 1)
+            self.assertGreater(expected[0][1], 0)  # The authenticated publish token used the priority queue.
             export_sqlite(self.template, output, pg, self.schema)
             with closing(sqlite3.connect(output)) as sl:
                 read_schema(sl)
-                self.assertEqual(sl.execute("SELECT priority FROM submissions").fetchall(), [(7,)])
+                self.assertEqual(sl.execute("SELECT id, priority FROM submissions").fetchall(), expected)
             try:
                 import_sqlite(output, pg, second, pg.info.user)
-                self.assertEqual(pg.execute(f"SELECT priority FROM {ident(second)}.submissions").fetchall(), [(7,)])
+                self.assertEqual(pg.execute(f"SELECT id, priority FROM {ident(second)}.submissions").fetchall(), expected)
             finally:
                 pg.execute("DROP SCHEMA IF EXISTS " + ident("scope_" + second[5:]) + " CASCADE")
                 pg.execute("DROP SCHEMA IF EXISTS " + ident(second) + " CASCADE")
