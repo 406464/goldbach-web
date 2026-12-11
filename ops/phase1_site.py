@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Run on the Compose host. Operate only on the active production release."""
+"""Run on the Compose host. Operate only on the active staging or production release."""
 import argparse
+import base64
+import fcntl
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import re
+import socket
 import subprocess
 import time
 import uuid
 
 
 BASE = Path('/opt/goldbach-web-compose')
-SOCKET = BASE / 'active.sock'
+STAGING_BASE = Path('/var/lib/goldbach-compose')
 GATE = '/app/ops/phase1_gate.py'
 
 
@@ -24,38 +28,63 @@ def read(*args):
 
 
 class Site:
-    def __init__(self):
-        self.target = SOCKET.resolve()
+    def __init__(self, environment='production'):
+        self.env = environment
+        self.base = BASE if environment == 'production' else STAGING_BASE
+        self.prefix = 'goldbach-prod-' if environment == 'production' else 'goldbach-'
+        self.socket = self.base / 'active.sock'
+        self.target = self.socket.resolve()
         slot = self.target.parent.name
-        require(slot in ('blue', 'green') and self.target == BASE / slot / 'site.sock', '活动槽路径异常')
+        require(slot in ('blue', 'green') and self.target == self.base / slot / 'site.sock', '活动槽路径异常')
         self.slot = slot
-        self.name = f'goldbach-prod-{slot}-web-1'
+        self.name = f'{self.prefix}{slot}-web-1'
         info = json.loads(read('docker', 'inspect', self.name))[0]
         self.container = info['Id']
         require(info['State']['Running'], '活动容器未运行')
         mounts = {v['Destination']: Path(v['Source']) for v in info['Mounts']}
         self.app = mounts['/app']
         self.state = mounts['/state']
+        self.credentials = mounts.get('/credentials')
+        require(self.env != 'staging' or self.credentials is not None, '预发认证目录未挂载')
         self.sha = self.app.name
         self.image = info['Image']
         self.user = info['Config']['User']
-        require(re.fullmatch('[a-f0-9]{40}', self.sha) and self.app == BASE / 'releases' / self.sha,
+        require(re.fullmatch('[a-f0-9]{40}', self.sha) and self.app == self.base / 'releases' / self.sha,
                 '发布路径异常')
         require(mounts['/socket'] == self.target.parent, '容器与活动槽不一致')
-        require('SITE_SHA=' + self.sha in info['Config']['Env'] and 'WEB_ENV=production' in info['Config']['Env'],
+        require('SITE_SHA=' + self.sha in info['Config']['Env'] and 'WEB_ENV=' + self.env in info['Config']['Env'],
                 '版本或环境异常')
 
     def active(self):
-        require(SOCKET.resolve() == self.target and
+        require(self.socket.resolve() == self.target and
                 read('docker', 'inspect', '--format', '{{.Id}}', self.name) == self.container,
                 '槽位或容器已变化，请重新检查')
 
+    def probe(self, path):
+        headers = {'User-Agent': 'Goldbach-HealthBot/1.0'}
+        if self.env == 'staging':
+            token = (self.credentials / 'staging-basic').read_bytes().strip()
+            headers['Authorization'] = 'Basic ' + base64.b64encode(token).decode('ascii')
+        conn = HTTPConnection('localhost', timeout=60)
+        conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.sock.settimeout(60)
+            conn.sock.connect(str(path))
+            conn.request('GET', '/health', headers=headers)
+            response = conn.getresponse()
+            result = json.loads(response.read(65536))
+            if response.status == 503 and result.get('mode') == 'unavailable' and result.get('writes_enabled') is False:
+                return result
+            require(response.status == 200 and result.get('status') == 'ok', '活动版本健康检查失败')
+            return result
+        finally:
+            conn.close()
+
     def health(self):
         self.active()
-        result = json.loads(read('curl', '--max-time', '60', '-fsS', '--unix-socket', str(SOCKET),
-                                 'http://localhost/health'))
-        require(result.get('environment') == 'production' and result.get('site_revision') == self.sha
-                and result.get('status') == 'ok', '活动版本健康检查失败')
+        result = self.probe(self.socket)
+        require(result.get('environment') == self.env and result.get('site_revision') == self.sha,
+                '活动版本或环境异常')
         print('槽位', self.slot, '版本', self.sha, '模式', result.get('mode', '旧版'),
               '允许写入', result.get('writes_enabled', '旧版未提供'))
         return result
@@ -95,17 +124,30 @@ class Site:
 
     def change(self, action, snapshot, merged):
         require((self.app / 'ops/phase1_gate.py').is_file(), '请先部署包含维护入口的版本')
-        args = ['-B', GATE, action, '--environment', 'production', '--state-dir', '/state',
+        args = ['-B', GATE, action, '--environment', self.env, '--state-dir', '/state',
                 '--site-sha', self.sha]
         if action != 'hold':
             current = self.health()
             require(current.get('writes_enabled') is False and
-                    current.get('mode') in ('maintenance', 'three-db-readonly'), '请先确认停写')
+                    current.get('mode') in ('maintenance', 'three-db-readonly', 'unavailable'), '请先确认停写')
             if action == 'open':
                 require(current.get('writer_slot_active') is True, '请检查本版镜像、活动槽和 /routing 挂载')
             other = 'green' if self.slot == 'blue' else 'blue'
             running = read('docker', 'ps', '--format', '{{.Names}}').splitlines()
-            require(f'goldbach-prod-{other}-web-1' not in running, '旧槽仍在运行')
+            if f'{self.prefix}{other}-web-1' in running:
+                require(snapshot is None and (self.state / f'phase1-{self.env}-writer.json').is_file(),
+                        '首次迁移前请停止旧槽')
+                info = json.loads(read('docker', 'inspect', f'{self.prefix}{other}-web-1'))[0]
+                mounts = {m['Destination']: (Path(m['Source']), m['RW']) for m in info['Mounts']}
+                standby = self.probe(self.base / other / 'site.sock')
+                sha = standby.get('site_revision', '')
+                require(re.fullmatch('[0-9a-f]{40}', sha) and 'SITE_SHA=' + sha in info['Config']['Env']
+                        and 'WEB_ENV=' + self.env in info['Config']['Env']
+                        and mounts.get('/state') == (self.state, True)
+                        and mounts.get('/routing') == (self.base, False)
+                        and mounts.get('/socket') == (self.base / other, True)
+                        and standby.get('environment') == self.env and standby.get('writer_slot_active') is False
+                        and standby.get('writes_enabled') is False, '旧槽身份、路由或停写状态未确认')
             operation = uuid.uuid4().hex
             args.extend(['--confirm-writers-stopped', '--operation-id', operation])
         if snapshot:
@@ -125,7 +167,7 @@ class Site:
                 print('放行后未能确认服务，尝试撤销本次授权，保留当前工作集')
                 try:
                     subprocess.run(['docker', 'exec', self.container, 'python', '-B', GATE, 'hold',
-                                    '--environment', 'production', '--state-dir', '/state',
+                                    '--environment', self.env, '--state-dir', '/state',
                                     '--site-sha', self.sha, '--if-operation', operation], check=True)
                     check = self.health()
                     require(check.get('mode') == 'maintenance' and check.get('writes_enabled') is False,
@@ -137,6 +179,7 @@ class Site:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--environment', choices=('staging', 'production'), default='production')
     parser.add_argument('action', choices=('status', 'hold', 'open', 'open-readonly', 'restart'))
     parser.add_argument('snapshot', nargs='?', type=Path)
     parser.add_argument('merged', nargs='?', type=Path)
@@ -150,13 +193,18 @@ def main():
             require(args.snapshot.is_absolute() and args.merged.is_absolute(), '请提供宿主机绝对路径')
     else:
         require(not (args.snapshot or args.merged or args.confirm_writers_stopped), '多余参数')
-    site = Site()
     if args.action == 'status':
-        site.health()
-    elif args.action == 'restart':
-        site.restart()
-    else:
-        site.change(args.action, args.snapshot, args.merged)
+        Site(args.environment).health()
+        return
+    production = args.environment == 'production'
+    lock = (BASE / 'release.lock') if production else (STAGING_BASE / 'control.lock')
+    with lock.open('a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        site = Site(args.environment)
+        if args.action == 'restart':
+            site.restart()
+        else:
+            site.change(args.action, args.snapshot, args.merged)
 
 
 if __name__ == '__main__':

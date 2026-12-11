@@ -75,7 +75,7 @@ class ApprovalTests(ApprovalFixture):
         self.command('open-readonly', *options, ok=False)
         self.assertFalse(self.marker.exists())
         with self.running() as get:
-            self.assertTrue(get()['maintenance'])
+            self.assertEqual(get(expected=503)['mode'], 'unavailable')
             self.command('open-readonly', *options, '--confirm-writers-stopped')
             self.assertEqual(get()['mode'],'three-db-readonly')
             self.assertFalse(get()['writes_enabled'])
@@ -87,12 +87,12 @@ class ApprovalTests(ApprovalFixture):
             get('/api/tasks?view=compact&full_statement=1', expected=400)
             get('/api/desk/claim','POST',503)
             with self.running('f'*40) as other:
-                self.assertTrue(other()['maintenance'])
+                self.assertEqual(other(expected=503)['mode'], 'unavailable')
             with self.running() as restarted:
                 self.assertFalse(restarted()['maintenance'])
             batch = self.marker.parent/json.loads(self.marker.read_bytes())['batch']
             (batch/'catalogue/history.json').write_text('[{}]')
-            self.assertTrue(get()['maintenance'])
+            self.assertEqual(get(expected=503)['mode'], 'unavailable')
             self.command('hold')
             self.assertFalse(self.marker.exists())
             self.assertTrue((batch/'work/goldbach.sqlite3').exists())
@@ -118,10 +118,10 @@ class ApprovalTests(ApprovalFixture):
             get('/api/track', 'POST', 200, payload)
             get('/auth/zhihu')
             with self.running() as second:
-                self.assertTrue(second()['maintenance'])
+                self.assertEqual(second(expected=503)['mode'], 'unavailable')
                 second('/api/track', 'POST', 503, payload)
             with self.running('a' * 40) as other:
-                self.assertTrue(other()['maintenance'])
+                self.assertEqual(other(expected=503)['mode'], 'unavailable')
         work = self.marker.parent / json.loads(binding.read_bytes())['batch'] / 'work'
         with self.running() as restarted:
             self.assertTrue(restarted()['writes_enabled'])
@@ -136,6 +136,7 @@ class ApprovalTests(ApprovalFixture):
             self.command('open-readonly', *options, ok=False)
             key.write_bytes(b'x' * 32)
             self.command('open', '--confirm-writers-stopped', ok=False)
+            self.assertTrue(restarted()['maintenance'])
             key.write_bytes(b'k' * 32)
             self.command('open', '--confirm-writers-stopped')
             self.assertTrue(restarted()['writes_enabled'])
@@ -174,6 +175,6 @@ class ApprovalTests(ApprovalFixture):
         self.assertFalse(self.marker.exists())
         self.marker.write_text('{')
         with self.running() as get:
-            self.assertTrue(get()['maintenance'])
+            self.assertEqual(get(expected=503)['mode'], 'unavailable')
             get('/api/tasks', expected=503)
         self.assertFalse((self.control/'verdicts.sqlite3').exists())

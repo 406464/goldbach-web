@@ -49,12 +49,16 @@ threading.Thread.start = checked_start
 
 class MaintenanceRuntimeTests(unittest.TestCase):
     @contextmanager
-    def runtime(self, environment):
+    def runtime(self, environment, *, held=True):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = root / "state"
             for directory in (state, root / "credentials", root / "data", root / "release"):
                 directory.mkdir()
+            if held:
+                subprocess.run([sys.executable, '-B', str(ROOT/'ops/phase1_gate.py'), 'hold',
+                                '--environment', environment, '--state-dir', str(state), '--site-sha', SHA],
+                               check=True, capture_output=True)
             if environment == "staging":
                 (root / "credentials/staging-basic").write_bytes(b"staging:fixture")
             (root / "sitecustomize.py").write_text(AUDIT, encoding="utf-8")
@@ -123,6 +127,15 @@ class MaintenanceRuntimeTests(unittest.TestCase):
                         self.assertNotIn(b"<script", body.lower())
                         self.assertNotIn("Set-Cookie", result)
                     self.request(connect, "HEAD", "/", 200, headers)
+
+    def test_empty_unapproved_site_fails_health_without_advertising_manual_maintenance(self):
+        with self.runtime('production', held=False) as connect:
+            for path in ('/', '/api/tasks', '/health'):
+                _, body = self.request(connect, 'GET', path, 503)
+                self.assertNotIn('服务器维护中'.encode(), body)
+                if path == '/health':
+                    self.assertFalse(json.loads(body)['maintenance'])
+                    self.assertFalse(json.loads(body)['writes_enabled'])
 
     def test_every_request_stays_out_of_the_app(self):
         with self.runtime("production") as connect:

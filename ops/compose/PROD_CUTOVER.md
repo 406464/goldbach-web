@@ -2,6 +2,8 @@
 
 > **Three-database cutover.** The slot and legacy rollback commands below only change code or routing. Once a writable three-database set is bound, stop automatic releases, drain writers with the [maintenance procedure](../../docs/phase1-maintenance.md) and [verify a full checkpoint](../../docs/phase1-recovery.md). Never switch directly to a legacy slot, legacy service or a pre-cutover snapshot. Confirm code and data compatibility before re-opening.
 
+For ordinary releases after migration, see the [staging and production three-database release procedure](THREE_DB_RELEASES.md). The CI-gated main publisher validates the standby before switching. Only an operator changes manual maintenance.
+
 ## Architecture
 - **Pre-warmed isolated directory**: `/opt/goldbach-web-compose/` (completely separate from legacy `/opt/goldbach-web/`).
 - **Image**: `goldbach-prod:runtime` (built from `Goldbach-Proofs/goldbach-web` `main`, `mem_limit: 1024m`, `read_only: true`, `network_mode: host` for loopback proxy `127.0.0.1:7890` to `github.com` OAuth while binding zero TCP ports — inbound enters solely via the bind-mounted Unix socket).
@@ -35,7 +37,7 @@ Install the reviewed `compose.prod.yaml` and rebuild the production runtime imag
 - **CI-gated automatic release (`goldbach-prod-release.timer`, every 2 minutes)**:
   - Polls `Goldbach-Proofs/goldbach-web` `main` via `git ls-remote` (zero REST API quota when unchanged).
   - When a new commit lands on `main`, verifies GitHub Actions `web/checks` passed on that exact SHA, extracts the tarball into `/opt/goldbach-web-compose/releases/<sha>`, and promotes atomically via `/usr/local/sbin/goldbach-prod-slot.sh deploy <sha>`.
-  - Writes release receipts to `/opt/goldbach-web-compose/receipt/prod-release-status.json` and retains the latest 5 releases.
+  - Writes release receipts to `/opt/goldbach-web-compose/receipt/prod-release-status.json` and retains the latest 5 releases. A compatible active slot inherits the approved three-database set after its private preview and exclusive writer handover.
 - **Catalogue & proof-base hot-reload**:
   - `goldbach-catalogue.timer` (`/opt/goldbach-web/publish_catalogue.py`) detects Compose mode and triggers `goldbach-compose-data.service` instead of restarting legacy `goldbach-web.service`; the active container hot-reloads `/content/current` automatically on the next request.
 - **Operator commands**:
@@ -43,14 +45,16 @@ Install the reviewed `compose.prod.yaml` and rebuild the production runtime imag
   # Inspect active slot, SHA, and /health
   sudo /usr/local/sbin/goldbach-prod-slot.sh status
 
-  # Zero-downtime rollback to previous slot/SHA (automatically sets hold_sha so the timer will not re-promote it)
+  # Legacy unbound layout only. Never use this shortcut for a bound three-database site.
   sudo /usr/local/sbin/goldbach-prod-slot.sh rollback
 
   # Resume auto-release after a rollback or failed SHA
   sudo /usr/local/sbin/goldbach-prod-release.py --resume
   ```
 
-## Emergency Rollback (<10s back to legacy OR atomic blue/green switch)
+## Historical rollback for the unbound legacy layout
+
+Once a three-database writer is bound, skip this entire section. Use the [checkpoint and recovery procedure](../../docs/phase1-recovery.md) to preserve later writes.
 - **Preferred dual-slot rollback (health-gated + `hold_sha` protection)**:
   ```bash
   sudo /usr/local/sbin/goldbach-prod-slot.sh rollback

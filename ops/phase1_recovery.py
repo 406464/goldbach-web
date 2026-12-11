@@ -219,6 +219,9 @@ def backup(state, env, output):
         clone(root, dest, doc)
         copy_assets(state, data)
         copy_verified(root / 'approval.json', dest / 'approval.json', writer.digest(root / 'approval.json'))
+        hold = writer.manual_hold_path(state, env)
+        if os.path.lexists(hold):
+            copy_verified(hold, writer.manual_hold_path(data, env), writer.digest(hold))
         writer.atomic_json(writer.pin_path(data, env), writer.pin(doc))
         writer.atomic_json(writer.writer_path(data, env), doc)
         writer.verify_hold(root, doc)

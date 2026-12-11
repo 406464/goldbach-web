@@ -6,7 +6,7 @@ from pathlib import Path
 import socket
 import socketserver
 import sys
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Thread, local
 from uuid import uuid4
 sys.path.insert(0, "/app/ops")
 from runtime import request_handler
@@ -37,6 +37,8 @@ class Gateway(socketserver.UnixStreamServer):
             queued = int(max_queued)
         if queued < 0:
             raise ValueError("max_queued must be >= 0")
+        self.route_active = None
+        self.connection = local()
         self._max_queued = queued
         self._pending_slots = BoundedSemaphore(workers + queued)
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="http-worker")
@@ -56,13 +58,15 @@ class Gateway(socketserver.UnixStreamServer):
             self._reject_overloaded(request)
             return
         try:
-            self._pool.submit(self.process_request_thread, request, client_address)
+            arrived_active = self.route_active is not None and self.route_active()
+            self._pool.submit(self.process_request_thread, request, client_address, arrived_active)
         except BaseException:
             self._pending_slots.release()
             self.shutdown_request(request)
             raise
 
-    def process_request_thread(self, request, client_address):
+    def process_request_thread(self, request, client_address, arrived_active):
+        self.connection.arrived_active = arrived_active
         try:
             self.finish_request(request, client_address)
         except Exception:
@@ -102,7 +106,7 @@ def connect_to(path):
     return conn
 
 
-def serve_slot(path):
+def serve_slot(path, *, active_socket=Path('/routing/active.sock')):
     candidate = path.with_name(f".site-{uuid4().hex}.sock")
     route_fd = None
     try:
@@ -112,7 +116,10 @@ def serve_slot(path):
                 from phase1_writer import owns_socket
 
                 own_socket = candidate.stat()
-                runtime.phase1.is_active = lambda: owns_socket("/routing/active.sock", own_socket)
+                runtime.phase1.is_active = lambda: owns_socket(active_socket, own_socket)
+                runtime.phase1.scratch = path.parent
+                runtime.phase1.route = active_socket
+                server.route_active = runtime.phase1.is_active
             if (os.getenv("WEB_ENV") in ("staging", "production") and os.getenv("GOLDBACH_ANALYTICS_DSN")
                     and os.path.isdir("/routing")):
                 import runtime
