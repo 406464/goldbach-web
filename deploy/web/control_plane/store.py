@@ -592,7 +592,7 @@ class PlatformStore:
         if not clean or len(clean) > 64:
             raise StoreError("invalid_handle", "handle must be 1..64 characters")
         with self._tx():
-            row = self._conn.execute("SELECT * FROM actors WHERE handle = ?", (clean,)).fetchone()
+            row = self._conn.execute("SELECT * FROM actors WHERE lower(handle) = lower(?)", (clean,)).fetchone()
             if row:
                 return dict(row)
             now = int(time.time())

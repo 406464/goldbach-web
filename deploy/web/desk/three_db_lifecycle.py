@@ -86,6 +86,10 @@ def _connect(path, write=False):
     # The macOS system SQLite cannot always open a clean WAL database with
     # mode=ro before the first -shm exists. rw never creates a missing database.
     # Only working copies pass _paths. Readers still forbid every SQL write.
+    from ..core_postgres import connect
+    pg = connect(path, read_only=not write)
+    if pg is not None:
+        return pg
     db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")

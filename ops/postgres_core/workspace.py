@@ -1,0 +1,90 @@
+"""Materialize a portable held core or promote it to a new PostgreSQL namespace."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import uuid
+
+if __package__.startswith("ops."):
+    from deploy.web import core_postgres
+else:
+    from web import core_postgres
+from .schema import ident, read_schema
+from .transfer import export_sqlite, import_sqlite, sqlite_source
+
+
+def owner():
+    import psycopg
+    return psycopg.connect(Path("/run/secrets/goldbach-core-owner").read_text().strip(), autocommit=True)
+
+
+def change_receipt(core, schema):
+    receipt = core.parent / "workspace.json"
+    doc = json.loads(receipt.read_bytes())
+    if schema:
+        doc["postgres_schema"] = schema
+    else:
+        del doc["postgres_schema"]
+    receipt.write_text(json.dumps(doc, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def materialize(work):
+    core = work / "goldbach.sqlite3"
+    target = core_postgres.binding(core)
+    if not target:
+        return
+    candidate = work / ".exported.sqlite3"
+    with closing(core_postgres.raw_connection(core,target,read_only=True)) as pg:
+        counts = export_sqlite(core,candidate,pg,target[0])
+    os.replace(candidate,core)
+    change_receipt(core,None)
+    return counts
+
+
+def promote(work):
+    import psycopg
+    core = work / "goldbach.sqlite3"
+    if core_postgres.binding(core):
+        raise ValueError("Already bound to PostgreSQL")
+    schema = "core_" + uuid.uuid4().hex
+    dsn = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "core-postgres").read_text().strip()
+    with closing(psycopg.connect(dsn, autocommit=True)) as web, closing(owner()) as pg:
+        role, database = web.execute("SELECT current_user,current_database()").fetchone()
+        if database != pg.execute("SELECT current_database()").fetchone()[0]:
+            raise ValueError("Application and migration databases differ")
+        counts = import_sqlite(core,pg,schema,role)
+        # An older SQLite-only release must fail its workspace check before starting any writer.
+        # Keep only the verified DDL for portable exports. No stale business rows can be served.
+        template = work / ".core-template.sqlite3"
+        with closing(sqlite_source(core)) as sl, closing(sqlite3.connect(template)) as empty:
+            objects,tables = read_schema(sl)
+            for t in tables:
+                empty.execute(t.ddl)
+            for kind in ("index","view","trigger"):
+                for ddl in objects[kind].values():
+                    empty.execute(ddl)
+            empty.execute("PRAGMA journal_mode=WAL")
+        os.replace(template,core)
+        change_receipt(core,schema)
+        with closing(core_postgres.raw_connection(core,core_postgres.binding(core),read_only=True)):
+            pass
+    return counts
+
+
+def generation(core):
+    target = core_postgres.binding(core)
+    if target:
+        with closing(core_postgres.raw_connection(core,target,read_only=True)) as pg:
+            value = pg.execute("SELECT generation FROM core_authority WHERE singleton").fetchone()
+            if not value:
+                raise ValueError("Retired core writer")
+            return f"{target[0]}:{value[0]}"
+
+
+def set_writable(schema, generation, writable):
+    with closing(owner()) as pg:
+        updated = pg.execute(f"UPDATE {ident(schema)}.core_authority SET writable=%s WHERE singleton AND generation=%s",
+                             (writable, generation))
+        if updated.rowcount != 1:
+            raise ValueError("PostgreSQL core changed after the maintenance seal")

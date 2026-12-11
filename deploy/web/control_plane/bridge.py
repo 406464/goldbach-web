@@ -676,7 +676,12 @@ def _merged_workspace(app, store):
     with store._lock:
         db = store._conn
         _require_binding(not db.in_transaction, "请先提交控制面事务，禁止在写锁内回调")
-        filename = next((r[2] for r in db.execute("PRAGMA database_list") if r[1] == "main"), "")
+        from ..core_postgres import Connection, binding
+        if isinstance(db, Connection):
+            _require_binding(binding(service.core_path) == (db.schema, db.workspace))
+            filename = db.path
+        else:
+            filename = next((r[2] for r in db.execute("PRAGMA database_list") if r[1] == "main"), "")
         _require_binding(filename and Path(filename).resolve() == service.core_path
                          and service._identity(db) == service._workspace,
                          "三库回调只能读取同批次的核心工作副本")

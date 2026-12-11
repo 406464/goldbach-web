@@ -32,7 +32,7 @@ def extract(root, sha):
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             tmp=Path(tmp)
             blob=tmp/"web.tgz"
-            subprocess.run(["curl","-fsSL","--max-time","50","--max-filesize","16000000","-o",str(blob),
+            subprocess.run(["curl","-fsSL","--connect-timeout","12","--max-time","180","--max-filesize","16000000","-o",str(blob),
                             "https://codeload.github.com/Goldbach-Proofs/goldbach-web/tar.gz/"+sha],check=True)
             prefix="goldbach-web-"+sha
             with tarfile.open(blob,"r:gz") as tar:

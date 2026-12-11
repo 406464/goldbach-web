@@ -386,12 +386,18 @@ def catalogue_bindings(desk, openings, *, sync):
 def transaction(lifecycle, desk, *, write=False):
     """Set up views before acquiring the single writer lock."""
     path, _ = _paths(lifecycle.core_path.parent)
-    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)) as db:
+    from ..core_postgres import connect
+    from .postgres_scope import PostgresDesk
+    pg = connect(path, read_only=not write)
+    with closing(pg or sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)) as db:
         if lifecycle._identity(db) != lifecycle._workspace:
             raise LifecycleError('工作副本批次不匹配')
         db.row_factory = sqlite3.Row
-        db.execute('PRAGMA synchronous=FULL')
-        scope = scoped_connection(db, desk, write=write)
+        if pg is None:
+            db.execute('PRAGMA synchronous=FULL')
+            scope = scoped_connection(db, desk, write=write)
+        else:
+            scope = PostgresDesk(db, desk, write)
         with db_write_lock(path) if write else nullcontext(), db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield scope

@@ -1,0 +1,169 @@
+"""Transactional offline copy. Callers own the writer lock and publish the resulting binding."""
+from contextlib import closing
+from decimal import Decimal
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+
+from .schema import ident, index_ddl, read_schema, table_ddl
+
+SQL = Path(__file__).resolve().parent
+
+
+def select_schema(pg, schema):
+    if not re.fullmatch(r"core_[a-f0-9]{32}", schema):
+        raise ValueError("Invalid core schema")
+    pg.execute(f'SET LOCAL search_path TO {ident(schema)}, pg_catalog, pg_temp')
+
+
+def sqlite_source(path):
+    return sqlite3.connect(Path(path).resolve(strict=True).as_uri() + "?mode=ro", uri=True)
+
+
+def row_hash(row):
+    def scalar(value):
+        if isinstance(value, bytes):
+            return {"bytes": value.hex()}
+        if isinstance(value, Decimal):
+            return float(value)
+        return value
+    payload = json.dumps([scalar(v) for v in row], ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode()).digest()
+
+
+def verify_rows(sl, pg, tables):
+    counts = {}
+    for table in tables:
+        query = f"SELECT {table.fields()} FROM {ident(table.name)}"
+        expected = sorted(map(row_hash, sl.execute(query)))
+        with pg.cursor(name="verify_core") as cursor:
+            cursor.execute(query)
+            actual = sorted(map(row_hash, cursor))
+        if actual != expected:
+            raise ValueError(f"Content mismatch in {table.name}")
+        counts[table.name] = len(actual)
+    return counts
+
+
+def check_source(sl):
+    if sl.execute("PRAGMA quick_check").fetchall() != [("ok",)] or sl.execute("PRAGMA foreign_key_check").fetchone():
+        raise ValueError("Source core database failed integrity check")
+
+
+def create_desk_views(pg, schema, role):
+    if __package__.startswith("ops."):
+        from deploy.web.desk.three_db import _TABLES, _VIEWS, _physical
+    else:
+        from web.desk.three_db import _TABLES, _VIEWS, _physical
+
+    scope = "scope_" + schema.removeprefix("core_")
+    pg.execute(f"CREATE SCHEMA {ident(scope)}")
+    pg.execute(f"GRANT USAGE ON SCHEMA {ident(scope)} TO {ident(role)}")
+    for name in sorted(_TABLES | _VIEWS):
+        table = name if name in _VIEWS else _physical(name)
+        fields = [row[0] for row in pg.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s "
+            "ORDER BY ordinal_position", (schema, table))]
+        if not fields or fields[0] != "desk":
+            raise ValueError("Invalid merged table " + table)
+        cols = [ident(c) for c in fields if c not in ("desk","task_rev","lease_seq")]
+        if name == "goldbach_leases":
+            cols.append("lease_seq AS rowid")
+        pg.execute(f"CREATE VIEW {ident(scope)}.{ident(name)} WITH (security_barrier=true) AS "
+                   f"SELECT {','.join(cols)} FROM {ident(schema)}.{ident(table)} "
+                   "WHERE desk=current_setting('goldbach.desk')")
+    pg.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {ident(scope)} TO {ident(role)}")
+
+
+def import_sqlite(source, pg, schema, web_role):
+    """The target namespace must be fresh. Includes index creation and full field verification."""
+    if not re.fullmatch(r"[a-z][a-z_0-9]{0,62}", web_role):
+        raise ValueError("Invalid application role")
+    with closing(sqlite_source(source)) as sl, pg.transaction():
+        sl.execute("BEGIN")
+        check_source(sl)
+        objects, tables = read_schema(sl)
+        select_schema(pg, schema)
+        pg.execute(f"CREATE SCHEMA {ident(schema)}")
+        pg.execute((SQL / "functions.sql").read_text())
+        saved = dict(sl.execute("SELECT name,seq FROM sqlite_sequence"))
+        for t in tables:
+            pg.execute(table_ddl(t))
+            with pg.cursor().copy(f"COPY {ident(t.name)} ({t.fields()}) FROM STDIN") as cp:
+                for row in sl.execute(f"SELECT {t.fields()} FROM {ident(t.name)}"):
+                    cp.write_row(row)
+            if t.identity:
+                hi = max(0, saved.get(t.name, 0), sl.execute(
+                    f"SELECT COALESCE(MAX({ident(t.identity)}),0) FROM {ident(t.name)}").fetchone()[0])
+                pg.execute("SELECT setval(pg_get_serial_sequence(%s,%s), %s, %s)",
+                           (t.name, t.identity, max(1, hi), hi > 0))
+        for ddl in objects["index"].values():
+            pg.execute(index_ddl(ddl))
+        for t, c in (("actors", "handle"), ("tasks", "module"), ("tasks", "file")):
+            pg.execute(f'CREATE UNIQUE INDEX ON {ident(t)} (lower({ident(c)} COLLATE "C"))')
+        for ddl in objects["view"].values():
+            pg.execute(ddl.replace("1.0 * s.numerator", "1.0::double precision * s.numerator"))
+        pg.execute((SQL / "guards.sql").read_text())
+        pg.execute((SQL / "platform.sql").read_text())
+        pg.execute(f"""CREATE VIEW core_catalog AS SELECT relname::text AS name,
+            CASE relkind WHEN 'v' THEN 'view' WHEN 'i' THEN 'index' ELSE 'table' END AS type
+            FROM pg_catalog.pg_class WHERE relnamespace='{schema}'::regnamespace AND relkind IN ('r','v','i')""")
+        create_desk_views(pg, schema, web_role)
+        pg.execute((SQL / "authority.sql").read_text())
+        for t in tables:
+            pg.execute(f"CREATE TRIGGER core_writer_guard BEFORE INSERT OR UPDATE OR DELETE ON {ident(t.name)} "
+                       "FOR EACH STATEMENT EXECUTE FUNCTION core_writer_fence()")
+        grants = ",".join(ident(t.name) for t in tables)
+        role = ident(web_role)
+        pg.execute(f"GRANT USAGE ON SCHEMA {ident(schema)} TO {role}")
+        pg.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {grants} TO {role}")
+        pg.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {ident(schema)} TO {role}")
+        pg.execute(f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {ident(schema)} TO {role}")
+        for t in tables:
+            pg.execute(f"ANALYZE {ident(t.name)}")
+        return verify_rows(sl, pg, tables)
+
+
+def export_sqlite(template, output, pg, schema):
+    """Rebuild a fresh SQLite core including writes and deletions committed on PostgreSQL."""
+    output = Path(output)
+    with closing(sqlite_source(template)) as src:
+        objects, tables = read_schema(src)
+    with output.open("xb"):
+        pass
+    try:
+        with closing(sqlite3.connect(output)) as sl, pg.transaction():
+            pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            select_schema(pg, schema)
+            sl.execute("PRAGMA foreign_keys=ON")
+            sl.execute("BEGIN IMMEDIATE")
+            for t in tables:
+                sl.execute(t.ddl)
+                sql = f"SELECT {t.fields()} FROM {ident(t.name)}"
+                marks = ",".join("?" for _ in t.fields().split(","))
+                with pg.cursor(name="export_core") as cur:
+                    cur.execute(sql)
+                    sl.executemany(f"INSERT INTO {ident(t.name)} ({t.fields()}) VALUES ({marks})", cur)
+                if t.autoincrement:
+                    seq = pg.execute("SELECT pg_get_serial_sequence(%s,%s)", (t.name,t.identity)).fetchone()[0]
+                    # pg_get_serial_sequence returns a server-quoted qualified identifier.
+                    high, used = pg.execute(f"SELECT last_value,is_called FROM {seq}").fetchone()
+                    if used:
+                        sl.execute("DELETE FROM sqlite_sequence WHERE name=?", (t.name,))
+                        sl.execute("INSERT INTO sqlite_sequence(name,seq) VALUES (?,?)", (t.name,high))
+            for kind in ("index","view","trigger"):
+                for ddl in objects[kind].values():
+                    sl.execute(ddl)
+            check_source(sl)
+            counts = verify_rows(sl, pg, tables)
+            sl.commit()
+            if sl.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                raise ValueError("Could not restore SQLite WAL mode")
+            return counts
+    except BaseException:
+        for ext in ("","-wal","-shm","-journal"):
+            Path(str(output) + ext).unlink(missing_ok=True)
+        raise

@@ -398,7 +398,8 @@ def _load_site(snapshot, work):
                         "proof_base_revision":proof_base_rev,
                     }
                     if work is not None:
-                        payload.update(maintenance=False, writes_enabled=True, mode="three-db-readwrite")
+                        backend = "postgresql" if hasattr(app.CONTROL_PLANE.store._conn, "pg") else "sqlite"
+                        payload.update(maintenance=False, writes_enabled=True, mode="three-db-readwrite", core_database=backend)
                     slot=_active_slot()
                     if slot:
                         payload["active_slot"]=slot

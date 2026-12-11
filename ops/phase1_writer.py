@@ -162,6 +162,14 @@ def validate_work(state, doc, root):
         raise ValueError('Working pair identity mismatch')
     for file in (lifecycle.core_path, lifecycle.activity_path):
         with closing(_connect(file)) as db:
+            if hasattr(db, 'pg'):
+                invalid = db.pg.execute("""SELECT 1 FROM pg_constraint WHERE connamespace=to_regnamespace(%s)
+                    AND NOT convalidated UNION ALL SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+                    WHERE c.relnamespace=to_regnamespace(%s) AND NOT i.indisvalid LIMIT 1""",
+                    (db.schema, db.schema)).fetchone()
+                if invalid or lifecycle._identity(db) != lifecycle._workspace:
+                    raise ValueError('PostgreSQL core constraints, indexes or workspace failed validation')
+                continue
             if (db.execute('PRAGMA quick_check').fetchone()[0] != 'ok'
                     or db.execute('PRAGMA foreign_key_check').fetchone() is not None):
                 raise ValueError('Writer database integrity failure')
@@ -292,6 +300,13 @@ def pair_hashes(root, *, checkpoint=False):
             if log.exists() and log.stat().st_size:
                 raise ValueError('停写检查点存在未合并的数据库日志')
         result[name] = digest(path)
+    work = root / 'work'
+    if json.loads((work / 'workspace.json').read_bytes()).get('postgres_schema'):
+        if __package__:
+            from .postgres_core.workspace import generation
+        else:
+            from postgres_core.workspace import generation
+        result['postgres'] = generation(work / 'goldbach.sqlite3')
     return result
 
 

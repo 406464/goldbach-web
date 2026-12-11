@@ -294,7 +294,7 @@ class ScoringMixin:
                 for row in conn.execute("""
                     WITH events AS (
                         SELECT claimed_at AS at, 'claimed' AS kind, gap AS lemma_id,
-                               NULL AS handle, NULL AS pr, NULL AS run_id,
+                               NULL AS handle, CAST(NULL AS BIGINT) AS pr, CAST(NULL AS BIGINT) AS run_id,
                                NULL AS head_sha, NULL AS reason, 0 AS stage, 0 AS branch, rowid AS event_seq
                         FROM goldbach_leases WHERE direct_submission=0
                         UNION ALL
@@ -366,14 +366,14 @@ class ScoringMixin:
                         FROM additional_proofs
                         WHERE counts_as_proof = 1 AND reverified_at <= ? AND original_submitted_at <= ?
                     ), dated AS (
-                        SELECT *, finished_at >= ? AS recent FROM contributions
+                        SELECT *, CASE WHEN finished_at >= ? THEN 1 ELSE 0 END AS recent FROM contributions
                     ), leaders AS (
                         SELECT handle, SUM(proof) AS accepted, SUM(cut) AS cuts, SUM(points) AS points,
                                SUM(recent * points) AS hour_points,
                                MAX(finished_at) AS latest_accepted_at,
                                SUM(recent * proof) AS hour_accepted,
                                SUM(recent * cut) AS hour_cuts,
-                               MAX(CASE WHEN recent THEN finished_at END) AS hour_latest
+                               MAX(CASE WHEN recent=1 THEN finished_at END) AS hour_latest
                         FROM dated GROUP BY handle
                         HAVING SUM(points) > 0 OR SUM(proof) > 0 OR SUM(cut) > 0
                     ), extras AS (
@@ -381,7 +381,7 @@ class ScoringMixin:
                         FROM qualified WHERE actor_pos = 1
                     )
                     SELECT leaders.*, extras.extra
-                    FROM extras LEFT JOIN leaders ON 1
+                    FROM extras LEFT JOIN leaders ON 1=1
                     ORDER BY points DESC, accepted DESC, latest_accepted_at DESC, handle
                 """, (now, now, now, now, now, now, now - 3600)):
                 entry = dict(row)
