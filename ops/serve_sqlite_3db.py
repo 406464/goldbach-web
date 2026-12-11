@@ -24,15 +24,59 @@ def catalogue(db, directory, *, include_desks=()):
     """Keep catalogue order and bytes; project only explicit control-plane changes."""
     if __package__:
         from deploy.web.dep_overlay import load_dependency_overlay
+        from deploy.web.control_plane import policy
         from deploy.web.control_plane.bridge import _normalize_plain_statement, _normalize_brief
     else:
         from web.dep_overlay import load_dependency_overlay
+        from web.control_plane import policy
         from web.control_plane.bridge import _normalize_plain_statement, _normalize_brief
 
     problems = json.loads((directory / 'problems.json').read_bytes())
     if 'goldbach' in problems:
         raise ValueError('重复定义主桌')
     documents = {'goldbach': json.loads((directory / 'gaps.json').read_bytes()), **problems}
+    has_profiles = bool(
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_profiles'").fetchone()
+    )
+    if has_profiles:
+        for row in db.execute(
+            """SELECT d.slug, d.title_zh, d.title_en, d.description_zh, d.description_en,
+                      p.question_zh, p.question_en, p.formula, p.summary_zh, p.summary_en,
+                      p.background_zh, p.background_en, p.materials_json, p.origin
+               FROM desks d JOIN desk_profiles p ON p.slug = d.slug
+               ORDER BY d.created_at ASC, d.slug ASC"""
+        ):
+            slug = row[0]
+            if slug == 'goldbach':
+                continue
+            rec = {
+                'slug': slug,
+                'title_zh': row[1],
+                'title_en': row[2],
+                'description_zh': row[3],
+                'description_en': row[4],
+                'question_zh': row[5],
+                'question_en': row[6],
+                'formula': row[7],
+                'summary_zh': row[8],
+                'summary_en': row[9],
+                'background_zh': row[10],
+                'background_en': row[11],
+                'materials': json.loads(row[12] or '[]'),
+            }
+            if slug not in documents:
+                documents[slug] = policy.build_problem_doc_from_desk(rec)
+            elif row[13] == 'dynamic':
+                base = dict(documents[slug])
+                updated = policy.build_problem_doc_from_desk(rec)
+                for key in ('title', 'summary', 'question', 'formula'):
+                    if updated.get(key):
+                        base[key] = updated[key]
+                if 'background' in updated:
+                    base['background'] = updated['background']
+                if 'materials' in updated:
+                    base['materials'] = updated['materials']
+                documents[slug] = base
     states = dict(db.execute("SELECT slug,visibility FROM desks"))
     visible = {slug for slug, state in states.items() if state == 'public'} | set(include_desks)
     if 'goldbach' not in visible or not visible <= documents.keys() or not visible <= states.keys():

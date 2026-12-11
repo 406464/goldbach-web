@@ -267,6 +267,9 @@ def verify(root, merged, report):
     with readonly(inputs["contributor-links"]) as links:
         if "mirrored_cdn_logos" in objects(links, "table"):
             global_tables["contributor-links"].add("mirrored_cdn_logos")
+    with readonly(inputs["platform"]) as plat:
+        if "desk_profiles" in objects(plat, "table"):
+            global_tables["platform"].add("desk_profiles")
     for name, (target, _) in GLOBAL.items():
         expected[target].update(global_tables[name])
     expected[CORE] |= (DESK_TABLES - {"reductions"}) | {"desk_reductions"} | DYNAMIC | REPLAYS | RECOVERY

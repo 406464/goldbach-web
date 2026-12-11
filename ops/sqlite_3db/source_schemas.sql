@@ -383,6 +383,22 @@ CREATE TABLE mirrored_cdn_logos (
     revision INTEGER NOT NULL
 );
 
+-- [desk-profiles]
+CREATE TABLE desk_profiles (
+    slug TEXT PRIMARY KEY REFERENCES desks(slug) ON DELETE CASCADE,
+    question_zh TEXT NOT NULL DEFAULT '',
+    question_en TEXT NOT NULL DEFAULT '',
+    formula TEXT NOT NULL DEFAULT '',
+    summary_zh TEXT NOT NULL DEFAULT '',
+    summary_en TEXT NOT NULL DEFAULT '',
+    background_zh TEXT NOT NULL DEFAULT '',
+    background_en TEXT NOT NULL DEFAULT '',
+    materials_json TEXT NOT NULL DEFAULT '[]',
+    origin TEXT NOT NULL DEFAULT 'dynamic',
+    created_by TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
 -- [task-display]
 CREATE TABLE display_heartbeat_credits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

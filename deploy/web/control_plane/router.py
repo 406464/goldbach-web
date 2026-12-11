@@ -485,6 +485,10 @@ class ControlPlane:
                         desks_list = self.store.list_desks(include_hidden=False, visibility="public")
                     self._send_json(handler, 200, {"desks": desks_list})
                     return
+                m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)
+                if m:
+                    self._send_json(handler, 200, self.store.get_desk(m.group(1), **task_access()))
+                    return
                 if path == "/api/v1/routes":
                     viewer = optional_auth()
                     scopes = set(viewer.get("scopes", ())) if viewer else set()
@@ -758,15 +762,31 @@ class ControlPlane:
                     self._send_json(handler, 200, res)
                     return
 
+                if path == "/api/v1/desks":
+                    actor = require_auth("publish")
+                    body = self._read_json(handler)
+                    dry_run = bool(body.get("dry_run")) or (q1("dry_run") in ("1", "true", "yes"))
+                    res = self.store.create_desk(
+                        body,
+                        actor_handle=actor["handle"],
+                        is_admin=("admin" in actor["scopes"]),
+                        dry_run=dry_run,
+                    )
+                    if not dry_run and self.app_view is not None and res.get("visibility") == "public":
+                        bridge.invalidate_desk_views(self.app_view, {res["slug"]})
+                    self._send_json(handler, 200 if dry_run else 201, res)
+                    return
+
                 m = re.fullmatch(r"/api/v1/desks/([^/]+)/visibility", path)
                 if m:
-                    actor = require_auth("admin")
+                    actor = require_auth("publish")
                     body = self._read_json(handler)
                     res = self.store.set_desk_visibility(
                         m.group(1),
                         str(body.get("visibility", "")).strip().lower(),
                         actor_handle=actor["handle"],
                         reason=str(body.get("reason", "")),
+                        is_admin=("admin" in actor["scopes"]),
                     )
                     if self.app_view is not None:
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
@@ -954,30 +974,14 @@ class ControlPlane:
                     return
                 m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)
                 if m:
-                    actor = require_auth("admin")
+                    actor = require_auth("publish")
                     body = self._read_json(handler)
-                    if "visibility" in body:
-                        res = self.store.set_desk_visibility(
-                            m.group(1),
-                            str(body["visibility"]).strip().lower(),
-                            actor_handle=actor["handle"],
-                            reason=str(body.get("reason", "")),
-                        )
-                    else:
-                        with self.store._lock:
-                            existing = [d for d in self.store.list_desks(include_hidden=True) if d["slug"] == m.group(1)]
-                            if not existing:
-                                raise StoreError("unknown_desk", f"unknown desk: {m.group(1)!r}", status=404)
-                            cur = existing[0]
-                            res = self.store.upsert_desk(
-                                m.group(1),
-                                title_zh=str(body.get("title_zh", cur["title_zh"])),
-                                title_en=str(body.get("title_en", cur["title_en"])),
-                                desc_zh=str(body.get("description_zh", cur["description_zh"])),
-                                desc_en=str(body.get("description_en", cur["description_en"])),
-                                visibility=str(cur.get("visibility", "public")),
-                                actor_handle=actor["handle"],
-                            )
+                    res = self.store.update_desk(
+                        m.group(1),
+                        body,
+                        actor_handle=actor["handle"],
+                        is_admin=("admin" in actor["scopes"]),
+                    )
                     if self.app_view is not None:
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
                         bridge.invalidate_desk_views(self.app_view, {m.group(1)})

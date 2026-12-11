@@ -116,6 +116,32 @@ END;
 """
 
 
+DESK_SEQUENCE_ENTITIES = (
+    'goldbach_leases',
+    'point_adjustments',
+    'additional_proofs',
+    'dynamic_task_audit',
+    'reward_pools',
+)
+
+DESK_PROFILES_DDL = """
+CREATE TABLE IF NOT EXISTS desk_profiles (
+    slug TEXT PRIMARY KEY REFERENCES desks(slug) ON DELETE CASCADE,
+    question_zh TEXT NOT NULL DEFAULT '',
+    question_en TEXT NOT NULL DEFAULT '',
+    formula TEXT NOT NULL DEFAULT '',
+    summary_zh TEXT NOT NULL DEFAULT '',
+    summary_en TEXT NOT NULL DEFAULT '',
+    background_zh TEXT NOT NULL DEFAULT '',
+    background_en TEXT NOT NULL DEFAULT '',
+    materials_json TEXT NOT NULL DEFAULT '[]',
+    origin TEXT NOT NULL DEFAULT 'dynamic',
+    created_by TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
 def connect_store(service):
     db = sqlite3.connect(service.core_path.as_uri() + '?mode=rw', uri=True, timeout=30,
                          isolation_level=None, check_same_thread=False)
