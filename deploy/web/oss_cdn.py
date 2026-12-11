@@ -64,12 +64,16 @@ def _oss_client(endpoint, identity):
     return oss.Client(cfg)
 
 
+IMMUTABLE_ASSET_KEY_RE = re.compile(r"assets/site/[0-9a-f]{64}/[a-z0-9-]+\.(?:js|css|png|jpg|jpeg|webp|svg)")
+SPONSOR_LOGO_KEY_RE = re.compile(r"uploads/sponsors/[1-9]\d*-\d+\.png")
+
+
 def put(key, body, mime, *, immutable):
     import alibabacloud_oss_v2 as oss
 
-    pattern = r"assets/site/[0-9a-f]{64}/[a-z0-9-]+\.(?:js|css|png|svg)" if immutable else r"uploads/sponsors/[1-9]\d*-\d+\.png"
-    if not re.fullmatch(pattern, key):
-        raise ValueError("Invalid public object key")
+    pattern = IMMUTABLE_ASSET_KEY_RE if immutable else SPONSOR_LOGO_KEY_RE
+    if not pattern.fullmatch(key):
+        raise ValueError(f"Invalid public object key: {key}")
     try:
         oss_client("publisher" if immutable else "media").put_object(oss.PutObjectRequest(
             bucket=BUCKET, key=key, body=body, content_type=mime, forbid_overwrite=immutable,
