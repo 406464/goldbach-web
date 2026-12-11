@@ -5,7 +5,7 @@ from email.message import Message
 import unittest
 from unittest.mock import MagicMock, patch
 
-from deploy.web import community, image_cdn, storage
+from deploy.web import community, image_cdn, oss_cdn, static_release, storage
 
 
 class PublicImageTests(unittest.TestCase):
@@ -94,3 +94,11 @@ class PublicImageTests(unittest.TestCase):
                 version = hashlib.sha256(assets[name]).hexdigest()[:8]
                 self.assertIn(f'"{name}?v={version}"', rendered)
             self.assertIn(f'{image_cdn.ORIGIN}/assets/site/old-bundle/goldbach-icon.svg', rendered)
+
+    def test_all_static_release_assets_match_oss_cdn_key_pattern(self):
+        bundle = "0" * 64
+        assets = static_release.files()
+        self.assertIn("participation-github-star.jpg", assets)
+        for name in assets:
+            key = f"assets/site/{bundle}/{name}"
+            self.assertIsNotNone(oss_cdn.IMMUTABLE_ASSET_KEY_RE.fullmatch(key), f"Rejected asset key: {key}")
