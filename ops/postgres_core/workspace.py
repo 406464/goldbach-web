@@ -1,8 +1,9 @@
 """Materialize a portable held core or promote it to a new PostgreSQL namespace."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import uuid
 
@@ -14,9 +15,64 @@ from .schema import ident, read_schema
 from .transfer import export_sqlite, import_sqlite, sqlite_source
 
 
-def owner():
+OWNER_FILE = Path("/run/secrets/goldbach-core-owner")
+TARGET_FILE = Path("/run/secrets/goldbach-core-target")
+
+
+@contextmanager
+def operator_connections(env):
+    """Check the actual app/owner connections before using elevated privileges."""
     import psycopg
-    return psycopg.connect(Path("/run/secrets/goldbach-core-owner").read_text().strip(), autocommit=True)
+    from psycopg.conninfo import conninfo_to_dict
+
+    app_dsn = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "core-postgres").read_text().strip()
+    owner_dsn = OWNER_FILE.read_text().strip()
+    if os.environ.get("WEB_ENV", env) != env:
+        raise ValueError("Workspace environment differs from WEB_ENV")
+    target = None
+    if env == "production" or TARGET_FILE.exists():
+        target = json.loads(TARGET_FILE.read_bytes())
+        if target["environment"] != env:
+            raise ValueError("Unexpected PostgreSQL target environment")
+
+    if env == "production":
+        for dsn in (app_dsn, owner_dsn):
+            params = conninfo_to_dict(dsn)
+            if (params.get("host") != target["host"] or params.get("dbname") != target["dbname"]
+                    or params.get("port", "5432") != str(target["port"])
+                    or not target["host"] or target["host"].startswith(("/", "@")) or "," in target["host"]
+                    or params.get("sslmode") != "verify-full"):
+                raise ValueError("Production DSNs must pin the approved TCP endpoint and use sslmode=verify-full")
+
+    with closing(psycopg.connect(app_dsn, autocommit=True)) as web, closing(
+        psycopg.connect(owner_dsn, autocommit=True)
+    ) as pg:
+        for conn in (web, pg):
+            info = conn.info
+            if target is not None and (info.host, info.port, info.dbname) != (
+                target["host"], target["port"], target["dbname"]
+            ):
+                raise ValueError("PostgreSQL connection differs from the approved host, port or database")
+            if env == "production":
+                if (not info.host or info.host.startswith(("/", "@"))
+                        or info.get_parameters().get("sslmode") != "verify-full"
+                        or not conn.execute("SELECT ssl FROM pg_catalog.pg_stat_ssl "
+                                            "WHERE pid=pg_backend_pid()").fetchone()[0]):
+                    raise ValueError("Production core requires TCP with sslmode=verify-full")
+        if env == "production" and web.info.user == pg.info.user:
+            raise ValueError("Production app and migration roles must differ")
+        if pg.execute("SELECT pg_is_in_recovery()").fetchone()[0]:
+            raise ValueError("The core migration target must be a primary")
+
+        # Advisory locks are visible only on the same primary, in the same database.
+        key = secrets.randbits(63)
+        with web.transaction():
+            lock_sql = "SELECT pg_catalog.pg_try_advisory_xact_lock(%s)"
+            if not web.execute(lock_sql, (key,)).fetchone()[0]:
+                raise ValueError("Could not reserve the database identity check")
+            if pg.execute(lock_sql, (key,)).fetchone()[0]:
+                raise ValueError("Application and migration databases differ")
+        yield web, pg
 
 
 def change_receipt(core, schema):
@@ -42,17 +98,13 @@ def materialize(work):
     return counts
 
 
-def promote(work):
-    import psycopg
+def promote(work, env):
     core = work / "goldbach.sqlite3"
     if core_postgres.binding(core):
         raise ValueError("Already bound to PostgreSQL")
     schema = "core_" + uuid.uuid4().hex
-    dsn = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "core-postgres").read_text().strip()
-    with closing(psycopg.connect(dsn, autocommit=True)) as web, closing(owner()) as pg:
-        role, database = web.execute("SELECT current_user,current_database()").fetchone()
-        if database != pg.execute("SELECT current_database()").fetchone()[0]:
-            raise ValueError("Application and migration databases differ")
+    with operator_connections(env) as (web, pg):
+        role = web.info.user
         counts = import_sqlite(core,pg,schema,role)
         # An older SQLite-only release must fail its workspace check before starting any writer.
         # Keep only the verified DDL for portable exports. No stale business rows can be served.
@@ -82,8 +134,8 @@ def generation(core):
             return f"{target[0]}:{value[0]}"
 
 
-def set_writable(schema, generation, writable):
-    with closing(owner()) as pg:
+def set_writable(schema, generation, writable, env):
+    with operator_connections(env) as (_, pg):
         updated = pg.execute(f"UPDATE {ident(schema)}.core_authority SET writable=%s WHERE singleton AND generation=%s",
                              (writable, generation))
         if updated.rowcount != 1:

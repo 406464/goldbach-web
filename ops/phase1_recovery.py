@@ -119,7 +119,7 @@ def candidate(state, root, doc, *, preview=False, backend=None):
         clone(root, stage, doc)
         yield stage
         if backend == 'postgresql' or (backend is None and previous_core):
-            pg_core.promote(stage / 'work')
+            pg_core.promote(stage / 'work', doc['environment'])
         hashes = writer.pair_hashes(stage, checkpoint=True)
         allowed = {'work/' + name: writer.digest(stage / 'work' / name)
                    for name in (*writer.DATA_FILES, 'fact-graph.sqlite', 'workspace.json')}
@@ -141,12 +141,12 @@ def candidate(state, root, doc, *, preview=False, backend=None):
             published = True
             if previous_core:
                 schema, high = doc['held_hashes']['postgres'].split(':')
-                pg_core.set_writable(schema, int(high), False)
+                pg_core.set_writable(schema, int(high), False, doc['environment'])
             try:
                 writer.atomic_json(binding, next_doc)
             except BaseException:
                 if previous_core and writer.read_binding(binding, doc['environment']) == doc:
-                    pg_core.set_writable(schema, int(high), True)
+                    pg_core.set_writable(schema, int(high), True, doc['environment'])
                 raise
     finally:
         if not published:
