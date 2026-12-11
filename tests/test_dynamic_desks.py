@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from deploy.web.control_plane import policy
 from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
 from ops import migrate_sqlite_3db as migrate_cli, phase1_reverse, serve_sqlite_3db
@@ -221,18 +222,20 @@ class DynamicDeskGovernanceTests(unittest.TestCase):
         self.assertEqual(st, 409)
 
     def test_validation_rejects_bad_slugs_materials_and_route_feeds(self):
-        for bad_slug in ("goldbach", "platform", "verdicts", "BadUpper", "with-2-digit", "a" * 33):
+        for bad_slug in ("goldbach", "platform", "verdicts", "cuts", "BadUpper", "with-2-digit", "a" * 33):
             st, _ = self._call("POST", "/api/v1/desks", _sample_desk(slug=bad_slug), token=self.publish_tok)
             self.assertEqual(st, 400, f"expected 400 for slug {bad_slug!r}, got {st}")
 
-        st, _ = self._call(
-            "POST",
-            "/api/v1/desks",
-            _sample_desk(materials=[{"zh": "坏链接", "en": "Bad", "url": "javascript:alert(1)"}]),
-            token=self.publish_tok,
-        )
-        self.assertEqual(st, 400)
+        for bad_url in ("javascript:alert(1)", "http://", "https://", "https://example.com/has space"):
+            st, _ = self._call(
+                "POST",
+                "/api/v1/desks",
+                _sample_desk(materials=[{"zh": "坏链接", "en": "Bad", "url": bad_url}]),
+                token=self.publish_tok,
+            )
+            self.assertEqual(st, 400, f"expected 400 for url {bad_url!r}, got {st}")
 
+        # Self-cycle in routes[].feeds rejected
         st, _ = self._call(
             "POST",
             "/api/v1/desks",
@@ -243,66 +246,188 @@ class DynamicDeskGovernanceTests(unittest.TestCase):
         )
         self.assertEqual(st, 400)
 
+        # Multi-node cycle in routes[].feeds rejected
+        st, err = self._call(
+            "POST",
+            "/api/v1/desks",
+            _sample_desk(
+                routes=[
+                    {"id": "r1", "title_zh": "路线1", "title_en": "R1", "feeds": ["r2"]},
+                    {"id": "r2", "title_zh": "路线2", "title_en": "R2", "feeds": ["r1"]},
+                ]
+            ),
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 400, err)
+
+        # Duplicate acyclic feeds are deduplicated cleanly
+        st, created = self._call(
+            "POST",
+            "/api/v1/desks",
+            _sample_desk(
+                slug="acyclic-lab",
+                routes=[
+                    {"id": "r1", "title_zh": "路线1", "title_en": "R1", "feeds": ["r2", "r2"]},
+                    {"id": "r2", "title_zh": "路线2", "title_en": "R2", "feeds": []},
+                ],
+            ),
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 201, created)
+        feeds_by_id = {r["id"]: r["feeds"] for r in created["routes"]}
+        self.assertEqual(feeds_by_id["r1"], ["r2"])
+
+    def test_dynamic_desk_quota_enforced(self):
+        with patch.object(policy, "MAX_DYNAMIC_DESKS", 2):
+            for slug in ("alpha-lab", "beta-lab"):
+                st, res = self._call("POST", "/api/v1/desks", _sample_desk(slug=slug), token=self.publish_tok)
+                self.assertEqual(st, 201, res)
+
+            # Both dry_run and real POST reject when quota is reached
+            st, dry_err = self._call(
+                "POST", "/api/v1/desks?dry_run=1", _sample_desk(slug="gamma-lab"), token=self.publish_tok
+            )
+            self.assertEqual(st, 409, dry_err)
+            self.assertEqual(dry_err["error"], "desk_limit_exceeded")
+
+            st, err = self._call("POST", "/api/v1/desks", _sample_desk(slug="gamma-lab"), token=self.publish_tok)
+            self.assertEqual(st, 409, err)
+            self.assertEqual(err["error"], "desk_limit_exceeded")
+
+            # Soft-deleting one active dynamic desk frees a quota slot
+            st, _ = self._call("DELETE", "/api/v1/desks/beta-lab", {}, token=self.admin_tok)
+            self.assertEqual(st, 200)
+            st, created = self._call("POST", "/api/v1/desks", _sample_desk(slug="gamma-lab"), token=self.publish_tok)
+            self.assertEqual(st, 201, created)
+
+    def test_seed_desk_profile_cannot_be_mutated_via_patch(self):
+        for payload in (
+            {"formula": "x = 1"},
+            {"materials": []},
+            {"question_zh": "新问题"},
+            {"summary_en": "new summary"},
+        ):
+            st, err = self._call("PATCH", "/api/v1/desks/erdos", payload, token=self.admin_tok)
+            self.assertEqual(st, 409, f"expected 409 for {payload}, got {st}: {err}")
+            self.assertEqual(err["error"], "immutable_seed_profile")
+
+        # Title-only PATCH by admin on seed desk still works without writing desk_profiles
+        st, ok = self._call("PATCH", "/api/v1/desks/erdos", {"title_zh": "埃尔德什研究台"}, token=self.admin_tok)
+        self.assertEqual(st, 200, ok)
+        with self.store._lock:
+            has_profiles = self.store._has_desk_profiles_locked()
+            if has_profiles:
+                row = self.store._conn.execute("SELECT 1 FROM desk_profiles WHERE slug = 'erdos'").fetchone()
+                self.assertIsNone(row)
+
 
 class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
     """Verify dynamic desk creation under real three-db workspace + catalogue reload + lossless reverse export."""
 
+    def _build_three_db_fixture(self, parent: Path) -> tuple[Path, Path, Path]:
+        root = parent / "backup_snap"
+        state = root / "state"
+        platform_db = state / "control-plane" / "platform.sqlite3"
+        graph_db = root / "content" / "current" / "fact-graph.sqlite"
+        merged = parent / "merged"
+        work = parent / "work"
+
+        paths = {s: state / (s + ".sqlite3") for s in schema.SOURCES}
+        paths.update({"platform": platform_db, "fact-graph": graph_db})
+        for name, path in paths.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(path)) as db, db:
+                schema.create_empty(db, name, include_recovery=(name == "erdos"))
+                if name == "platform":
+                    db.executemany(
+                        "INSERT INTO desks(slug,title_zh,title_en,created_at) VALUES(?,'','',0)",
+                        [(convert.slug(s),) for s in schema.DESKS],
+                    )
+                elif name == "fact-graph":
+                    db.executemany(
+                        "INSERT INTO meta VALUES(?,?)",
+                        [("built_at", "2026-12-10T00:00:00Z"), ("node_count", "0"), ("edge_count", "0")],
+                    )
+
+        snapshot_dir = graph_db.parent
+        gap = json.loads((ROOT / "tests/fixtures/gaps.json").read_bytes())["gaps"][0]
+        (snapshot_dir / "gaps.json").write_text(json.dumps({"gaps": [gap]}), encoding="utf-8")
+        (snapshot_dir / "problems.json").write_text("{}", encoding="utf-8")
+        (snapshot_dir / "history.json").write_text("[]", encoding="utf-8")
+        (snapshot_dir / "revision").write_text("a" * 40, encoding="utf-8")
+        (snapshot_dir / "verified-imports.json").write_text("{}", encoding="utf-8")
+
+        with closing(sqlite3.connect(platform_db)) as db, db:
+            db.execute("UPDATE desks SET visibility='reserve' WHERE slug!='goldbach'")
+            db.execute(
+                """INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,
+                                     origin,opened_at,created_at,updated_at)
+                   VALUES(?,'goldbach',?,?,?,?,'seed',1,1,1)""",
+                (
+                    gap["id"],
+                    gap["module"],
+                    gap["file"],
+                    gap["statement"],
+                    hashlib.sha256(gap["statement"].encode()).hexdigest(),
+                ),
+            )
+        with closing(sqlite3.connect(paths["verdicts"])) as db, db:
+            db.execute("INSERT INTO goldbach_task_openings VALUES(?,1)", (gap["id"],))
+
+        migrate_cli.migrate(state, platform_db, graph_db, merged, root)
+        prepare_three_db(merged, work)
+        return work, snapshot_dir, root
+
+    def _boot_three_db_server(self, parent: Path, work: Path, snapshot_dir: Path, mod_name: str):
+        state_dir = parent / "runtime-state"
+        creds_dir = parent / "creds"
+        state_dir.mkdir(exist_ok=True)
+        creds_dir.mkdir(exist_ok=True)
+        (state_dir / "ip-count.key").write_bytes(b"0" * 32)
+        (creds_dir / "webhook").write_bytes(b"test-webhook-secret")
+
+        env_patch = patch.dict(
+            os.environ,
+            {
+                "STATE_DIRECTORY": str(state_dir),
+                "CREDENTIALS_DIRECTORY": str(creds_dir),
+                "PUBLIC_ORIGIN": "http://127.0.0.1",
+                "WEB_ENV": "local",
+                "GOLDBACH_STATIC_CDN": "0",
+                "GOLDBACH_IMAGE_CDN": "0",
+            },
+            clear=False,
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        deploy_dir = str(ROOT / "deploy")
+        if deploy_dir not in sys.path:
+            sys.path.insert(0, deploy_dir)
+            self.addCleanup(lambda: sys.path.remove(deploy_dir) if deploy_dir in sys.path else None)
+
+        with closing(sqlite3.connect(work / convert.CORE)) as rdb:
+            rdb.row_factory = sqlite3.Row
+            documents = serve_sqlite_3db.catalogue(rdb, snapshot_dir)
+
+        spec = importlib.util.spec_from_file_location(mod_name, ROOT / "deploy" / "server.py")
+        mod = importlib.util.module_from_spec(spec)
+        mod.THREE_DB_DIR = work
+        mod.MERGED_CATALOGUES = documents
+        mod.DESK_CATALOGUE = lambda db, slug: serve_sqlite_3db.catalogue(db, snapshot_dir, include_desks=(slug,))
+        mod.DATA_SNAPSHOT = snapshot_dir
+        mod.VERIFIED_IMPORTS_MAP = {}
+        spec.loader.exec_module(mod)
+        self.addCleanup(mod.stop_background_threads)
+        mod.CONTROL_PLANE.ci_v4_dispatcher.stop()
+        return mod
+
     def test_dynamic_desk_three_db_sequences_catalogue_and_reverse_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp).resolve()
-            root = parent / "backup_snap"
-            state = root / "state"
-            platform_db = state / "control-plane" / "platform.sqlite3"
-            graph_db = root / "content" / "current" / "fact-graph.sqlite"
-            merged = parent / "merged"
-            work = parent / "work"
+            work, snapshot_dir, _ = self._build_three_db_fixture(parent)
             cp_attach = parent / "cp-attach"
             restored = parent / "restored"
-
-            paths = {s: state / (s + ".sqlite3") for s in schema.SOURCES}
-            paths.update({"platform": platform_db, "fact-graph": graph_db})
-            for name, path in paths.items():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with closing(sqlite3.connect(path)) as db, db:
-                    schema.create_empty(db, name, include_recovery=(name == "erdos"))
-                    if name == "platform":
-                        db.executemany(
-                            "INSERT INTO desks(slug,title_zh,title_en,created_at) VALUES(?,'','',0)",
-                            [(convert.slug(s),) for s in schema.DESKS],
-                        )
-                    elif name == "fact-graph":
-                        db.executemany(
-                            "INSERT INTO meta VALUES(?,?)",
-                            [("built_at", "2026-12-10T00:00:00Z"), ("node_count", "0"), ("edge_count", "0")],
-                        )
-
-            snapshot_dir = graph_db.parent
-            gap = json.loads((ROOT / "tests/fixtures/gaps.json").read_bytes())["gaps"][0]
-            (snapshot_dir / "gaps.json").write_text(json.dumps({"gaps": [gap]}), encoding="utf-8")
-            (snapshot_dir / "problems.json").write_text("{}", encoding="utf-8")
-            (snapshot_dir / "history.json").write_text("[]", encoding="utf-8")
-            (snapshot_dir / "revision").write_text("a" * 40, encoding="utf-8")
-            (snapshot_dir / "verified-imports.json").write_text("{}", encoding="utf-8")
-
-            with closing(sqlite3.connect(platform_db)) as db, db:
-                db.execute("UPDATE desks SET visibility='reserve' WHERE slug!='goldbach'")
-                db.execute(
-                    """INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,
-                                         origin,opened_at,created_at,updated_at)
-                       VALUES(?,'goldbach',?,?,?,?,'seed',1,1,1)""",
-                    (
-                        gap["id"],
-                        gap["module"],
-                        gap["file"],
-                        gap["statement"],
-                        hashlib.sha256(gap["statement"].encode()).hexdigest(),
-                    ),
-                )
-            with closing(sqlite3.connect(paths["verdicts"])) as db, db:
-                db.execute("INSERT INTO goldbach_task_openings VALUES(?,1)", (gap["id"],))
-
-            migrate_cli.migrate(state, platform_db, graph_db, merged, root)
-            prepare_three_db(merged, work)
 
             store = PlatformStore(cp_attach, three_db_dir=work)
             try:
@@ -340,6 +465,155 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
             with closing(sqlite3.connect(restored / "control-plane" / "platform.sqlite3")) as rdb:
                 prow = rdb.execute("SELECT formula, origin FROM desk_profiles WHERE slug='collatz-lab'").fetchone()
                 self.assertEqual(prow, ("T(n) = n/2 or 3n+1", "dynamic"))
+
+    def test_three_db_live_server_create_public_and_metadata_patch_preserves_board_cache(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        parent = Path(tmp_dir.name).resolve()
+        work, snapshot_dir, _ = self._build_three_db_fixture(parent)
+        mod = self._boot_three_db_server(parent, work, snapshot_dir, "goldbach_server_3db_create_test")
+
+        from http.server import ThreadingHTTPServer
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+        port = httpd.server_port
+        self.addCleanup(httpd.server_close)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.shutdown)
+
+        def call(method: str, path: str, *, body: dict | None = None, token: str = "") -> tuple[int, bytes]:
+            headers = {}
+            data = None
+            if body is not None:
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            try:
+                with urlopen(req, timeout=10) as resp:
+                    return resp.status, resp.read()
+            except HTTPError as exc:
+                return exc.code, exc.read()
+
+        pub_tok = mod.CONTROL_PLANE.store.issue_token("desk-publisher", ["publish"])["token"]
+
+        # 1. Direct POST visibility=public under real three-db mode mounts after COMMIT (no 409 Unknown desk)
+        latex_title = r"黎曼 \zeta(s) 与 \1 研究台"
+        st, raw = call(
+            "POST",
+            "/api/v1/desks",
+            body=_sample_desk(
+                slug="riemann-lab",
+                title_zh=latex_title,
+                visibility="public",
+                background_zh="初始背景",
+                background_en="Initial background",
+                materials=[{"zh": "论文", "en": "Paper", "url": "https://arxiv.org/abs/1909.03562"}],
+            ),
+            token=pub_tok,
+        )
+        self.assertEqual(st, 201, raw)
+        self.assertIn("riemann-lab", mod.DESKS)
+        self.assertIn("riemann-lab", mod.PROBLEMS)
+        with mod.DESKS["riemann-lab"].transaction() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM goldbach_leases").fetchone()[0], 0)
+
+        # Backslash/LaTeX title renders cleanly without re.sub template errors
+        st, html_bytes = call("GET", "/problems/riemann-lab/?lang=zh")
+        self.assertEqual(st, 200)
+        self.assertIn(latex_title, html_bytes.decode("utf-8"))
+
+        # 2. Metadata-only PATCH updates PROBLEMS and clears optional fields without flushing global BoardCache
+        mod.board_snapshot(mod.DESK)
+        cache_before = mod.BOARD_CACHE
+        goldbach_gen_before = mod.BOARD_CACHE.gen.get(mod.DESK, 0)
+
+        st, raw = call(
+            "PATCH",
+            "/api/v1/desks/riemann-lab",
+            body={
+                "title_zh": "黎曼新标题",
+                "background_zh": "",
+                "background_en": "",
+                "materials": [],
+            },
+            token=pub_tok,
+        )
+        self.assertEqual(st, 200, raw)
+        self.assertIs(mod.BOARD_CACHE, cache_before)
+        self.assertEqual(mod.BOARD_CACHE.gen.get(mod.DESK, 0), goldbach_gen_before)
+        self.assertEqual(mod.PROBLEMS["riemann-lab"]["title"]["zh"], "黎曼新标题")
+        self.assertNotIn("background", mod.PROBLEMS["riemann-lab"])
+        self.assertNotIn("materials", mod.PROBLEMS["riemann-lab"])
+
+        reloaded = serve_sqlite_3db.catalogue(mod.CONTROL_PLANE.store._conn, snapshot_dir)
+        self.assertNotIn("background", reloaded["riemann-lab"])
+        self.assertNotIn("materials", reloaded["riemann-lab"])
+
+    def test_three_db_reserve_promotion_clears_profile_and_maps_approved_routes(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        parent = Path(tmp_dir.name).resolve()
+        work, snapshot_dir, _ = self._build_three_db_fixture(parent)
+        mod = self._boot_three_db_server(parent, work, snapshot_dir, "goldbach_server_3db_promote_test")
+
+        store = mod.CONTROL_PLANE.store
+        created = store.create_desk(
+            _sample_desk(
+                slug="zeta-lab",
+                visibility="reserve",
+                background_zh="旧背景",
+                background_en="Old background",
+                materials=[{"zh": "论文", "en": "Paper", "url": "https://arxiv.org/abs/1909.03562"}],
+            ),
+            actor_handle="desk-publisher",
+            is_admin=False,
+        )
+        self.assertEqual(created["visibility"], "reserve")
+        self.assertNotIn("zeta-lab", mod.DESKS)
+
+        published = store.create_tasks(
+            desk="zeta-lab",
+            items=[
+                {
+                    "id": "L-zeta-lab-base",
+                    "route_id": "stopping-time",
+                    "statement": "∀ n : Nat, n = n",
+                    "plain_statement": {"zh": "基础引理", "en": "Base lemma"},
+                }
+            ],
+            actor={"handle": "local-admin", "scopes": ["admin", "publish"]},
+            skip_lean_check=True,
+        )
+        self.assertEqual(published["status"], "published")
+        self.assertEqual([t["id"] for t in published["tasks"]], ["L-zeta-lab-base"])
+
+        # Promote reserve -> public while clearing optional materials/background in one PATCH.
+        # Call store.update_desk directly to verify _stage_desk_visibility itself populates TASK_ROUTE
+        # and drops cleared fields before any post-commit bridge sync runs.
+        promoted = store.update_desk(
+            "zeta-lab",
+            {
+                "visibility": "public",
+                "background_zh": "",
+                "background_en": "",
+                "materials": [],
+            },
+            actor_handle="desk-publisher",
+            is_admin=False,
+        )
+        self.assertEqual(promoted["visibility"], "public")
+        self.assertIn("zeta-lab", mod.DESKS)
+        self.assertIn("L-zeta-lab-base", mod.DESKS["zeta-lab"].gaps)
+        self.assertEqual(mod.TASK_ROUTE.get("L-zeta-lab-base"), "stopping-time")
+        self.assertNotIn("background", mod.PROBLEMS["zeta-lab"])
+        self.assertNotIn("materials", mod.PROBLEMS["zeta-lab"])
+
+        reloaded = serve_sqlite_3db.catalogue(store._conn, snapshot_dir)
+        self.assertNotIn("background", reloaded["zeta-lab"])
+        self.assertNotIn("materials", reloaded["zeta-lab"])
 
 
 class DynamicDeskLiveHttpTests(unittest.TestCase):
@@ -474,17 +748,17 @@ class DynamicDeskLiveHttpTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual([t["id"] for t in json.loads(body)["tasks"]], ["L-collatz-lab-base"])
 
-        # 4. PATCH metadata via publish token refreshes live HTML immediately
+        # 4. PATCH metadata via publish token refreshes live HTML immediately (including LaTeX backslashes)
         st, _, raw = self._http(
             "PATCH",
             "/api/v1/desks/collatz-lab",
-            body={"title_zh": "考拉兹研究台（新版）"},
+            body={"title_zh": r"考拉兹研究台（新版 \zeta(s) \1）"},
             token=pub_tok,
         )
         self.assertEqual(st, 200, raw)
         st, _, body = self._http("GET", "/problems/collatz-lab/?lang=zh")
         self.assertEqual(st, 200)
-        self.assertIn("考拉兹研究台（新版）", body.decode("utf-8"))
+        self.assertIn(r"考拉兹研究台（新版 \zeta(s) \1）", body.decode("utf-8"))
 
         # 5. Move to reserve hides public page; promoting back restores it
         st, _, raw = self._http(
@@ -506,7 +780,7 @@ class DynamicDeskLiveHttpTests(unittest.TestCase):
         self.assertEqual(st, 200, raw)
         st, _, body = self._http("GET", "/problems/collatz-lab/?lang=zh")
         self.assertEqual(st, 200)
-        self.assertIn("考拉兹研究台（新版）", body.decode("utf-8"))
+        self.assertIn(r"考拉兹研究台（新版 \zeta(s) \1）", body.decode("utf-8"))
 
         # 6. Cold-restart simulation: reload server module against same state_dir and verify desk + task survive
         httpd.shutdown()
@@ -521,7 +795,7 @@ class DynamicDeskLiveHttpTests(unittest.TestCase):
         mod2.CONTROL_PLANE.ci_v4_dispatcher.stop()
         self.assertIn("collatz-lab", mod2.DESKS)
         self.assertIn("collatz-lab", mod2.PROBLEMS)
-        self.assertEqual(mod2.PROBLEMS["collatz-lab"]["title"]["zh"], "考拉兹研究台（新版）")
+        self.assertEqual(mod2.PROBLEMS["collatz-lab"]["title"]["zh"], r"考拉兹研究台（新版 \zeta(s) \1）")
         self.assertIn("L-collatz-lab-base", mod2.DESKS["collatz-lab"].gaps)
 
 
