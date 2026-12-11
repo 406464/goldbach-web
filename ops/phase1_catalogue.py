@@ -171,7 +171,7 @@ def _add_routes(db, slug, old, doc, new_ids, now):
 
 
 def _add_desk(db, slug, doc, now):
-    reserved = (set(schema.SOURCES) - set(schema.DESKS)) | {'verdicts', 'control-plane', 'activity'}
+    reserved = (set(schema.SOURCES) - set(schema.DESKS)) | set(policy.RESERVED_DESK_SLUGS)
     require(policy.DESK_SLUG_RE.fullmatch(slug) and re.fullmatch('[a-z]+(?:-[a-z]+)*', slug)
             and slug not in reserved
             and doc['gaps'] and doc.get('roadmap'), '新研究桌名称或任务、路线无效: ' + slug)
@@ -235,7 +235,16 @@ def _append(db, old, raw, enriched, openings, verified):
 
     now = int(time.time())
     states = dict(db.execute('SELECT slug,visibility FROM desks'))
-    require({s for s, v in states.items() if v == 'public'} <= old.keys() <= states.keys(),
+    has_profiles = bool(
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_profiles'").fetchone()
+    )
+    dynamic_desks = (
+        {row[0] for row in db.execute("SELECT slug FROM desk_profiles WHERE origin='dynamic'")}
+        if has_profiles
+        else set()
+    )
+    public_static = {s for s, v in states.items() if v == 'public' and s not in dynamic_desks}
+    require(public_static <= old.keys() <= states.keys(),
             '现有题库与控制面桌列表不一致')
     require(list(raw)[:len(old)] == list(old), '禁止删除或重排已有研究桌')
     added = []

@@ -976,13 +976,22 @@ class ControlPlane:
                 if m:
                     actor = require_auth("publish")
                     body = self._read_json(handler)
+                    prev = (
+                        self.store.get_desk(m.group(1), can_view_reserve=True, can_view_deleted=True)
+                        if self.app_view is not None
+                        else None
+                    )
+                    prev_vis = prev.get("visibility") if prev else None
                     res = self.store.update_desk(
                         m.group(1),
                         body,
                         actor_handle=actor["handle"],
                         is_admin=("admin" in actor["scopes"]),
                     )
-                    if self.app_view is not None:
+                    if self.app_view is not None and (
+                        res.get("visibility") != prev_vis
+                        or ("visibility" in body and body["visibility"] is not None)
+                    ):
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
                         bridge.invalidate_desk_views(self.app_view, {m.group(1)})
                     self._send_json(handler, 200, res)

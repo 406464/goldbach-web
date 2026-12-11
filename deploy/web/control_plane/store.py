@@ -913,7 +913,7 @@ class PlatformStore:
                 feeds_raw = ritem.get("feeds") or []
                 if not isinstance(feeds_raw, list) or not all(isinstance(f, str) for f in feeds_raw):
                     raise StoreError("invalid_route", f"routes[{idx}].feeds must be a list of route IDs")
-                feeds = [f.strip() for f in feeds_raw if f.strip()]
+                feeds = list(dict.fromkeys(f.strip() for f in feeds_raw if f.strip()))
                 validated_routes.append({
                     "id": rid,
                     "title_zh": r_title_zh,
@@ -922,10 +922,16 @@ class PlatformStore:
                     "description_en": r_desc_en,
                     "feeds": feeds,
                 })
+            route_sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
             for rt in validated_routes:
                 for target_id in rt["feeds"]:
                     if target_id == rt["id"] or target_id not in seen_rids:
                         raise StoreError("invalid_route", f"route {rt['id']!r} has invalid feed target {target_id!r}")
+                route_sorter.add(rt["id"], *rt["feeds"])
+            try:
+                route_sorter.prepare()
+            except graphlib.CycleError as exc:
+                raise StoreError("invalid_route", "initial routes contain a dependency cycle") from exc
 
         now = int(time.time())
         desk_preview = {
@@ -954,6 +960,20 @@ class PlatformStore:
             existing = self._conn.execute("SELECT slug, visibility FROM desks WHERE slug = ?", (slug,)).fetchone()
             if existing:
                 raise StoreError("duplicate_desk", f"desk {slug!r} already exists", status=409)
+            if self._has_desk_profiles_locked():
+                dyn_count = self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM desks d
+                    JOIN desk_profiles p ON p.slug = d.slug
+                    WHERE p.origin = 'dynamic' AND d.visibility != 'deleted'
+                    """
+                ).fetchone()[0]
+                if dyn_count >= policy.MAX_DYNAMIC_DESKS:
+                    raise StoreError(
+                        "desk_limit_exceeded",
+                        f"active dynamic desks reached limit {policy.MAX_DYNAMIC_DESKS}",
+                        status=409,
+                    )
             if dry_run:
                 return {
                     "dry_run": True,
@@ -1084,6 +1104,23 @@ class PlatformStore:
                 if slug == "goldbach" and new_vis != "public":
                     raise StoreError("protected_desk", "flagship desk 'goldbach' must remain public", status=409)
 
+            seed_profile_keys = {
+                "question_zh",
+                "question_en",
+                "formula",
+                "summary_zh",
+                "summary_en",
+                "background_zh",
+                "background_en",
+                "materials",
+            }
+            if not is_dynamic and (seed_profile_keys & set(patch.keys())):
+                raise StoreError(
+                    "immutable_seed_profile",
+                    "seed desk problem profile is managed by the static catalogue",
+                    status=409,
+                )
+
             title_zh = self._clean_desk_text(
                 patch.get("title_zh", cur["title_zh"]),
                 "title_zh",
@@ -1134,19 +1171,7 @@ class PlatformStore:
                 background_zh = background_zh or summary_zh
                 background_en = background_en or summary_en
 
-            profile_touched = is_dynamic or any(
-                k in patch
-                for k in (
-                    "question_zh",
-                    "question_en",
-                    "formula",
-                    "summary_zh",
-                    "summary_en",
-                    "background_zh",
-                    "background_en",
-                    "materials",
-                )
-            )
+            profile_touched = is_dynamic
             now = int(time.time())
             updated_preview = {
                 **cur,
@@ -1170,7 +1195,7 @@ class PlatformStore:
                 if self.stage_desk_visibility is not None:
                     override_doc = (
                         policy.build_problem_doc_from_desk(updated_preview)
-                        if new_vis == "public" and profile_touched
+                        if new_vis == "public" and is_dynamic
                         else None
                     )
                     if override_doc is not None:
@@ -1319,10 +1344,10 @@ class PlatformStore:
             raise StoreError("invalid_visibility", "visibility must be public, reserve, or deleted")
         if slug == "goldbach" and visibility == "deleted":
             raise StoreError("protected_desk", "flagship desk 'goldbach' cannot be deleted", status=409)
-        if not is_admin:
-            if visibility == "deleted":
-                raise StoreError("forbidden", "deleting a desk requires admin scope", status=403)
-            with self._lock:
+        if not is_admin and visibility == "deleted":
+            raise StoreError("forbidden", "deleting a desk requires admin scope", status=403)
+        with self._lock:
+            if not is_admin:
                 cur = self._select_desk_with_profile_locked(slug)
                 if not cur:
                     raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
@@ -1330,25 +1355,25 @@ class PlatformStore:
                     raise StoreError("forbidden", "changing visibility of seed desks requires admin scope", status=403)
                 if cur.get("visibility") == "deleted":
                     raise StoreError("desk_deleted", f"desk {slug!r} has been removed", status=409)
-        with self._desk_tx(slug, visibility):
-            row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
-            if not row:
-                raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
-            old_vis = row["visibility"]
-            now = int(time.time())
-            self._conn.execute(
-                "UPDATE desks SET visibility = ?, updated_at = ? WHERE slug = ?",
-                (visibility, now, slug),
-            )
-            self._audit_locked(
-                "desk.visibility",
-                actor_handle,
-                slug,
-                {"old_visibility": old_vis, "visibility": visibility, "reason": reason},
-            )
-            return self._select_desk_with_profile_locked(slug) or dict(
-                self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
-            )
+            with self._desk_tx(slug, visibility):
+                row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
+                if not row:
+                    raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
+                old_vis = row["visibility"]
+                now = int(time.time())
+                self._conn.execute(
+                    "UPDATE desks SET visibility = ?, updated_at = ? WHERE slug = ?",
+                    (visibility, now, slug),
+                )
+                self._audit_locked(
+                    "desk.visibility",
+                    actor_handle,
+                    slug,
+                    {"old_visibility": old_vis, "visibility": visibility, "reason": reason},
+                )
+                return self._select_desk_with_profile_locked(slug) or dict(
+                    self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
+                )
 
     def delete_desk(
         self,
