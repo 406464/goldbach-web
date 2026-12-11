@@ -840,6 +840,7 @@ class PlatformStore:
                 else ""
             )
             profile_join = "LEFT JOIN desk_profiles p ON p.slug = d.slug" if has_profiles else ""
+            group_keys = "d.slug, p.slug" if has_profiles else "d.slug"
             if include_hidden or (visibility and visibility != "public"):
                 rows = self._conn.execute(
                     f"""
@@ -852,7 +853,7 @@ class PlatformStore:
                     {profile_join}
                     LEFT JOIN tasks t ON t.desk = d.slug
                     {where}
-                    GROUP BY d.slug
+                    GROUP BY {group_keys}
                     ORDER BY d.slug
                     """,
                     params,
@@ -868,7 +869,7 @@ class PlatformStore:
                     {profile_join}
                     LEFT JOIN tasks t ON t.desk = d.slug
                     {where}
-                    GROUP BY d.slug
+                    GROUP BY {group_keys}
                     ORDER BY d.slug
                     """,
                     params,

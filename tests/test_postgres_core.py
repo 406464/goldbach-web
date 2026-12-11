@@ -19,8 +19,7 @@ from ops.postgres_core.transfer import export_sqlite, import_sqlite
 TEST_DSN = os.environ.get("GOLDBACH_TEST_POSTGRES")
 
 
-@unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
-class PostgresHTTPTests(http.ThreeDatabaseHTTPTests):
+class PostgresFixture:
     def configure_core(self, creds):
         import psycopg
         from psycopg import sql
@@ -78,3 +77,13 @@ class PostgresHTTPTests(http.ThreeDatabaseHTTPTests):
             self.assertEqual(restored.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertEqual(self.before,self.snapshot())
         self.assertEqual(http.files.digest(self.graph),http.files.digest(self.work / "fact-graph.sqlite"))
+
+
+@unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
+class PostgresHTTPTests(PostgresFixture, http.ThreeDatabaseHTTPTests):
+    pass
+
+
+@unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
+class PostgresVisibilityTests(PostgresFixture, http.DeskVisibilityTests):
+    pass
