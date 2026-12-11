@@ -40,6 +40,7 @@ def source_names(state):
 
 
 CLICK_TARGETS = frozenset({"link_click_targets", "link_click_targets_daily"})
+HARD_FLAG_TABLES = frozenset({"task_hard_flags", "actor_hard_flag_permissions"})
 SHARED_STORES = frozenset({"actor-moderation", "github-device", "contributor-links",
                            "task-display", "page-views", "link-clicks"})
 
@@ -49,6 +50,14 @@ def has_click_targets(tables):
     present = CLICK_TARGETS.intersection(tables)
     if present and present != CLICK_TARGETS:
         raise ValueError(f"link-clicks 目标点击表缺失 {sorted(CLICK_TARGETS - present)}")
+    return bool(present)
+
+
+def has_hard_flags(tables):
+    """Both hard-flag tables upgrade together; reject a partial migration."""
+    present = HARD_FLAG_TABLES.intersection(tables)
+    if present and present != HARD_FLAG_TABLES:
+        raise ValueError(f"platform 超难题标记表缺失 {sorted(HARD_FLAG_TABLES - present)}")
     return bool(present)
 
 
@@ -68,7 +77,8 @@ def _history(name):
 
 
 def create_empty(conn, name, *, include_recovery=False, include_click_targets=False,
-                 include_mirrored_logos=False, include_desk_profiles=False, include_open_gap=False):
+                 include_mirrored_logos=False, include_desk_profiles=False, include_hard_flags=False,
+                 include_open_gap=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
     if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
@@ -80,6 +90,8 @@ def create_empty(conn, name, *, include_recovery=False, include_click_targets=Fa
             conn.executescript(_sections()["mirrored-logos"])
         if name == "platform" and include_desk_profiles:
             conn.executescript(_sections()["desk-profiles"])
+        if name == "platform" and include_hard_flags:
+            conn.executescript(_sections()["hard-flags"])
         return
     sections = ["desk", *_history(name)]
     if name != "hash-collision-lab":
@@ -198,6 +210,8 @@ def validate(conn, name):
         sections.append("mirrored-logos")
     if name == "platform" and ("table", "desk_profiles") in actual:
         sections.append("desk-profiles")
+    if name == "platform" and has_hard_flags(t for kind, t in actual if kind == "table"):
+        sections.append("hard-flags")
     unopened = False
     if name in ALL_DESKS:
         sections = ["desk"]

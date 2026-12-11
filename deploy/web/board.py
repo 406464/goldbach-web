@@ -39,15 +39,17 @@ TASK_DETAIL_FIELDS = (
     "depends_on", "unproved_deps", "readiness", "blocking_count", "reduction_progress",
     "static_reductions", "cut_imports", "cuts", "cut_origin",
     "takes_cuts", "cut_reason", "claims_closed_reason", "depth", "reductions_live", "refutation", "assembly",
+    "hard_flag",
 )
 BOARD_TASK_FIELDS = (
     "plain_statement", "route_id", "route_parent", "track", "program", "role", "depends_on",
     "parallel", "challenge_only", "answer_review", "reward_pool", "claims_closed_reason",
+    "hard_flag",
 )
 AVAILABLE_TASK_FIELDS = (
     "id", "answer_review", "plain_statement", "track", "role",
     "challenge_only", "takes_cuts", "cut_reason", "brief",
-    "depends_on", "unproved_deps", "reduction_progress",
+    "depends_on", "unproved_deps", "reduction_progress", "hard_flag",
 )
 
 
@@ -611,6 +613,13 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                     cache.resolved_cache[desk] = (ttl, resolved)
                     cache.refuted_cache[desk] = (ttl, refuted_ids)
             now = int(time.time())
+            hard_flags = {}
+            cp = getattr(app, "CONTROL_PLANE", None)
+            if cp is not None and hasattr(cp.store, "active_hard_flags_for_desk"):
+                try:
+                    hard_flags = cp.store.active_hard_flags_for_desk(desk.slug)
+                except Exception:
+                    hard_flags = {}
             for gap in descriptors:
                 key = gap["id"]
                 result, proved = latest.get(key, (None, False))
@@ -625,6 +634,16 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                 points = None if key in resolved or gap.get("refutation") or retired else desk.points(key, now, conn)
                 if pool and pool["closes_at"] and now < pool["closes_at"]:
                     points = pool["points"]
+                hf = hard_flags.get(key)
+                if hf is not None and (key in resolved or bool(gap.get("refutation"))):
+                    if hf.get("status") == "approved":
+                        hf = {
+                            **hf,
+                            "label": "曾标为超难题（已攻克）",
+                            "label_en": "Previously Flagged Ultra-Hard (Solved)",
+                        }
+                    else:
+                        hf = None
                 gaps.append({
                     **gap,
                     "latest": result,
@@ -632,6 +651,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                     "points": points,
                     "resolved": key in resolved,
                     "route_id": app.TASK_ROUTE.get(gap.get("route_parent", key), "unclassified"),
+                    "hard_flag": hf,
                 })
     accepted = sum(gap["proved"] for gap in gaps)
     desk_status = desk.public_status()
@@ -708,6 +728,8 @@ def task_index(gap, *, delta):
     row["claims_closed"] = bool(gap.get("claims_closed"))
     refutation = gap.get("refutation")
     row["refutation"] = {"status": refutation["status"]} if refutation else None
+    if "hard_flag" in gap:
+        row["hard_flag"] = gap["hard_flag"]
     if not delta or gap.get("route_parent"):
         row.update((key, gap[key]) for key in BOARD_TASK_FIELDS if key in gap)
     return row

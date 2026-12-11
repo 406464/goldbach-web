@@ -229,6 +229,7 @@ class ScoringMixin:
             adj = conn.execute("""
                 SELECT points FROM point_adjustments
                 WHERE gap = ? AND points > 0 AND effective_at <= ?
+                  AND reason NOT LIKE 'hard_flag:%'
                 ORDER BY effective_at ASC, id ASC LIMIT 1
             """, (gap_id, now)).fetchone()
             if adj is not None:

@@ -256,6 +256,23 @@ class PostRoutesMixin:
                 if path == "/api/desk/claim" and status == 201:
                     task = result["gap"]
                     result["route_id"] = app.TASK_ROUTE.get(task.get("route_parent", task["id"]), "unclassified")
+                if status in (200, 201) and isinstance(result, dict):
+                    cp = getattr(app, "CONTROL_PLANE", None)
+                    if cp is not None and hasattr(cp.store, "active_hard_flag_for_task"):
+                        hf_task_id = None
+                        if path in ("/api/desk/prepare-task", "/api/desk/claim") and isinstance(result.get("gap"), dict):
+                            hf_task_id = result["gap"].get("id")
+                        elif path in ("/api/desk/display-register", "/api/desk/display-renew", "/api/desk/display-switch") and isinstance(result.get("gap"), str):
+                            hf_task_id = result.get("gap")
+                        if isinstance(hf_task_id, str) and hf_task_id:
+                            try:
+                                hf = cp.store.active_hard_flag_for_task(hf_task_id)
+                            except Exception:
+                                hf = None
+                            if hf is not None:
+                                if isinstance(result.get("gap"), dict):
+                                    result["gap"] = {**result["gap"], "hard_flag": hf}
+                                result["hard_flag"] = hf
                 if (
                     path == "/api/desk/status"
                     and status == 200
@@ -441,6 +458,13 @@ class PostRoutesMixin:
             self.log_error("Verdict store unavailable: %s", error)
             return self.reply(503, b'{"error":"verdict store temporarily unavailable"}')
         if inserted.rowcount == 1:
+            if verdict == "ACCEPTED" and kind in {"prove", "refute"}:
+                cp = getattr(app, "CONTROL_PLANE", None)
+                if cp is not None and hasattr(cp.store, "supersede_pending_hard_flags"):
+                    try:
+                        cp.store.supersede_pending_hard_flags(lemma)
+                    except Exception:
+                        pass
             app.invalidate_desk_cache(desk, verdicts=True)
         self.reply(200, b'{"status":"stored"}')
 

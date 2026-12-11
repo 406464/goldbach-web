@@ -49,6 +49,47 @@ export function loadTaskDetail(id) {
   return entry.request;
 }
 
+export function invalidateTaskDetail(id) {
+  if (id) appState.taskDetails.delete(id);
+}
+
 export function loadTaskPage(params) {
   return fetchPublicJson('api/task-page?' + new URLSearchParams({ lang, ...params }));
+}
+
+function controlPlaneUrl(path) {
+  const base = typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : (typeof document !== 'undefined' && document.baseURI ? new URL(document.baseURI).origin : 'https://www.goldbach.tech');
+  return new URL(path, base).href;
+}
+
+export async function fetchHardFlagPermission() {
+  const response = await fetch(controlPlaneUrl('/api/v1/hard-flags/my-permission?optional=1'), {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error('Permission check unavailable');
+  return response.json();
+}
+
+export async function submitHardFlag(taskId, payload) {
+  const response = await fetch(controlPlaneUrl('/api/v1/tasks/' + encodeURIComponent(taskId) + '/hard-flag'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, source_channel: 'web' }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(data.message || data.error || 'Hard-flag submission failed');
+    err.status = response.status;
+    err.code = data.error || 'http_error';
+    err.details = data.details;
+    throw err;
+  }
+  return data;
 }

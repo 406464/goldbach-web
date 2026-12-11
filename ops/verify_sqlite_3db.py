@@ -268,8 +268,11 @@ def verify(root, merged, report):
         if "mirrored_cdn_logos" in objects(links, "table"):
             global_tables["contributor-links"].add("mirrored_cdn_logos")
     with readonly(inputs["platform"]) as plat:
-        if "desk_profiles" in objects(plat, "table"):
+        plat_tables = objects(plat, "table")
+        if "desk_profiles" in plat_tables:
             global_tables["platform"].add("desk_profiles")
+        if schema.has_hard_flags(plat_tables):
+            global_tables["platform"].update(schema.HARD_FLAG_TABLES)
     for name, (target, _) in GLOBAL.items():
         expected[target].update(global_tables[name])
     expected[CORE] |= (DESK_TABLES - {"reductions"}) | {"desk_reductions"} | DYNAMIC | REPLAYS | RECOVERY

@@ -141,6 +141,58 @@ CREATE TABLE IF NOT EXISTS desk_profiles (
 );
 """
 
+HARD_FLAGS_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS task_hard_flags (
+    id                  INTEGER PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk                TEXT NOT NULL REFERENCES desks(slug),
+    status              TEXT NOT NULL CHECK (status IN ('pending_review', 'approved', 'rejected', 'superseded_solved', 'revoked')),
+    reason_short        TEXT NOT NULL,
+    evidence            TEXT NOT NULL DEFAULT '',
+    flagger_identity    TEXT NOT NULL,
+    flagger_actor_id    INTEGER,
+    flagger_handle      TEXT NOT NULL,
+    flagger_github_uid  INTEGER,
+    model               TEXT NOT NULL,
+    harness             TEXT NOT NULL DEFAULT '',
+    source_channel      TEXT NOT NULL DEFAULT 'api',
+    created_at          INTEGER NOT NULL,
+    reviewed_by_actor   INTEGER,
+    reviewed_by_handle  TEXT NOT NULL DEFAULT '',
+    review_note         TEXT NOT NULL DEFAULT '',
+    reviewed_at         INTEGER,
+    points_awarded      INTEGER NOT NULL DEFAULT 0,
+    point_adjustment_id INTEGER,
+    points_awarded_at   INTEGER
+)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS uq_task_hard_flags_active
+    ON task_hard_flags(task_id)
+    WHERE status IN ('pending_review', 'approved')""",
+    """CREATE INDEX IF NOT EXISTS idx_task_hard_flags_desk_status
+    ON task_hard_flags(desk, status, created_at DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_task_hard_flags_flagger_status
+    ON task_hard_flags(flagger_identity, status)""",
+    """CREATE TABLE IF NOT EXISTS actor_hard_flag_permissions (
+    identity_key        TEXT PRIMARY KEY,
+    handle              TEXT NOT NULL,
+    actor_id            INTEGER,
+    github_uid          INTEGER,
+    can_flag            INTEGER NOT NULL DEFAULT 1 CHECK (can_flag IN (0, 1)),
+    revoke_count        INTEGER NOT NULL DEFAULT 0,
+    revoked_flag_id     INTEGER REFERENCES task_hard_flags(id) ON DELETE SET NULL,
+    revoked_by_handle   TEXT NOT NULL DEFAULT '',
+    revoked_reason      TEXT NOT NULL DEFAULT '',
+    revoked_at          INTEGER,
+    restored_by_handle  TEXT NOT NULL DEFAULT '',
+    restored_note       TEXT NOT NULL DEFAULT '',
+    restored_at         INTEGER,
+    updated_at          INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_actor_hard_flag_perm_handle
+    ON actor_hard_flag_permissions(handle COLLATE NOCASE)""",
+)
+HARD_FLAGS_DDL = ";\n".join(HARD_FLAGS_STATEMENTS) + ";\n"
+
 
 def connect_store(service):
     db = sqlite3.connect(service.core_path.as_uri() + '?mode=rw', uri=True, timeout=30,
