@@ -831,8 +831,8 @@ def reconcile_unsettled_bound_proofs(app, store):
     settled = 0
     archived = 0
     with store._lock:
-        unsettled = store._conn.execute("""
-            SELECT j.id AS job_id, j.desk, t.id AS task_id, t.module
+        candidates = store._conn.execute("""
+            SELECT j.id AS job_id, j.desk, t.id AS task_id, t.module, s.kind
             FROM main.tasks t
             JOIN main.submissions s
               ON s.id = t.canonical_submission_id AND s.desk = t.desk
@@ -848,15 +848,19 @@ def reconcile_unsettled_bound_proofs(app, store):
               AND l.released_at IS NULL
               AND l.verdict IS NULL
               AND l.finished_at IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM main.verdicts v
-                  WHERE v.desk = t.desk
-                    AND json_extract(CAST(v.body AS TEXT), '$.lemma_id') = t.id
-                    AND json_extract(CAST(v.body AS TEXT), '$.verdict') = 'ACCEPTED'
-                    AND coalesce(json_extract(CAST(v.body AS TEXT), '$.kind'), 'prove') = s.kind
-              )
             ORDER BY j.finished_at
         """).fetchall()
+        unsettled = [
+            row for row in candidates
+            if store._conn.execute("""
+                SELECT 1 FROM main.verdicts v
+                WHERE v.desk = ?
+                  AND json_extract(CAST(v.body AS TEXT), '$.lemma_id') = ?
+                  AND json_extract(CAST(v.body AS TEXT), '$.verdict') = 'ACCEPTED'
+                  AND coalesce(json_extract(CAST(v.body AS TEXT), '$.kind'), 'prove') = ?
+                LIMIT 1
+            """, (row["desk"], row["task_id"], row["kind"])).fetchone() is None
+        ]
     for row in unsettled:
         if row["desk"] not in app.DESKS:
             continue
