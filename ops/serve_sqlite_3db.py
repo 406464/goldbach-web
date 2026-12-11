@@ -157,6 +157,11 @@ def catalogue(db, directory, *, include_desks=()):
         elif row['status'] == 'open':
             g.pop('claims_closed', None)
             g.pop('claims_closed_reason', None)
+        points_base = max(1, int(row['points_base'] or 1))
+        if points_base > 1:
+            g['points_base'] = points_base
+        else:
+            g.pop('points_base', None)
         projected[slug][key] = g
 
     for slug, doc in docs.items():

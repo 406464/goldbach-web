@@ -1573,11 +1573,19 @@ class PlatformStore:
             )
             return {"deleted": True, "desk": desk, "id": route_id, "reassigned_tasks": reassigned}
 
+    def _validate_task_points_base(self, raw: Any, *, is_admin: bool = False) -> int:
+        try:
+            return policy.validate_task_points_base(raw, is_admin=is_admin)
+        except PermissionError as exc:
+            raise StoreError("forbidden", str(exc), status=403) from exc
+        except ValueError as exc:
+            raise StoreError("invalid_points_base", str(exc), status=400) from exc
+
     def _task_points(self, row: sqlite3.Row | dict[str, Any], now: int | None = None) -> int:
         now = now or int(time.time())
         base = int(row["points_base"] or 1)
         opened = int(row["opened_at"] or now)
-        return max(1, base + max(0, now - opened) // 180)
+        return max(1, base) + max(0, now - opened) // 180
 
     def _hydrate_task(
         self,
@@ -1613,6 +1621,7 @@ class PlatformStore:
             "status": row["status"],
             "visibility": row["visibility"] if "visibility" in row.keys() else "public",
             "closed_reason": row["closed_reason"],
+            "points_base": max(1, int(row["points_base"] or 1)),
             "points": self._task_points(row, now),
             "opened_at": row["opened_at"],
             "depends_on": deps,
@@ -1836,6 +1845,7 @@ class PlatformStore:
                 brief_val = meta_brief if isinstance(meta_brief, dict) else {"zh": raw.get("brief_zh", ""), "en": raw.get("brief_en", "")}
             source_val = raw.get("source") if "source" in raw else raw_meta.get("source", "")
             program_val = raw.get("program") if "program" in raw else raw_meta.get("program", "")
+            points_base = self._validate_task_points_base(raw.get("points_base"), is_admin=is_admin)
             batch_ids.add(tid)
             batch_mods.add(module.casefold())
             batch_stmts.add(stmt_sha)
@@ -1851,7 +1861,7 @@ class PlatformStore:
                     "statement_sha256": stmt_sha,
                     "depends_on": deps,
                     "imports": imports,
-                    "points_base": max(1, int(raw.get("points_base", 1))),
+                    "points_base": points_base,
                     "metadata": {
                         "plain_statement": plain_stmt,
                         "brief": brief_val,
@@ -1912,8 +1922,26 @@ class PlatformStore:
                     now,
                 ),
             )
-            self._audit_locked("task.create", author_handle, item["id"], {"module": item["module"], "origin": origin, "visibility": vis})
-            created.append({"id": item["id"], "module": item["module"], "file": item["file"], "visibility": vis})
+            self._audit_locked(
+                "task.create",
+                author_handle,
+                item["id"],
+                {
+                    "module": item["module"],
+                    "origin": origin,
+                    "visibility": vis,
+                    "points_base": item["points_base"],
+                },
+            )
+            created.append(
+                {
+                    "id": item["id"],
+                    "module": item["module"],
+                    "file": item["file"],
+                    "visibility": vis,
+                    "points_base": item["points_base"],
+                }
+            )
         return created
 
     def create_tasks(
@@ -2029,7 +2057,13 @@ class PlatformStore:
                     self._check_task_idle_locked(task_id)
                 visibility = vis
             if "points_base" in patch:
-                points_base = max(1, int(patch["points_base"]))
+                if row["status"] in ("proved", "refuted"):
+                    raise StoreError(
+                        "task_already_settled",
+                        f"cannot change points_base on settled task {task_id!r} (status={row['status']})",
+                        status=409,
+                    )
+                points_base = self._validate_task_points_base(patch["points_base"], is_admin=is_admin)
             if "plain_statement" in patch:
                 meta["plain_statement"] = patch["plain_statement"]
                 if row["origin"] == "seed":
@@ -2135,7 +2169,7 @@ class PlatformStore:
         if depends_on is not None:
             patch["depends_on"] = depends_on
         if points_base is not None:
-            patch["points_base"] = int(points_base)
+            patch["points_base"] = points_base
         if not patch:
             raise StoreError("empty_move", "move requires at least one of desk, route_id, program, visibility, depends_on, points_base")
         out = self.update_task_metadata(task_id, patch, actor_handle=actor_handle, is_admin=True)

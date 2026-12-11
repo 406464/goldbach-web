@@ -1838,6 +1838,7 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                 WHERE origin != 'seed'
                    OR status = 'closed'
                    OR visibility != 'public'
+                   OR points_base != 1
                    OR metadata_json LIKE '%"desk_overridden": true%'
                    OR metadata_json LIKE '%"desk_overridden":true%'
                    OR metadata_json LIKE '%"route_overridden": true%'
@@ -1944,6 +1945,7 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                 and not meta.get("imports_overridden")
                 and not meta.get("meta_overridden")
                 and closed_reason == "seed_claims_closed"
+                and int(row["points_base"] or 1) == int(existing.get("points_base") or 1)
                 and tid in desk_obj.gaps and existing.get("claims_closed")
             ):
                 continue
@@ -2001,6 +2003,11 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
             else:
                 gap.pop("claims_closed", None)
                 gap.pop("claims_closed_reason", None)
+            points_base = max(1, int(row["points_base"] or 1))
+            if points_base > 1:
+                gap["points_base"] = points_base
+            else:
+                gap.pop("points_base", None)
             desk_obj.gaps[tid] = gap
             desk_obj.statement_hashes[tid] = hashlib.sha256(gap["statement"].encode("utf-8")).hexdigest()
             if isinstance(gap_desks, dict):
@@ -2043,6 +2050,9 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
             gap["claims_closed"] = True
             if closed_reason:
                 gap["claims_closed_reason"] = closed_reason
+        points_base = max(1, int(row["points_base"] or 1))
+        if points_base > 1:
+            gap["points_base"] = points_base
         desk_obj.gaps[tid] = gap
         desk_obj.statement_hashes[tid] = hashlib.sha256(stmt.encode("utf-8")).hexdigest()
         if isinstance(gap_desks, dict):

@@ -36,7 +36,8 @@ class ScoringMixin:
             with (nullcontext(conn) if conn is not None else self.transaction()) as db:
                 opened_at, = db.execute("SELECT opened_at FROM goldbach_task_openings WHERE gap=?", (target,)).fetchone()
             self.openings[target] = opened_at
-        return 1 + max(0, now - opened_at) // 180
+        base = max(1, int((self.gaps.get(target) or {}).get("points_base") or 1))
+        return base + max(0, now - opened_at) // 180
 
     _QUALIFIED_ACCEPTANCES_CTE = """
             WITH accepted_raw AS (

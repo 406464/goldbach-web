@@ -615,6 +615,105 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
         self.assertNotIn("background", reloaded["zeta-lab"])
         self.assertNotIn("materials", reloaded["zeta-lab"])
 
+    def test_three_db_initial_points_base_scoring_api_and_reload(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        parent = Path(tmp_dir.name).resolve()
+        work, snapshot_dir, _ = self._build_three_db_fixture(parent)
+        mod = self._boot_three_db_server(parent, work, snapshot_dir, "goldbach_server_3db_points_test")
+
+        from http.server import ThreadingHTTPServer
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+        port = httpd.server_port
+        self.addCleanup(httpd.server_close)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.shutdown)
+
+        def call(method: str, path: str, *, body: dict | None = None, token: str = "") -> tuple[int, bytes]:
+            headers = {}
+            data = None
+            if body is not None:
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            try:
+                with urlopen(req, timeout=10) as resp:
+                    return resp.status, resp.read()
+            except HTTPError as exc:
+                return exc.code, exc.read()
+
+        admin_tok = mod.CONTROL_PLANE.store.issue_token("local-admin", ["admin", "publish"])["token"]
+        pub_tok = mod.CONTROL_PLANE.store.issue_token("desk-publisher", ["publish"])["token"]
+
+        st, raw = call("POST", "/api/v1/desks", body=_sample_desk(slug="bounty-lab", visibility="public"), token=pub_tok)
+        self.assertEqual(st, 201, raw)
+
+        # Publish task with points_base=120 and a matching negation alias that should share the same base
+        st, raw = call(
+            "POST",
+            "/api/v1/tasks",
+            body={
+                "desk": "bounty-lab",
+                "skip_lean_check": True,
+                "tasks": [
+                    {
+                        "id": "L-bounty-lab-main",
+                        "route_id": "stopping-time",
+                        "statement": "∀ n : Nat, n = n",
+                        "plain_statement": {"zh": "高悬赏引理", "en": "Bounty lemma"},
+                        "points_base": 120,
+                    },
+                    {
+                        "id": "L-bounty-lab-default",
+                        "route_id": "stopping-time",
+                        "statement": "∀ n : Nat, n + 1 = 1 + n",
+                        "plain_statement": {"zh": "默认分引理", "en": "Default points lemma"},
+                    },
+                ],
+            },
+            token=admin_tok,
+        )
+        self.assertEqual(st, 201, raw)
+        desk = mod.DESKS["bounty-lab"]
+        task_row = mod.CONTROL_PLANE.store.get_task("L-bounty-lab-main")
+        opened = task_row["opened_at"]
+        self.assertEqual(task_row["points_base"], 120)
+        self.assertEqual(desk.points("L-bounty-lab-main", opened), 120)
+        self.assertEqual(desk.points("L-bounty-lab-main", opened + 540), 123)
+        self.assertEqual(desk.points("L-bounty-lab-default", opened), 1)
+        # Refutation alias shares target's initial points_base
+        desk.refutation_targets["L-bounty-lab-neg"] = "L-bounty-lab-main"
+        self.assertEqual(desk.points("L-bounty-lab-neg", opened + 360), 122)
+
+        # Public listing and detail APIs immediately reflect points_base
+        st, raw = call("GET", "/problems/bounty-lab/api/tasks?view=compact&limit=10")
+        self.assertEqual(st, 200, raw)
+        by_id = {t["id"]: t for t in json.loads(raw)["tasks"]}
+        self.assertGreaterEqual(by_id["L-bounty-lab-main"]["points"], 120)
+        self.assertLess(by_id["L-bounty-lab-default"]["points"], 10)
+
+        st, raw = call("GET", "/problems/bounty-lab/api/task?lemma=L-bounty-lab-main")
+        self.assertEqual(st, 200, raw)
+        self.assertGreaterEqual(json.loads(raw)["points"], 120)
+
+        # Admin PATCH updates live points_base and refreshes board immediately
+        st, raw = call("PATCH", "/api/v1/tasks/L-bounty-lab-main", body={"points_base": 250}, token=admin_tok)
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(desk.points("L-bounty-lab-main", opened), 250)
+        st, raw = call("GET", "/problems/bounty-lab/api/task?lemma=L-bounty-lab-main")
+        self.assertEqual(st, 200, raw)
+        self.assertGreaterEqual(json.loads(raw)["points"], 250)
+
+        # Cold three-DB catalogue projection preserves points_base > 1 and omits default 1
+        reloaded = serve_sqlite_3db.catalogue(mod.CONTROL_PLANE.store._conn, snapshot_dir)
+        gaps_by_id = {g["id"]: g for g in reloaded["bounty-lab"]["gaps"]}
+        self.assertEqual(gaps_by_id["L-bounty-lab-main"].get("points_base"), 250)
+        self.assertNotIn("points_base", gaps_by_id["L-bounty-lab-default"])
+
 
 class DynamicDeskLiveHttpTests(unittest.TestCase):
     """Boot a real deploy/server.py HTTP server and verify publish-token desk launch goes live immediately."""
