@@ -21,7 +21,7 @@ Covers:
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import importlib.util
 import io
@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -439,6 +440,38 @@ class HardFlagCoreTests(unittest.TestCase):
         st, ranks = self._call("GET", "/api/v1/rankings")
         alice_rank = next(r for r in ranks["rankings"] if r["handle"] == "alice")
         self.assertEqual(alice_rank["points"], 15)
+
+    def test_unbound_rankings_on_simple_namespace_and_callback_reader(self):
+        from deploy.web.control_plane.three_db import CallbackReader
+
+        st, f1 = self._call(
+            "POST", "/api/v1/tasks/L-goldbach-hard-case-1/hard-flag",
+            {"reason_short": "依赖未证猜想前置", "model": "gpt-5"},
+            token=self.alice_tok,
+        )
+        self.assertEqual(st, 201)
+        st, _ = self._call(
+            "POST", f"/api/v1/hard-flags/{f1['flag_id']}/review",
+            {"decision": "approve"},
+            token=self.pub_tok,
+        )
+        self.assertEqual(st, 200)
+
+        # Unbound call used by ops/compare_sqlite_3db_results.py
+        ns = SimpleNamespace(_conn=self.store._conn, _lock=nullcontext())
+        rows = PlatformStore.rankings(ns, limit=200)
+        self.assertTrue(any(r["handle"] == "alice" and r["points"] == 15 and r["accepted_count"] == 0 for r in rows))
+
+        # CallbackReader used by three_db bridge
+        cb_rows = CallbackReader(self.store._conn).rankings(limit=200)
+        self.assertEqual(cb_rows, rows)
+
+        # Legacy platform snapshot without hard-flag tables
+        with closing(sqlite3.connect(":memory:")) as legacy:
+            legacy.row_factory = sqlite3.Row
+            schema.create_empty(legacy, "platform", include_hard_flags=False)
+            legacy_ns = SimpleNamespace(_conn=legacy, _lock=nullcontext())
+            self.assertEqual(PlatformStore.rankings(legacy_ns, limit=200), [])
 
 
 class HardFlagThreeDbFullSceneTests(unittest.TestCase):

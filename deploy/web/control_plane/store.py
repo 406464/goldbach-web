@@ -345,6 +345,13 @@ _PUBLIC_JOB = f"""EXISTS (SELECT 1 FROM desks d WHERE d.slug=jobs.desk AND d.vis
         SELECT 1 FROM submissions WHERE submissions.id=jobs.target_id AND {_PUBLIC_SUBMISSION}))"""
 
 
+def _conn_has_hard_flag_tables(conn: sqlite3.Connection) -> bool:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_hard_flags', 'actor_hard_flag_permissions')"
+    ).fetchall()
+    return len(rows) == 2
+
+
 class StoreError(Exception):
     def __init__(self, code: str, message: str, status: int = 400, details: Any = None):
         super().__init__(message)
@@ -722,10 +729,7 @@ class PlatformStore:
             self._conn.execute(DESK_PROFILES_DDL)
 
     def _has_hard_flag_tables_locked(self) -> bool:
-        rows = self._conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_hard_flags', 'actor_hard_flag_permissions')"
-        ).fetchall()
-        return len(rows) == 2
+        return _conn_has_hard_flag_tables(self._conn)
 
     def _ensure_hard_flag_tables_locked(self) -> None:
         if not self._has_hard_flag_tables_locked():
@@ -4230,7 +4234,7 @@ class PlatformStore:
     def rankings(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             lim = max(1, min(200, int(limit)))
-            if self._has_hard_flag_tables_locked():
+            if _conn_has_hard_flag_tables(self._conn):
                 rows = self._conn.execute(
                     """
                     WITH entries AS (
