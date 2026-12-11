@@ -129,7 +129,10 @@ class ZhihuOAuth:
         if prepared:
             if os.getenv("WEB_ENV") == "staging":
                 with closing(self._connect(write=True)) as db, db:
-                    sponsors.logo_publication.setup_mirrored_cdn(db)
+                    if hasattr(db, "pg"):
+                        db.execute("SELECT logo_id,revision FROM mirrored_cdn_logos LIMIT 0")
+                    else:
+                        sponsors.logo_publication.setup_mirrored_cdn(db)
             return
         with closing(self._connect(timeout=30, write=True)) as db:
             db.execute("PRAGMA journal_mode=WAL")

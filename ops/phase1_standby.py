@@ -1,5 +1,6 @@
 """Check an incoming web revision on disposable copies while the current slot serves traffic."""
 from contextlib import closing, contextmanager, ExitStack
+import json
 from pathlib import Path
 import shutil
 import sqlite3
@@ -54,6 +55,12 @@ def preview(state, root, doc, scratch, origin, load_app):
                 shutil.copyfile(src, dest)
                 if writer.digest(dest) != digest:
                     raise ValueError('Pinned preview file changed')
+        receipt = work / 'workspace.json'
+        metadata = json.loads(receipt.read_bytes())
+        if metadata.get('postgres_schema'):
+            # The server validates a disposable SQLite clone but connects to the current PostgreSQL
+            # namespace. Enforce read-only SQL even for shared service helpers used by a candidate.
+            receipt.write_text(json.dumps(dict(metadata, postgres_preview=True)))
         with unchanged_databases(work):
             writer.validate_work(state, doc, target)
             app = load_app(target, origin)

@@ -56,7 +56,9 @@ def public_works(db_path) -> list[dict]:
     path = Path(db_path).resolve()
     if not path.is_file():
         return []
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    from .core_postgres import connect
+    pg = connect(path, read_only=True)
+    with closing(pg or sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='community_works'").fetchone():
             return []

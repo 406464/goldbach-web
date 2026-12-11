@@ -88,7 +88,12 @@ def validate_assets(env: str, state: Path, work: Path, catalogue: Path):
     # A previously active pair may have committed rows in WAL. immutable=1
     # would silently ignore them. Never create, checkpoint or replay a data DB.
     checked = {}
-    with closing(sqlite3.connect(core.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+    if __package__:
+        from deploy.web.core_postgres import connect
+    else:
+        from web.core_postgres import connect
+    pg = connect(core, read_only=True)
+    with closing(pg or sqlite3.connect(core.absolute().as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         for entry, digest, manifest in db.execute(

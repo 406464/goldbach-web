@@ -585,7 +585,7 @@ def _supporters(db):
                             AND o.remark NOT LIKE '%公开金额%' THEN 1 ELSE 0 END) AS hide_amount, s.name
            FROM afdian_orders o LEFT JOIN afdian_sponsors s ON s.user_id=o.user_id
            WHERE o.confirmed=1 AND o.status=2
-           GROUP BY o.user_id ORDER BY last_at DESC, o.user_id""").fetchall()
+           GROUP BY o.user_id, s.name ORDER BY last_at DESC, o.user_id""").fetchall()
     return [row for row in rows if not row["anonymous"]], [row for row in rows if row["anonymous"]]
 
 

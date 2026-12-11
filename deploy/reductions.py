@@ -1219,13 +1219,13 @@ def live_depths(conn):
         WITH RECURSIVE edges(parent, child) AS (
             SELECT r.parent, p.child FROM reductions r JOIN cut_premises p ON p.run=r.run
             WHERE r.state='live'
-        ), paths(start, end, depth) AS (
+        ), paths(start_id, end_id, depth) AS (
             SELECT parent, child, 1 FROM edges
             UNION
-            SELECT p.start, e.child, p.depth+1 FROM paths p
-            JOIN edges e ON e.parent=p.end WHERE p.depth < ?
+            SELECT p.start_id, e.child, p.depth+1 FROM paths p
+            JOIN edges e ON e.parent=p.end_id WHERE p.depth < ?
         )
-        SELECT start, end, depth FROM paths
+        SELECT start_id, end_id, depth FROM paths
     """, (MAX_DEPTH + 1,)):
         incoming[end] = max(incoming.get(end, 0), depth)
         outgoing[start] = max(outgoing.get(start, 0), depth)

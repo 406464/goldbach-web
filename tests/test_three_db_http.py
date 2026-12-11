@@ -73,6 +73,7 @@ class ThreeDatabaseHTTPFixture(SnapshotFixture):
         }, clear=True)
         env.start()
         self.addCleanup(env.stop)
+        self.configure_core(creds)
         self.rt = control._load_runtime_module()
         handler = self.rt._load_site(snapshot, self.work)
         self.addCleanup(self.rt.current_app.stop_background_threads)
@@ -86,6 +87,9 @@ class ThreeDatabaseHTTPFixture(SnapshotFixture):
         thread.start()
         self.addCleanup(thread.join, 3)
         self.addCleanup(server.shutdown)
+
+    def configure_core(self, creds):
+        pass
 
     def _post_v4_webhook(self, path, payload):
         payload = dict(payload, event_id=f"three-db-{len(self.events)}")

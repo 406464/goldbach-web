@@ -80,7 +80,7 @@ def update(mode):
         status["hold_sha"]=None
         atomic(STATUS,status)
     cmd=["runuser","-u",USER.pw_name,"--",sys.executable,str(HERE/"fetch_release.py"),str(RELEASES)]
-    sha=subprocess.check_output(cmd,text=True,timeout=80).strip()
+    sha=subprocess.check_output(cmd,text=True,timeout=215).strip()
     if not re.fullmatch("[0-9a-f]{40}",sha): raise ValueError("Unexpected release SHA")
     if sha==old:
         health(slot,sha)

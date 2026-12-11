@@ -15,6 +15,10 @@ def connect_service(path, *, timeout=10):
     if (not (directory / 'workspace.json').is_file() or (directory / 'report.json').exists()
             or file.is_symlink() or file.stat().st_nlink != 1):
         raise ValueError('需要已验证的三库工作副本')
+    from . import core_postgres
+    pg = core_postgres.connect(file, implicit=True, timeout=timeout)
+    if pg is not None:
+        return pg
     db = sqlite3.connect(file.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout)
     try:
         db.execute('PRAGMA foreign_keys=ON')

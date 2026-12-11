@@ -678,7 +678,7 @@ class PlatformStore:
         if not clean or len(clean) > 64:
             raise StoreError("invalid_handle", "handle must be 1..64 characters")
         with self._tx():
-            row = self._conn.execute("SELECT * FROM actors WHERE handle = ?", (clean,)).fetchone()
+            row = self._conn.execute("SELECT * FROM actors WHERE lower(handle) = lower(?)", (clean,)).fetchone()
             if row:
                 return dict(row)
             now = int(time.time())
@@ -1022,6 +1022,7 @@ class PlatformStore:
                 else ""
             )
             profile_join = "LEFT JOIN desk_profiles p ON p.slug = d.slug" if has_profiles else ""
+            group_keys = "d.slug, p.slug" if has_profiles else "d.slug"
             if include_hidden or (visibility and visibility != "public"):
                 rows = self._conn.execute(
                     f"""
@@ -1034,7 +1035,7 @@ class PlatformStore:
                     {profile_join}
                     LEFT JOIN tasks t ON t.desk = d.slug
                     {where}
-                    GROUP BY d.slug
+                    GROUP BY {group_keys}
                     ORDER BY d.slug
                     """,
                     params,
@@ -1050,7 +1051,7 @@ class PlatformStore:
                     {profile_join}
                     LEFT JOIN tasks t ON t.desk = d.slug
                     {where}
-                    GROUP BY d.slug
+                    GROUP BY {group_keys}
                     ORDER BY d.slug
                     """,
                     params,
