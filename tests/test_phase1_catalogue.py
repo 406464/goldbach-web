@@ -315,3 +315,23 @@ class CatalogueTests(unittest.TestCase):
         with closing(DeskConnection(sqlite3.connect(self.work / convert.CORE), 'goldbach', False)) as scoped:
             self.assertEqual(list(reductions.catalogue(scoped, {}))[-2:], ['z', 'a'])
             self.assertNotIn('other', reductions.catalogue(scoped, {}))
+
+    def test_incremental_release_projects_optional_task_points_base(self):
+        self.b['points_base'] = 80
+        self.incoming()
+        self.stage()
+        with database(self.work / convert.CORE) as db:
+            db.row_factory = sqlite3.Row
+            self.assertEqual(
+                db.execute("SELECT points_base FROM tasks WHERE id=?", (self.b['id'],)).fetchone()[0],
+                80,
+            )
+            docs = catalogue(db, self.old, include_desks=('hilbert',))
+            self.assertEqual(docs['hilbert']['gaps'][0].get('points_base'), 80)
+            self.assertNotIn('points_base', docs['goldbach']['gaps'][0])
+
+    def test_incremental_release_rejects_invalid_task_points_base(self):
+        self.b['points_base'] = 0
+        self.incoming()
+        with self.assertRaisesRegex(ValueError, '初始积分'):
+            self.stage()

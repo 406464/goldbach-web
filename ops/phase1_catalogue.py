@@ -214,6 +214,10 @@ def _insert_task(db, slug, gap, route, opened, verified, now):
             and type(gap.get('depth', 0)) is int and gap.get('depth', 0) >= 0
             and gap.get('role') in (None, 'lemma', 'target', 'conditional', 'endpoint'),
             '任务状态或角色无效: ' + key)
+    try:
+        points_base = policy.validate_task_points_base(gap.get('points_base'), is_admin=True)
+    except (ValueError, PermissionError) as exc:
+        raise ValueError(f'任务初始积分无效: {key}: {exc}') from exc
     require(not gap.get('proved') or module in verified, '任务缺少验证证据: ' + key)
     require(not gap.get('refutation'), '新增题库不接受直接导入反证: ' + key)
     status = 'proved' if module in verified else 'closed' if gap.get('claims_closed') else 'open'
@@ -223,10 +227,10 @@ def _insert_task(db, slug, gap, route, opened, verified, now):
         id,desk,route_id,module,file,statement,statement_sha256,origin,depth,status,closed_reason,
         points_base,opened_at,depends_on_json,imports_json,metadata_json,author_handle,
         lean_checked_at,resolved_module,resolved_sha256,canonical_submission_id,created_at,updated_at
-    ) VALUES(?,?,?,?,?,?,?,'seed',?,?,?,1,?,?,?,?,'seed-import',?,?,?,?,?,?)""",
+    ) VALUES(?,?,?,?,?,?,?,'seed',?,?,?,?,?,?,?,?,'seed-import',?,?,?,?,?,?)""",
                (key, slug, route, module, gap['file'], stmt, hashlib.sha256(stmt.encode()).hexdigest(),
                 gap.get('depth', 0), status, 'seed_claims_closed' if status == 'closed' else '',
-                opened, json.dumps(gap.get('depends_on', [])), json.dumps(imports), json.dumps(meta),
+                points_base, opened, json.dumps(gap.get('depends_on', [])), json.dumps(imports), json.dumps(meta),
                 now, *resolution, now, now))
 
 

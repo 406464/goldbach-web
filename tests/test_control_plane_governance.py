@@ -893,6 +893,126 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(manual["status"], "closed")
         self.assertEqual(manual["closed_reason"], "manual_review")
 
+    def test_initial_points_base_policy_scope_caps_and_settled_guard(self):
+        # Policy exposes points_base caps
+        st, pol = self._call("GET", "/api/v1/policy")
+        self.assertEqual(st, 200, pol)
+        self.assertEqual(pol["default_task_points_base"], 1)
+        self.assertEqual(pol["publish_max_task_points_base"], 500)
+        self.assertEqual(pol["max_task_points_base"], 100_000)
+
+        # Invalid values (non-int, bool, out-of-range) rejected with 400
+        for bad in (0, -10, 100_001, True, False, 12.5, "100"):
+            st, err = self._call(
+                "POST",
+                "/api/v1/tasks",
+                {
+                    "desk": "goldbach",
+                    "id": "L-goldbach-bad-pts",
+                    "statement": "∀ n : Nat, n = n",
+                    "points_base": bad,
+                    "skip_lean_check": True,
+                },
+                token=self.admin_tok,
+            )
+            self.assertEqual(st, 400, f"expected 400 for points_base={bad!r}, got {st} {err}")
+            self.assertEqual(err["error"], "invalid_points_base")
+
+        # Publish-only member can set points_base up to 500 (including async check_statement flow),
+        # but > 500 is forbidden (403)
+        st, err = self._call(
+            "POST",
+            "/api/v1/tasks",
+            {
+                "desk": "goldbach",
+                "id": "L-goldbach-pub-overcap",
+                "statement": "∀ n : Nat, n + 7 = 7 + n",
+                "points_base": 501,
+            },
+            token=self.member_tok,
+        )
+        self.assertEqual(st, 403, err)
+        self.assertEqual(err["error"], "forbidden")
+
+        st, queued = self._call(
+            "POST",
+            "/api/v1/tasks",
+            {
+                "desk": "goldbach",
+                "id": "L-goldbach-pub-pts",
+                "statement": "∀ n : Nat, n + 8 = 8 + n",
+                "points_base": 500,
+            },
+            token=self.member_tok,
+        )
+        self.assertEqual(st, 202, queued)
+        job_id = queued["job_id"]
+        wh_secret = "gov-test-ci-v4-pts-secret"
+        with patch.dict(os.environ, {"GOLDBACH_CI_V4_TOKEN": wh_secret}):
+            wh_body = {
+                "event_id": "evt-gov-pts-1",
+                "event_type": "completed",
+                "job_id": f"{job_id}__s0",
+                "verdict": "accepted",
+                "diagnostic": "",
+                "metrics": {"total_ms": 5},
+            }
+            raw_wh = json.dumps(wh_body).encode("utf-8")
+            ts_hdr, sig_hdr = ci_v4.sign_ci_v4_webhook(wh_secret, raw_wh)
+            h = _FakeHandler("POST", "/api/v1/ci-v4/events", body=wh_body)
+            h.rfile = io.BytesIO(raw_wh)
+            h.headers["Content-Length"] = str(len(raw_wh))
+            h.headers["X-Goldbach-CI-Timestamp"] = ts_hdr
+            h.headers["X-Goldbach-CI-Signature"] = sig_hdr
+            self.router.handle_request(h, "POST")
+            self.assertEqual(h.status, 200, h.resp_body)
+            done = h.json()
+        self.assertEqual(done["verdict"], "accepted")
+        st_g, task_pub = self._call("GET", "/api/v1/tasks/L-goldbach-pub-pts")
+        self.assertEqual(st_g, 200, task_pub)
+        self.assertEqual(task_pub["points_base"], 500)
+        self.assertGreaterEqual(task_pub["points"], 500)
+        self.assertEqual(self.goldbach_desk.gaps["L-goldbach-pub-pts"]["points_base"], 500)
+
+        # Admin can publish up to 100000 and PATCH open task points_base
+        st, created = self._call(
+            "POST",
+            "/api/v1/tasks",
+            {
+                "desk": "goldbach",
+                "id": "L-goldbach-admin-pts",
+                "statement": "∀ n : Nat, n + 9 = 9 + n",
+                "points_base": 5000,
+                "skip_lean_check": True,
+            },
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 201, created)
+        self.assertEqual(created["tasks"][0]["points_base"], 5000)
+        self.assertEqual(self.goldbach_desk.gaps["L-goldbach-admin-pts"]["points_base"], 5000)
+
+        st, patched = self._call(
+            "PATCH",
+            "/api/v1/tasks/L-goldbach-admin-pts",
+            {"points_base": 1200},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 200, patched)
+        self.assertEqual(patched["points_base"], 1200)
+        self.assertEqual(self.goldbach_desk.gaps["L-goldbach-admin-pts"]["points_base"], 1200)
+
+        # Settled task (proved/refuted) rejects points_base updates with 409
+        with self.store._tx():
+            self.store._conn.execute("UPDATE tasks SET status='proved' WHERE id='L-goldbach-admin-pts'")
+        st, serr = self._call(
+            "PATCH",
+            "/api/v1/tasks/L-goldbach-admin-pts",
+            {"points_base": 999},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 409, serr)
+        self.assertEqual(serr["error"], "task_already_settled")
+
 
 if __name__ == "__main__":
     unittest.main()
