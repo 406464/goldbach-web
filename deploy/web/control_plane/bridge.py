@@ -1614,6 +1614,56 @@ def _remove_gap_list(gap_list: Any, tid: str) -> None:
     gap_list[:] = [item for item in gap_list if not (isinstance(item, dict) and item.get("id") == tid)]
 
 
+def sync_hard_flag_points_to_desk(
+    app: Any,
+    store: PlatformStore,
+    adjustment: dict[str, Any] | None,
+) -> int | None:
+    """In legacy multi-DB mode, credit +15 approved hard-flag points into the Desk's point_adjustments table."""
+    if app is None or not adjustment or getattr(store, "three_db_lifecycle", None) is not None:
+        return None
+    desks = getattr(app, "DESKS", None) or {}
+    desk_slug = str(adjustment.get("desk") or "goldbach")
+    desk_obj = desks.get(desk_slug)
+    if desk_obj is None:
+        return None
+    adj_id: int | None = None
+    with desk_obj.transaction(write=True) as dconn:
+        cur = dconn.execute(
+            """
+            INSERT OR IGNORE INTO point_adjustments(
+                handle, github_uid, points, reason, gap, run_id, effective_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                adjustment["handle"],
+                adjustment.get("github_uid"),
+                int(adjustment["points"]),
+                adjustment["reason"],
+                adjustment["gap"],
+                int(adjustment["run_id"]),
+                int(adjustment["effective_at"]),
+                int(adjustment["created_at"]),
+            ),
+        )
+        if cur.rowcount:
+            adj_id = int(cur.lastrowid)
+        else:
+            row = dconn.execute(
+                "SELECT id FROM point_adjustments WHERE run_id = ?",
+                (int(adjustment["run_id"]),),
+            ).fetchone()
+            if row is not None:
+                adj_id = int(row[0])
+    if adj_id is not None and adjustment.get("flag_id"):
+        with store._tx():
+            store._conn.execute(
+                "UPDATE task_hard_flags SET point_adjustment_id = COALESCE(point_adjustment_id, ?) WHERE id = ?",
+                (adj_id, int(adjustment["flag_id"])),
+            )
+    return adj_id
+
+
 def invalidate_desk_views(app: Any, desk_slugs: set[str] | list[str]) -> None:
     if app is None or not desk_slugs:
         return

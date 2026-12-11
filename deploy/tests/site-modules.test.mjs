@@ -10,7 +10,7 @@ import { ensureBrandSprite, isProofMeshContributor, seedRankingFeeds } from '../
 import { activityTotalPages } from '../src/js/records.mjs';
 import { createResearchMap } from '../src/js/research-map.mjs';
 import { appState, dom } from '../src/js/state.mjs';
-import { assigned, canClaim, gapStatus, programOf, rememberTasks } from '../src/js/tasks.mjs';
+import { assigned, canClaim, canHardFlag, gapStatus, hardFlagSummary, programOf, rememberTasks } from '../src/js/tasks.mjs';
 
 function analyticsHarness(t) {
   const listeners = new Map();
@@ -157,6 +157,37 @@ test('tasks state transitions and eligibility rules operate cleanly on appState'
   const futureCutoff = Math.floor(Date.now() / 1000) + 3600;
   assert.equal(canClaim({ id: 'L-goldbach-pool', proved: true, reward_pool: { closes_at: futureCutoff } }), true);
   assert.equal(canClaim({ id: 'L-goldbach-pool-ended', proved: true, reward_pool: { closes_at: 100 } }), false);
+
+  assert.equal(canHardFlag({ id: 'L-goldbach-open', proved: false }), true);
+  assert.equal(canHardFlag({ id: 'L-goldbach-done', proved: true }), false);
+  assert.equal(canHardFlag({ id: 'L-goldbach-flagged', proved: false, hard_flag: { status: 'pending_review', pending_review: true, reason_short: 'Needs GRH', flagged_by: 'alice', model: 'gpt-5' } }), false);
+
+  const pendingHf = hardFlagSummary({
+    hard_flag: {
+      status: 'pending_review',
+      pending_review: true,
+      reason_short: 'Needs open GRH',
+      flagged_by: 'alice',
+      model: 'claude-opus-4-6',
+    },
+  });
+  assert.equal(pendingHf.pending, true);
+  assert.equal(pendingHf.badge, 'Ultra-Hard');
+  assert.equal(pendingHf.pendingBadge, 'Pending Review');
+  assert.equal(pendingHf.metaText, 'Needs open GRH · @alice · claude-opus-4-6');
+
+  const approvedHf = hardFlagSummary({
+    hard_flag: {
+      status: 'approved',
+      pending_review: false,
+      reason_short: 'Parity barrier',
+      flagged_by: 'bob',
+      model: 'human',
+    },
+  });
+  assert.equal(approvedHf.pending, false);
+  assert.equal(approvedHf.pendingBadge, '');
+  assert.equal(approvedHf.metaText, 'Parity barrier · @bob · human');
 });
 
 test('ProofMesh attribution matches the account or bound profile, not display names', () => {

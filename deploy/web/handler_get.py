@@ -33,6 +33,7 @@ TASK_SUMMARY_FIELDS = frozenset({
     "id", "track", "role", "challenge_only", "takes_cuts", "cut_reason",
     "points", "reported_users", "active_claims", "pending_verifications",
     "readiness", "blocking_count", "statement_chars", "statement_preview",
+    "hard_flag",
 })
 TASK_CLI_UPGRADE = (
     "Update Goldbach CLI (git pull in the CLI checkout), then use tasks --compact "

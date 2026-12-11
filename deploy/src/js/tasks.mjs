@@ -7,7 +7,7 @@
  *            `lemmaRow`、`renderLemmas`、`setPage` 与事件总绑定 `initTasks()`。
  */
 
-import { loadDisclosure, loadTaskDetail, loadTaskPage } from './api.mjs';
+import { fetchHardFlagPermission, invalidateTaskDetail, loadDisclosure, loadTaskDetail, loadTaskPage, submitHardFlag } from './api.mjs';
 import { PAGE_SIZE, lang, locale, repository, strings } from './config.mjs';
 import { anchor, bindPromptCopy, closedClaimLabel, element, messageRow, reportLabel, runLink, verdictTag } from './dom.mjs';
 import { additionalProofEvidence, cutEvidence, dependencyEvidence, taskClaimMetrics } from './evidence.mjs';
@@ -47,6 +47,45 @@ export function canClaim(gap) {
   if (gap.claims_closed) return false;
   if (gap.reward_pool?.closes_at) return Date.now() < gap.reward_pool.closes_at * 1000;
   return !gap.refutation && !gap.proved && !gap.resolved && (!assigned(gap) || gap.parallel === true);
+}
+
+export function hardFlagSummary(gap) {
+  const hf = gap?.hard_flag;
+  if (!hf || typeof hf !== 'object') return null;
+  const pending = Boolean(hf.pending_review || hf.status === 'pending_review');
+  const title = lang === 'zh'
+    ? (hf.label || (pending ? '超难题（待审核）' : '超难题'))
+    : (hf.label_en || (pending ? 'Ultra-Hard (Pending Review)' : 'Ultra-Hard'));
+  const badge = lang === 'zh' ? '超难题' : 'Ultra-Hard';
+  const pendingBadge = pending ? (lang === 'zh' ? '待审核' : 'Pending Review') : '';
+  const reason = String(hf.reason_short || '').trim();
+  const by = String(hf.flagged_by || '').trim();
+  const model = String(hf.model || '').trim();
+  const metaParts = [];
+  if (reason) metaParts.push(reason);
+  if (by) metaParts.push('@' + by);
+  if (model) metaParts.push(model);
+  return {
+    pending,
+    title,
+    badge,
+    pendingBadge,
+    reason,
+    by,
+    model,
+    metaText: metaParts.join(' · '),
+  };
+}
+
+export function canHardFlag(gap) {
+  return Boolean(
+    gap
+    && !gap.hard_flag
+    && !gap.proved
+    && !gap.resolved
+    && !gap.refutation
+    && !gap.claims_closed
+  );
 }
 
 export function rememberTasks(rows) {
@@ -108,10 +147,162 @@ export function renderGapDetail() {
   });
 }
 
+function renderHardFlagBanner(gap) {
+  const summary = hardFlagSummary(gap);
+  if (!summary) return null;
+  const banner = element('div', undefined, 'hard-flag-banner' + (summary.pending ? ' is-pending' : ''));
+  const head = element('div', undefined, 'hard-flag-banner-head');
+  head.append(element('strong', summary.title, 'hard-flag-banner-title'));
+  if (summary.pendingBadge) {
+    head.append(element('span', summary.pendingBadge, 'hard-flag-pending'));
+  }
+  const reasonLine = element('p', (lang === 'zh' ? '说明理由：' : 'Reason: ') + summary.reason, 'hard-flag-banner-reason');
+  const attrParts = [];
+  if (summary.by) attrParts.push((lang === 'zh' ? '标记人：' : 'Flagged by: ') + '@' + summary.by);
+  if (summary.model) attrParts.push((lang === 'zh' ? '使用模型：' : 'Model: ') + summary.model);
+  const metaLine = element('p', attrParts.join(' · '), 'hard-flag-banner-meta');
+  const noteText = summary.pending
+    ? (lang === 'zh'
+      ? '该题已由其他同学标记并进入待审核队列，不再允许重复标记；审核通过后标记人将获 +15 积分。'
+      : 'Already flagged and awaiting review; duplicate flagging is disabled. Approval awards +15 pts to the flagger.')
+    : (lang === 'zh'
+      ? '该题已被审核确认为阶段性超难题，不可重复标记；仍欢迎有新思路的同学继续尝试攻克。'
+      : 'Reviewed and confirmed as a current-stage ultra-hard problem; duplicate flagging is disabled, while new proof attempts remain welcome.');
+  const noteLine = element('p', noteText, 'hard-flag-banner-note');
+  banner.append(head, reasonLine, metaLine, noteLine);
+  return banner;
+}
+
+function renderHardFlagForm(gap) {
+  const panel = element('details', undefined, 'hard-flag-panel');
+  panel.append(element(
+    'summary',
+    lang === 'zh' ? '标记为超难题（附 15 字理由 · 审核通过 +15 积分）' : 'Flag as Ultra-Hard (≤15-char reason · +15 pts if approved)'
+  ));
+  const body = element('div', undefined, 'hard-flag-panel-body');
+  const hint = element(
+    'p',
+    lang === 'zh'
+      ? '仅用于现阶段不可能完全解决的题目。审核通过 +15 积分；审核失败将收回标记权（需人工联系管理员补回）。每人最多同时 2 条待审核。'
+      : 'Only for problems currently impossible to completely solve. Approved flags earn +15 pts; rejected flags revoke marking permission until restored by an admin (max 2 pending per user).',
+    'hard-flag-hint'
+  );
+  const permNotice = element('p', '', 'hard-flag-status');
+  permNotice.hidden = true;
+
+  const form = element('form', undefined, 'hard-flag-form');
+  const reasonLabel = element('label', lang === 'zh' ? '说明理由（4–15 字）' : 'Short reason (4–15 chars)');
+  const reasonInput = element('input');
+  reasonInput.type = 'text';
+  reasonInput.required = true;
+  reasonInput.maxLength = 15;
+  reasonInput.placeholder = lang === 'zh' ? '如：依赖未证广义黎曼猜想' : 'e.g. Needs open GRH';
+  const counter = element('span', '0 / 15', 'hard-flag-counter');
+  reasonInput.addEventListener('input', () => {
+    const len = [...reasonInput.value.trim().replace(/\s+/g, ' ')].length;
+    counter.textContent = `${len} / 15`;
+  });
+  reasonLabel.append(reasonInput, counter);
+
+  const modelLabel = element('label', lang === 'zh' ? '使用模型（填实际模型名或 human）' : 'Model used (model ID or human)');
+  const modelInput = element('input');
+  modelInput.type = 'text';
+  modelInput.required = true;
+  modelInput.maxLength = 96;
+  modelInput.placeholder = lang === 'zh' ? '如：claude-opus-4-6 或 human' : 'e.g. claude-opus-4-6 or human';
+  modelLabel.append(modelInput);
+
+  const evidenceLabel = element('label', lang === 'zh' ? '补充审核说明（可选，≤500 字，仅审核员可见）' : 'Extended notes for reviewers (optional, ≤500 chars)');
+  const evidenceInput = element('textarea');
+  evidenceInput.rows = 2;
+  evidenceInput.maxLength = 500;
+  evidenceInput.placeholder = lang === 'zh' ? '可简述核心卡点、缺失前置定理或失败尝试，帮助审核员判断' : 'Optional blockers or failed attempts for MCP reviewers';
+  evidenceLabel.append(evidenceInput);
+
+  const actions = element('div', undefined, 'hard-flag-actions');
+  const submitBtn = element('button', lang === 'zh' ? '提交超难题标记' : 'Submit ultra-hard flag', 'button');
+  submitBtn.type = 'submit';
+  const feedback = element('span', '', 'hard-flag-feedback');
+  feedback.setAttribute('role', 'status');
+  actions.append(submitBtn, feedback);
+
+  form.append(reasonLabel, modelLabel, evidenceLabel, actions);
+  body.append(hint, permNotice, form);
+  panel.append(body);
+
+  let permLoaded = false;
+  panel.addEventListener('toggle', () => {
+    if (!panel.open || permLoaded) return;
+    permLoaded = true;
+    fetchHardFlagPermission().then(info => {
+      if (!panel.isConnected) return;
+      if (!info.authenticated) {
+        permNotice.hidden = false;
+        const cliCmd = `python goldbach-proofs-cli/goldbach_cli.py flag-hard ${gap.id} --reason "不超过15字理由" --model MODEL_ID`;
+        permNotice.textContent = info.auth_state === 'link'
+          ? (lang === 'zh'
+            ? '请先在账号设置页绑定 GitHub 账号后再在网页提交标记，或在终端运行：' + cliCmd
+            : 'Link your GitHub account in Settings to flag from the browser, or run: ' + cliCmd)
+          : (lang === 'zh'
+            ? '请先登录并绑定 GitHub 账号后再在网页提交标记，或在终端使用 CLI 运行：' + cliCmd
+            : 'Sign in and link GitHub to flag from the browser, or use the CLI: ' + cliCmd);
+        return;
+      }
+      if (!info.can_flag) {
+        permNotice.hidden = false;
+        permNotice.classList.add('is-error');
+        const why = info.revoked_reason ? (lang === 'zh' ? `（原因：${info.revoked_reason}）` : ` (${info.revoked_reason})`) : '';
+        permNotice.textContent = lang === 'zh'
+          ? `您的超难题标记权因审核未通过已被收回${why}，请联系管理员人工申请补回标记权。`
+          : `Your ultra-hard flagging permission was revoked after a rejected review${why}. Contact an admin to restore it.`;
+        submitBtn.disabled = true;
+      } else if (info.pending_count >= info.max_pending) {
+        permNotice.hidden = false;
+        permNotice.textContent = lang === 'zh'
+          ? `当前已有 ${info.pending_count} / ${info.max_pending} 条待审核标记，请等待审核完成后再发起新标记。`
+          : `You already have ${info.pending_count} / ${info.max_pending} pending flags; wait for review before adding another.`;
+        submitBtn.disabled = true;
+      }
+    }).catch(() => {});
+  });
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const reason = reasonInput.value.trim().replace(/\s+/g, ' ');
+    const model = modelInput.value.trim();
+    const evidence = evidenceInput.value.trim();
+    if ([...reason].length < 4 || [...reason].length > 15) {
+      feedback.textContent = lang === 'zh' ? '理由须为 4–15 个字符。' : 'Reason must be 4–15 characters.';
+      return;
+    }
+    if (!model) {
+      feedback.textContent = lang === 'zh' ? '请填写使用的模型名或 human。' : 'Enter the model ID or human.';
+      return;
+    }
+    submitBtn.disabled = true;
+    feedback.textContent = lang === 'zh' ? '提交中…' : 'Submitting…';
+    try {
+      await submitHardFlag(gap.id, { reason_short: reason, model, evidence });
+      invalidateTaskDetail(gap.id);
+      renderGapDetail();
+      if (appState.lemmaListRequested) renderLemmas();
+    } catch (err) {
+      submitBtn.disabled = false;
+      feedback.textContent = err?.message || (lang === 'zh' ? '提交失败，请稍后重试。' : 'Submission failed.');
+    }
+  });
+  return panel;
+}
+
 export function drawGapDetail(gap) {
   const status = gapStatus(gap);
   const identity = element('div', undefined, 'detail-identity');
   identity.append(element('code', gap.id), verdictTag(status.label, status.style));
+  const hfSummary = hardFlagSummary(gap);
+  if (hfSummary) {
+    identity.append(verdictTag(hfSummary.badge, 'rejected'));
+    if (hfSummary.pendingBadge) identity.append(verdictTag(hfSummary.pendingBadge, 'in-progress'));
+  }
   const role = {
     endpoint: lang === 'zh' ? '与强哥德巴赫猜想等价的总目标' : 'Final target equivalent to strong Goldbach',
     target: lang === 'zh' ? '待突破的解析估计' : 'Open analytic target',
@@ -119,13 +310,18 @@ export function drawGapDetail(gap) {
   }[gap.role];
   const challenge = gap.challenge_only && !gap.claims_closed && (lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID');
   const context = [programName(programOf(gap)), role, challenge].filter(Boolean).join(' · ');
-  dom.detailContent.replaceChildren(
+  const detailChildren = [
     identity,
     element('h3', gap.plain_statement[lang]),
     element('p', context, 'detail-context'),
+  ];
+  const hfBanner = renderHardFlagBanner(gap);
+  if (hfBanner) detailChildren.push(hfBanner);
+  detailChildren.push(
     taskClaimMetrics(gap),
     element('pre', gap.answer_review ? gap.question : gap.statement, 'detail-statement')
   );
+  dom.detailContent.replaceChildren(...detailChildren);
 
   dom.detailContent.append(cutEvidence(gap));
   const depBlock = dependencyEvidence(gap);
@@ -179,6 +375,9 @@ export function drawGapDetail(gap) {
   bindPromptCopy(copy, prompt, announcement, undefined, 'copy-lemma-prompt');
   join.append(copy, prompt, announcement);
   dom.detailContent.append(join);
+  if (canHardFlag(gap)) {
+    dom.detailContent.append(renderHardFlagForm(gap));
+  }
 }
 
 export function lemmaRow(gap) {
@@ -188,6 +387,18 @@ export function lemmaRow(gap) {
   button.type = 'button';
   button.addEventListener('click', () => openGap(gap.id));
   claim.append(element('code', gap.id, 'statement-id'), button);
+  const hfSummary = hardFlagSummary(gap);
+  if (hfSummary) {
+    const flagsWrap = element('span', undefined, 'hard-flag-inline');
+    flagsWrap.append(element('span', hfSummary.badge, 'hard-flag-chip'));
+    if (hfSummary.pendingBadge) {
+      flagsWrap.append(element('span', hfSummary.pendingBadge, 'hard-flag-pending'));
+    }
+    if (hfSummary.metaText) {
+      flagsWrap.append(element('span', hfSummary.metaText, 'row-context hard-flag-row-meta'));
+    }
+    claim.append(flagsWrap);
+  }
   const report = reportLabel(gap);
   if (report) claim.append(element('span', report, 'row-context'));
   const context = programName(programOf(gap));
@@ -260,7 +471,9 @@ export function initTasks() {
     const show = page => loadDisclosure(content, () => loadTaskPage({panel: panel.dataset.routePanel, page}), data => {
       rememberTasks(data.gaps);
       const links = data.gaps.map(gap => {
-        const link = anchor(gap.plain_statement[lang], '?lang=' + lang + '&lemma=' + encodeURIComponent(gap.id) + '#roadmap');
+        const hf = hardFlagSummary(gap);
+        const suffix = hf ? ` [${hf.badge}${hf.pendingBadge ? '·' + hf.pendingBadge : ''}: ${hf.reason}]` : '';
+        const link = anchor(gap.plain_statement[lang] + suffix, '?lang=' + lang + '&lemma=' + encodeURIComponent(gap.id) + '#roadmap');
         link.dataset.roadmapTask = gap.id;
         return link;
       });

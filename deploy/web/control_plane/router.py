@@ -400,6 +400,88 @@ class ControlPlane:
             return auth[7:].strip()
         return (handler.headers.get("X-Goldbach-Token") or "").strip()
 
+    def _authenticate_hard_flag_user(self, handler: Any, *, require_csrf: bool = False) -> dict[str, Any]:
+        """Authenticate any non-banned contributor via Bearer token, CLI X-Goldbach-Auth pass, or Web Zhihu+GitHub cookie."""
+        bearer = self._bearer_token(handler)
+        if bearer:
+            actor = self.store.authenticate_token(bearer)
+            return {
+                "identity_key": self.store.hard_flag_identity_key(
+                    actor_id=actor["actor_id"], handle=actor["handle"]
+                ),
+                "actor_id": actor["actor_id"],
+                "handle": actor["handle"],
+                "github_uid": None,
+                "source_channel": "api",
+                "auth_method": "bearer",
+            }
+
+        now = int(time.time())
+        contrib_header = (handler.headers.get("X-Goldbach-Auth") or "").strip()
+        if contrib_header and self.app_view is not None:
+            try:
+                from ..desk.protocol import verify_contributor_pass
+            except ImportError:
+                from web.desk.protocol import verify_contributor_pass  # type: ignore[no-redef]
+            secret = getattr(self.app_view, "SECRET", None)
+            verified = verify_contributor_pass(secret, contrib_header, now) if secret else None
+            if not verified:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            github_uid, handle = int(verified[0]), str(verified[1])
+            desk_obj = getattr(self.app_view, "DESK", None)
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(github_uid, handle, now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            return {
+                "identity_key": self.store.hard_flag_identity_key(github_uid=github_uid, handle=handle),
+                "actor_id": None,
+                "handle": handle,
+                "github_uid": github_uid,
+                "source_channel": "cli",
+                "auth_method": "contributor_pass",
+            }
+
+        zhihu = getattr(self.app_view, "ZHIHU", None) if self.app_view is not None else None
+        if zhihu is not None and hasattr(zhihu, "share_identity"):
+            state, ident = zhihu.share_identity(handler.headers)
+            if state == "ready" and isinstance(ident, dict) and ident.get("handle"):
+                if require_csrf:
+                    origin = (handler.headers.get("Origin") or "").rstrip("/")
+                    sec_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                    if origin != self.public_origin and sec_site != "same-origin":
+                        raise StoreError("forbidden_origin", "cross-origin hard-flag request rejected", status=403)
+                github_uid = int(ident["github_id"]) if ident.get("github_id") else None
+                handle = str(ident["handle"])
+                desk_obj = getattr(self.app_view, "DESK", None)
+                if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                    ban = desk_obj.ban_status(github_uid, handle, now)
+                    if ban is not None:
+                        raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+                return {
+                    "identity_key": self.store.hard_flag_identity_key(github_uid=github_uid, handle=handle),
+                    "actor_id": None,
+                    "handle": handle,
+                    "github_uid": github_uid,
+                    "source_channel": "web",
+                    "auth_method": "web_session",
+                }
+            if state == "link":
+                raise StoreError(
+                    "github_link_required",
+                    "请先在账号设置页绑定 GitHub 账号后再标记超难题，以便审核通过后计入贡献榜 +15 积分。",
+                    status=403,
+                    details={"auth_state": "link"},
+                )
+            raise StoreError(
+                "auth_required",
+                "请先登录并绑定 GitHub 账号，或使用 CLI / Bearer Token 认证后再标记超难题。",
+                status=401,
+                details={"auth_state": state},
+            )
+
+        raise StoreError("auth_required", "missing contributor authentication", status=401)
+
     @staticmethod
     def _read_body(handler: Any) -> bytes:
         raw_len = handler.headers.get("Content-Length")
@@ -552,6 +634,57 @@ class ControlPlane:
                 if path == "/api/v1/workers":
                     self._send_json(handler, 200, {"workers": self.store.list_workers()})
                     return
+                if path == "/api/v1/hard-flags/my-permission":
+                    optional_mode = q1("optional") in ("1", "true", "yes")
+                    try:
+                        ident = self._authenticate_hard_flag_user(handler, require_csrf=False)
+                    except StoreError as exc:
+                        if optional_mode and exc.code in ("auth_required", "github_link_required"):
+                            auth_state = (exc.details or {}).get("auth_state", "login") if isinstance(exc.details, dict) else "login"
+                            self._send_json(
+                                handler,
+                                200,
+                                {
+                                    "authenticated": False,
+                                    "can_flag": False,
+                                    "auth_state": auth_state,
+                                    "max_pending": policy.HARD_FLAG_MAX_PENDING_PER_USER,
+                                },
+                            )
+                            return
+                        raise
+                    self._send_json(handler, 200, self.store.get_hard_flag_permission(ident))
+                    return
+                if path == "/api/v1/hard-flags":
+                    viewer = optional_auth()
+                    scopes = set(viewer.get("scopes", ())) if viewer else set()
+                    can_review = bool(scopes & {"publish", "admin"})
+                    default_status = "pending_review" if can_review else "active"
+                    res = self.store.list_hard_flags(
+                        status=q1("status", default_status),
+                        desk=q1("desk") or None,
+                        task_id=q1("task_id") or None,
+                        flagger_handle=q1("flagger_handle") or None,
+                        limit=int(q1("limit", "50")),
+                        offset=int(q1("offset", "0")),
+                        include_review_details=can_review,
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/hard-flags/([1-9][0-9]*)", path)
+                if m:
+                    require_auth("publish")
+                    self._send_json(handler, 200, self.store.get_hard_flag(int(m.group(1))))
+                    return
+                if path == "/api/v1/admin/hard-flag-permissions":
+                    require_auth("admin")
+                    inc = q1("include_restored") in ("1", "true", "yes")
+                    perms = self.store.list_hard_flag_permissions(
+                        include_restored=inc,
+                        limit=int(q1("limit", "100")),
+                    )
+                    self._send_json(handler, 200, {"permissions": perms})
+                    return
                 if path == "/api/v1/admin/tokens":
                     require_auth("admin")
                     self._send_json(handler, 200, {"tokens": self.store.list_tokens()})
@@ -683,6 +816,63 @@ class ControlPlane:
                     )
                     if self.app_view is not None:
                         bridge.remove_task_from_desk(self.app_view, res["desk"], m.group(1), reason="deleted")
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/hard-flag", path)
+                if m:
+                    flagger = self._authenticate_hard_flag_user(handler, require_csrf=True)
+                    body = self._read_json(handler)
+                    tid = m.group(1)
+                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    res = self.store.create_hard_flag(
+                        task_id=tid,
+                        reason_short=body.get("reason_short", body.get("reason")),
+                        model=body.get("model"),
+                        evidence=body.get("evidence", ""),
+                        harness=str(body.get("harness") or ""),
+                        source_channel=str(body.get("source_channel") or flagger.get("source_channel") or "api"),
+                        flagger=flagger,
+                    )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
+                    self._send_json(handler, 201, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/hard-flags/([1-9][0-9]*)/review", path)
+                if m:
+                    reviewer = require_auth("publish")
+                    body = self._read_json(handler)
+                    res = self.store.review_hard_flag(
+                        int(m.group(1)),
+                        decision=str(body.get("decision") or ""),
+                        review_note=body.get("review_note", body.get("note", "")),
+                        reviewer=reviewer,
+                    )
+                    credit_legacy = bool(res.pop("_credit_legacy_desk", False))
+                    adj = res.pop("_point_adjustment", None)
+                    if credit_legacy and adj is not None and self.app_view is not None:
+                        adj["flag_id"] = int(m.group(1))
+                        adj_id = bridge.sync_hard_flag_points_to_desk(self.app_view, self.store, adj)
+                        if adj_id is not None and isinstance(res.get("flag"), dict):
+                            res["flag"]["point_adjustment_id"] = adj_id
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/hard-flag-permissions/([^/]+)/restore", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.restore_hard_flag_permission(
+                        m.group(1),
+                        note=str(body.get("note") or body.get("reason") or ""),
+                        admin_handle=actor["handle"],
+                    )
                     self._send_json(handler, 200, res)
                     return
 
@@ -925,6 +1115,57 @@ class ControlPlane:
                     self._send_json(handler, 200, res)
                     return
 
+                if path == "/api/v1/hard-flags/my-permission":
+                    optional_mode = q1("optional") in ("1", "true", "yes")
+                    try:
+                        ident = self._authenticate_hard_flag_user(handler, require_csrf=False)
+                    except StoreError as exc:
+                        if optional_mode and exc.code in ("auth_required", "github_link_required"):
+                            auth_state = (exc.details or {}).get("auth_state", "login") if isinstance(exc.details, dict) else "login"
+                            self._send_json(
+                                handler,
+                                200,
+                                {
+                                    "authenticated": False,
+                                    "can_flag": False,
+                                    "auth_state": auth_state,
+                                    "max_pending": policy.HARD_FLAG_MAX_PENDING_PER_USER,
+                                },
+                            )
+                            return
+                        raise
+                    self._send_json(handler, 200, self.store.get_hard_flag_permission(ident))
+                    return
+                if path == "/api/v1/hard-flags":
+                    viewer = optional_auth()
+                    scopes = set(viewer.get("scopes", ())) if viewer else set()
+                    can_review = bool(scopes & {"publish", "admin"})
+                    default_status = "pending_review" if can_review else "active"
+                    res = self.store.list_hard_flags(
+                        status=q1("status", default_status),
+                        desk=q1("desk") or None,
+                        task_id=q1("task_id") or None,
+                        flagger_handle=q1("flagger_handle") or None,
+                        limit=int(q1("limit", "50")),
+                        offset=int(q1("offset", "0")),
+                        include_review_details=can_review,
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/hard-flags/([1-9][0-9]*)", path)
+                if m:
+                    require_auth("publish")
+                    self._send_json(handler, 200, self.store.get_hard_flag(int(m.group(1))))
+                    return
+                if path == "/api/v1/admin/hard-flag-permissions":
+                    require_auth("admin")
+                    inc = q1("include_restored") in ("1", "true", "yes")
+                    perms = self.store.list_hard_flag_permissions(
+                        include_restored=inc,
+                        limit=int(q1("limit", "100")),
+                    )
+                    self._send_json(handler, 200, {"permissions": perms})
+                    return
                 if path == "/api/v1/admin/tokens":
                     actor = require_auth("admin")
                     body = self._read_json(handler)

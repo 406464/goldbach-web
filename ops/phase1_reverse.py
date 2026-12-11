@@ -32,6 +32,7 @@ def split_database(target, db_path, path, name, desk, totals):
                 include_click_targets=name == 'link-clicks' and schema.has_click_targets(c.tables(target)),
                 include_mirrored_logos=name == 'contributor-links' and 'mirrored_cdn_logos' in c.tables(target),
                 include_desk_profiles=name == 'platform' and 'desk_profiles' in c.tables(target),
+                include_hard_flags=name == 'platform' and schema.has_hard_flags(c.tables(target)),
             )
         else:
             # A desk introduced after cutover has no retired legacy-only tables.

@@ -73,6 +73,9 @@
 .frontier-entry, .detail-additional-proofs { background: var(--surface-subtle); }
 .data-table th { background: var(--table-head-bg); }
 .verdict-in-progress { color: var(--progress-ink); background: var(--progress-bg); }
+.hard-flag-pending { color: var(--progress-ink); background: var(--progress-bg); }
+.hard-flag-panel { background: var(--surface-subtle); border-color: var(--line); }
+.hard-flag-form input, .hard-flag-form textarea { background: var(--sheet); border-color: var(--line); color: var(--ink); }
 .pager-bar { background: var(--surface-subtle); }
 .pager-btn, .pager-input, .filters input, .filters select,
 .page-controls button, .page-controls select, .map-heading button, .lemma-detail-header button {
