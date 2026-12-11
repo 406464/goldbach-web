@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from ops.compose import staging_handoff as handoff
+from ops.compose.three_db_handoff import save
 
 
 OLD, NEW, OWNER = '1' * 40, '2' * 40, '3' * 40
@@ -16,16 +17,19 @@ class StagingHandoffTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        root = Path(temp.name).resolve()
         self.host = handoff.Host(root / 'compose', root / 'site', root / 'policy.json', root / 'run')
         self.host.runtime.mkdir()
+        manifest = self.host.compose / 'releases' / NEW / 'ops/compose/three-db-release.json'
+        manifest.parent.mkdir(parents=True)
+        save(manifest, dict(data_epoch=1, action='reuse'))
         self.host.state.mkdir(parents=True)
         (self.host.compose / 'receipt').mkdir(parents=True)
         (self.host.compose / 'control.lock').touch()
         self.pin = dict(environment='staging', owner=OWNER, batch=BATCH)
         self.binding = self.host.state / 'phase1-staging-writer.json'
-        handoff.save(self.host.policy, self.pin)
-        handoff.save(self.host.state / 'phase1-staging-origin.json', self.pin)
+        save(self.host.policy, self.pin)
+        save(self.host.state / 'phase1-staging-origin.json', self.pin)
         self.grant()
         self.route('blue', OLD)
         self.probe = self.mock('health')
@@ -41,7 +45,7 @@ class StagingHandoffTests(unittest.TestCase):
 
     def grant(self, **overrides):
         doc = dict(self.pin, version=2, enabled=True, site_revision=OLD, operation_id=PRIOR)
-        handoff.save(self.binding, dict(doc, **overrides))
+        save(self.binding, dict(doc, **overrides))
 
     def moved(self, before, after, op):
         self.grant(site_revision=NEW, operation_id=op)
@@ -52,8 +56,8 @@ class StagingHandoffTests(unittest.TestCase):
         active.unlink(missing_ok=True)
         active.symlink_to(slot + '/site.sock')
         r = self.host.compose / 'receipt'
-        handoff.save(r / (slot + '.json'), dict(sha=sha))
-        handoff.save(r / 'status.json', dict(dict(branch='dev', active_slot=slot, active_sha=sha,
+        save(r / (slot + '.json'), dict(sha=sha))
+        save(r / 'status.json', dict(dict(branch='dev', active_slot=slot, active_sha=sha,
                                                   previous_sha=OLD, hold_sha=None, failed_sha=None), **kw))
 
     def hook(self, action, invocation=INV):
@@ -125,7 +129,7 @@ class StagingHandoffTests(unittest.TestCase):
     def test_interrupted_helper_is_cleaned_without_a_new_open(self):
         op = '7' * 32
         pending = self.host.compose / 'staging-handoff-pending.json'
-        handoff.save(pending, dict(operation=op, route=self.host.route()))
+        save(pending, dict(operation=op, route=self.host.route()))
         self.hook('cleanup')
         self.stop.assert_called_once_with(op)
         self.revoke.assert_called_once_with(self.host.route(), op)

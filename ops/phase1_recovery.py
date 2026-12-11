@@ -213,7 +213,15 @@ def watermarks(work):
 
 def backup(state, env, output):
     state = state.resolve(strict=True)
-    with writer.maintenance(state, env) as (root, doc), publish_directory(output, (state,)) as stage:
+    with writer.maintenance(state, env) as (root, doc):
+        return backup_held(state, env, output, root, doc)
+
+
+def backup_held(state, env, output, root, doc):
+    """Create the normal recovery format while the caller holds the operator and writer locks."""
+    require(not doc['enabled'] and writer.read_binding(writer.writer_path(state, env), env) == doc
+            and writer.working_root(state, doc) == root, '备份与当前停写批次不符')
+    with publish_directory(output, (state,)) as stage:
         data = stage / 'state'
         dest = data / root.relative_to(state)
         clone(root, dest, doc)
