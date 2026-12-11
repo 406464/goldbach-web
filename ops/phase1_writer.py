@@ -34,6 +34,22 @@ def writer_path(state, env):
     return state / f'phase1-{env}-writer.json'
 
 
+def manual_hold_path(state, env):
+    return state / f'phase1-{env}-maintenance.json'
+
+
+def clear_manual_hold(state, env):
+    path = manual_hold_path(state, env)
+    if not os.path.lexists(path):
+        return
+    path.unlink()
+    directory = os.open(state, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def pin_path(state, env):
     return state / f'phase1-{env}-origin.json'
 
@@ -99,13 +115,8 @@ def file_identity(root, doc):
     return identity
 
 
-def validate_writer(state, doc):
-    if __package__:
-        from deploy.web.desk.three_db_lifecycle import Lifecycle, _connect
-        from .phase1_assets import validate_assets
-    else:
-        from web.desk.three_db_lifecycle import Lifecycle, _connect
-        from phase1_assets import validate_assets
+def verify_binding_files(state, doc):
+    """Verify the live grant and pinned files without invoking application database code."""
     root = working_root(state, doc)
     saved = json.loads((root / 'approval.json').read_bytes())
     if (saved['hashes'] != doc['hashes'] or saved['batch'] != doc['batch']
@@ -133,8 +144,18 @@ def validate_writer(state, doc):
             continue
         if Path(name).parent not in (Path('work'), Path('catalogue')):
             raise ValueError('Invalid pinned file')
-        if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
+        if digest(root / name) != expected:
             raise ValueError('Pinned file changed')
+    return root, identity
+
+
+def validate_work(state, doc, root):
+    if __package__:
+        from deploy.web.desk.three_db_lifecycle import Lifecycle, _connect
+        from .phase1_assets import validate_assets
+    else:
+        from web.desk.three_db_lifecycle import Lifecycle, _connect
+        from phase1_assets import validate_assets
     work = root / 'work'
     lifecycle = Lifecycle(work)
     if lifecycle._workspace != json.loads((work / 'workspace.json').read_bytes())['workspace_id']:
@@ -145,6 +166,11 @@ def validate_writer(state, doc):
                     or db.execute('PRAGMA foreign_key_check').fetchone() is not None):
                 raise ValueError('Writer database integrity failure')
     validate_assets(doc['environment'], state, work, root / 'catalogue')
+
+
+def validate_writer(state, doc):
+    root, identity = verify_binding_files(state, doc)
+    validate_work(state, doc, root)
     if file_identity(root, doc) != identity:
         raise ValueError('Working pair replaced during validation')
     return root, identity
@@ -168,7 +194,7 @@ def writer_lock(state, env, *, wait=0):
 class Writer:
     """One process owns the site, including its requests and background jobs."""
 
-    def __init__(self, path, doc, factory, closed, is_active):
+    def __init__(self, path, doc, factory, closed, is_active, *, drain_timeout=0):
         self.is_active = is_active
         self.path = path
         self.doc = doc
@@ -177,9 +203,11 @@ class Writer:
         self._requests = 0
         self._draining = False
         self.done = threading.Event()
-        self._lock = writer_lock(path.parent, doc['environment'])
+        self._lock = writer_lock(path.parent, doc['environment'], wait=drain_timeout)
         self._lock.__enter__()
         try:
+            if not self.approved():
+                raise ValueError('Writer approval changed while draining')
             self.root, self.identity = validate_writer(path.parent, doc)
             if not self.valid():
                 raise ValueError('Writer approval revoked')
@@ -189,10 +217,14 @@ class Writer:
             self._lock.__exit__(None, None, None)
             raise
 
+    def approved(self):
+        env = self.doc['environment']
+        return (self.is_active() and not os.path.lexists(manual_hold_path(self.path.parent, env))
+                and read_binding(self.path, env) == self.doc)
+
     def valid(self):
         try:
-            return (self.is_active() and read_binding(self.path, self.doc['environment']) == self.doc
-                    and file_identity(self.root, self.doc) == self.identity)
+            return self.approved() and file_identity(self.root, self.doc) == self.identity
         except (OSError, KeyError, ValueError, TypeError):
             return False
 

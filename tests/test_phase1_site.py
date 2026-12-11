@@ -28,7 +28,7 @@ class SiteTests(unittest.TestCase):
         self.old_running = False
         self.commands = []
         self.mode = 'maintenance'
-        for mock in (patch.object(site, 'BASE', root), patch.object(site, 'SOCKET', self.link),
+        for mock in (patch.object(site, 'BASE', root), patch.object(site.Site, 'probe', side_effect=self.probe),
                      patch.object(site, 'read', self.read),
                      patch.object(site.subprocess, 'run', self.run_command)):
             mock.start()
@@ -36,9 +36,6 @@ class SiteTests(unittest.TestCase):
         self.site = site.Site()
 
     def read(self, *args):
-        if args[0] == 'curl':
-            return json.dumps(dict(environment='production', site_revision=self.app.name,
-                                   status='ok', mode=self.mode, writer_slot_active=True, writes_enabled=self.mode == 'three-db-readwrite'))
         if args[1] == 'ps':
             return 'goldbach-prod-green-web-1' if self.old_running else ''
         if '--format' in args:
@@ -47,6 +44,10 @@ class SiteTests(unittest.TestCase):
         return json.dumps([dict(Id='exact-id', Image='pinned-image', State=dict(Running=True),
                                 Config=dict(User='1001:1001', Env=['WEB_ENV=production', 'SITE_SHA=' + self.app.name]),
                                 Mounts=[dict(Destination=k, Source=str(v)) for k, v in mounts.items()])])
+
+    def probe(self, path):
+        return dict(environment='production', site_revision=self.app.name, status='ok', mode=self.mode,
+                    writer_slot_active=path == self.link, writes_enabled=self.mode == 'three-db-readwrite')
 
     def run_command(self, cmd, check):
         self.assertTrue(check)
@@ -83,6 +84,38 @@ class SiteTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.site.restart()
         self.assertEqual(self.commands, [])
+
+    def test_manual_reopen_with_a_fenced_standby(self):
+        self.old_running = True
+        (self.site.state / 'phase1-production-writer.json').touch()
+        standby = dict(Config=dict(Env=['WEB_ENV=production', 'SITE_SHA=' + self.app.name]),
+            Mounts=[dict(Destination=d, Source=str(src), RW=rw) for d, src, rw in [
+                ('/routing', self.base, False), ('/state', self.site.state, True), ('/socket', self.base/'green', True)]])
+        read = lambda *args: json.dumps([standby]) if args[:3] == ('docker', 'inspect', 'goldbach-prod-green-web-1') else self.read(*args)
+        with patch.object(site, 'read', side_effect=read):
+            self.site.change('open', None, None)
+            self.site.change('hold', None, None)
+            standby['Mounts'][0]['RW'] = True
+            with self.assertRaises(SystemExit):
+                self.site.change('open', None, None)
+        self.assertEqual(self.mode, 'maintenance')
+
+    def test_staging_uses_its_own_container_environment_and_gate(self):
+        def inspect(*args):
+            if args == ('docker', 'inspect', 'goldbach-blue-web-1'):
+                info, = json.loads(self.read(*args))
+                info['Config']['Env'][0] = 'WEB_ENV=staging'
+                info['Mounts'].append(dict(Destination='/credentials', Source=str(self.base/'credentials')))
+                return json.dumps([info])
+            return self.read(*args)
+        with patch.object(site, 'STAGING_BASE', self.base), patch.object(site, 'read', side_effect=inspect):
+            staging = site.Site('staging')
+            with patch.object(staging, 'probe', return_value=dict(environment='staging', site_revision=self.app.name,
+                                                                  mode='maintenance', writes_enabled=False)):
+                staging.change('hold', None, None)
+        cmd = self.commands[-1]
+        self.assertEqual(cmd[cmd.index('--environment') + 1], 'staging')
+        self.assertEqual(staging.name, 'goldbach-blue-web-1')
 
     def test_approval_is_revoked_if_runtime_stays_closed(self):
         with patch.object(self.site, 'health', return_value={'mode': 'maintenance', 'writes_enabled': False, 'writer_slot_active': True}):

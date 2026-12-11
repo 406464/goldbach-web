@@ -95,6 +95,8 @@ class RecoveryTests(release.ApprovalFixture):
         recovery.restore(self.output, self.env, sha, restored)
         self.assertEqual((restored / blob).read_bytes(), b'trial')
         self.assertEqual((restored / 'ip-count.key').read_bytes(), b'x' * 32)
+        self.assertEqual(writer.manual_hold_path(restored, self.env).read_bytes(),
+                         writer.manual_hold_path(self.control, self.env).read_bytes())
         root, doc = self.active(restored)
         self.assertFalse(doc['enabled'])
         self.assertEqual(doc['held_hashes'], self.active()[1]['held_hashes'])
