@@ -297,6 +297,7 @@ class Gate:
         self.slot = active_slot
         self.manifest = RELEASE_MANIFEST
         self.scratch = Path('/socket')
+        self.route = Path('/routing/active.sock')
         self.hold = writer.manual_hold_path(state, env)
         self.template = (WEB/'web/maintenance.html').read_text(encoding='utf-8')
         self.maintenance = self.wrap(BaseHTTPRequestHandler, None, mode='maintenance')
@@ -307,9 +308,35 @@ class Gate:
             return os.getenv('STATE_DIRECTORY') != '/state'
         return self.is_active()
 
-    def refused_request(self, *args):
-        handler = self.maintenance if os.path.lexists(self.hold) else self.unavailable
-        return handler(*args)
+    def refused_request(self, request, address, server):
+        if os.path.lexists(self.hold):
+            return self.maintenance(request, address, server)
+        if self.writer is not None and self.is_active is not None and not self.active():
+            return self.retired_request(request, address, server)
+        return self.unavailable(request, address, server)
+
+    def retired_request(self, request, address, server):
+        if __package__:
+            from .phase1_relay import forward
+        else:
+            from phase1_relay import forward
+        handler = self.unavailable
+        try:
+            if os.path.lexists(self.hold):
+                handler = self.maintenance
+            else:
+                doc = writer.read_binding(self.binding, self.env)
+                if release_serves(doc, self.sha, release_policy(self.manifest), routed=True):
+                    queued = getattr(getattr(server, 'connection', None), 'arrived_active', False)
+                    # The request has not reached any HTTP handler. Forward it while
+                    # draining or if the listener accepted it on the previous route.
+                    if (queued or not self.writer.done.is_set()) and forward(request, self.route, self.scratch):
+                        return
+                    if self.writer.done.is_set():
+                        handler = self.prepare_standby(doc)
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            pass
+        return handler(request, address, server)
 
     def current(self):
         marker = self.folder / 'approved.json'
@@ -326,9 +353,9 @@ class Gate:
                 if self.writer_factory is None or not release_serves(doc, self.sha, policy, routed=routed):
                     return self.unavailable
                 if not self.active():
-                    if not routed or (self.writer is not None and not self.writer.done.is_set()):
+                    if not routed:
                         return self.unavailable
-                    return self.prepare_standby(doc)
+                    return self.retired_request if self.writer is not None else self.prepare_standby(doc)
                 if self.writer is None or self.writer.done.is_set():
                     if routed and doc['site_revision'] != self.sha:
                         # Also covers a process restarted between its private probe and the route switch.

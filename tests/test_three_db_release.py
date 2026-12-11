@@ -26,7 +26,7 @@ CLICK = b'{"key":"github-outbound","target":"release-test"}'
 BASIC = 'Basic c3RhZ2luZzpmaXh0dXJl'  # staging:fixture
 # The latch holds one admitted request to exercise the outgoing writer's drain.
 RUN_SLOT = """
-import os, sqlite3, sys, time
+import os, sqlite3, sys, threading, time
 from pathlib import Path
 from contextlib import closing
 sys.path[:0] = [str(Path.cwd() / 'ops'), str(Path.cwd() / 'deploy')]
@@ -58,6 +58,15 @@ def start(root):
         return handler(*args)
     return serve, stop
 runtime.phase1.writer_factory = start
+dispatch = socket_server.Gateway.finish_request
+def delayed(server, request, address):
+    if (slot / 'delay-dispatch').exists():
+        (slot / ('queued-' + str(threading.get_ident()))).touch()
+        deadline = time.monotonic() + 12
+        while not (slot / 'allow-dispatch').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+    return dispatch(server, request, address)
+socket_server.Gateway.finish_request = delayed
 socket_server.serve_slot(slot / 'site.sock', active_socket=Path(route))
 """
 
@@ -201,6 +210,37 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
         self.assertFalse(self.request('/health')['maintenance'])
         self.healthy_home(self.active)
         self.request('/api/track', method='POST', data=CLICK)
+
+    def queued_cutover(self, *, hold):
+        self.approve()
+        self.switch('blue')
+        blue = self.start('blue', SHA).parent
+        self.healthy_home(self.active)
+        self.start('green', NEXT)
+        (blue/'delay-dispatch').touch()
+        with ThreadPoolExecutor(2) as clients:
+            home = clients.submit(self.request, '/')
+            post = clients.submit(self.request, '/api/track', method='POST', data=CLICK, status=503 if hold else 200)
+            self.wait_for(lambda: len(list(blue.glob('queued-*'))) == 2)
+            self.switch('green')
+            self.assertTrue(self.request('/health')['writes_enabled'])
+            if hold:
+                self.command('hold', '--site-sha', NEXT)
+            (blue/'allow-dispatch').touch()
+            body = home.result()
+            post.result()
+        self.assertEqual('服务器维护中'.encode() in body, hold)
+        if not hold:
+            self.assertIn(b'site.css', body)
+        with closing(sqlite3.connect((self.work/'activity.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
+            count = db.execute("SELECT total FROM link_click_targets WHERE target='release-test'").fetchone()
+            self.assertEqual(count, None if hold else (1,))
+
+    def test_connections_accepted_by_old_slot_before_cutover_are_delivered_once(self):
+        self.queued_cutover(hold=False)
+
+    def test_operator_hold_wins_over_queued_connections(self):
+        self.queued_cutover(hold=True)
 
     def test_unsuitable_candidates_fail_probes_while_old_slot_continues_to_write(self):
         self.approve()
