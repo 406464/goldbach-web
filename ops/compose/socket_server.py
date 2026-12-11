@@ -102,7 +102,7 @@ def connect_to(path):
     return conn
 
 
-def serve_slot(path):
+def serve_slot(path, *, active_socket=Path('/routing/active.sock')):
     candidate = path.with_name(f".site-{uuid4().hex}.sock")
     route_fd = None
     try:
@@ -112,7 +112,8 @@ def serve_slot(path):
                 from phase1_writer import owns_socket
 
                 own_socket = candidate.stat()
-                runtime.phase1.is_active = lambda: owns_socket("/routing/active.sock", own_socket)
+                runtime.phase1.is_active = lambda: owns_socket(active_socket, own_socket)
+                runtime.phase1.scratch = path.parent
             if (os.getenv("WEB_ENV") in ("staging", "production") and os.getenv("GOLDBACH_ANALYTICS_DSN")
                     and os.path.isdir("/routing")):
                 import runtime

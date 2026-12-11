@@ -95,7 +95,7 @@ def update(mode):
     try:
         subprocess.run(["docker","compose","--project-name","goldbach-"+other,"-f",str(HERE/"compose.yaml"),
                         "up","-d","--force-recreate","--no-build"],env=env,check=True,timeout=50)
-        deadline=time.monotonic()+25
+        deadline=time.monotonic()+120  # The old slot serves traffic during the three-DB preview.
         while True:
             try: health(other,sha);break
             except (OSError,ValueError):

@@ -29,6 +29,7 @@ CATALOGUE = ('revision', 'gaps.json', 'problems.json', 'history.json')
 OPTIONAL = ('openings.json', 'verified-imports.json', 'proof-base-revision', 'dependency-overlay.json', 'ROADMAP.md')
 DATABASES = ('goldbach.sqlite3', 'activity.sqlite3', 'fact-graph.sqlite', 'workspace.json')
 FILES = tuple('work/' + x for x in DATABASES) + tuple('catalogue/' + x for x in CATALOGUE)
+RELEASE_MANIFEST = OPS / 'compose/three-db-release.json'
 
 
 def digest(path):
@@ -43,6 +44,33 @@ def control(state, env, sha):
     if env not in ('production', 'staging', 'local') or not re.fullmatch('[a-f0-9]{40}', sha):
         raise ValueError('Require environment and full deployed Git SHA')
     return state / ('phase1-' + env + '-' + sha)
+
+
+def release_policy(path):
+    regular_file = regular(path)
+    if regular_file[2] > 1024:
+        raise ValueError('Oversized three-database release manifest')
+    return _read_release_policy(path, regular_file)
+
+
+@lru_cache(maxsize=4)
+def _read_release_policy(path, file_identity):
+    # Re-read a replaced manifest, without opening the file on every HTTP request.
+    doc = json.loads(path.read_bytes())
+    if (not isinstance(doc, dict) or set(doc) != {'action', 'data_epoch'}
+            or doc['action'] not in ('reuse', 'migration')
+            or type(doc['data_epoch']) is not int or doc['data_epoch'] < 1):
+        raise ValueError('Invalid three-database release manifest')
+    return doc
+
+
+def release_serves(doc, sha, policy, *, routed):
+    # The original manual grant stays intact across ordinary releases. Only a
+    # Compose runner with an actual Unix socket ownership check can inherit it.
+    epoch = doc.get('data_epoch', 1)
+    return (doc['enabled'] and not doc.get('sealing') and type(epoch) is int
+            and epoch == policy['data_epoch'] and
+            (doc['site_revision'] == sha or (routed and policy['action'] == 'reuse' and bool(doc.get('data_ids')))))
 
 
 def regular(path):
@@ -129,7 +157,8 @@ def authorize(args, folder):
                    operation_id=args.operation_id,
                    hashes={name:digest(root/name) for name in FILES})
     if args.action == 'open':
-        receipt.update(version=2, owner=args.site_sha, enabled=True, key_hash=key_hash)
+        receipt.update(version=2, owner=args.site_sha, enabled=True, key_hash=key_hash,
+                       data_epoch=release_policy(RELEASE_MANIFEST)['data_epoch'])
         receipt['hashes'].update({'catalogue/' + name: value for name, value in catalog_hashes.items()})
         receipt.update(data_ids=writer.data_ids(root), held_hashes=writer.pair_hashes(root, checkpoint=True))
         writer.atomic_json(root / 'approval.json', receipt)
@@ -149,19 +178,29 @@ def authorize(args, folder):
 def operate(args, state, folder):
     binding = writer.writer_path(state, args.environment)
     bound = os.path.lexists(binding)
+    maintenance = writer.manual_hold_path(state, args.environment)
+    if args.action == 'hold' and not args.if_operation:
+        # Make an explicit hold visible even when damaged data cannot be sealed.
+        writer.atomic_json(maintenance, dict(environment=args.environment))
     if not bound and os.path.lexists(writer.pin_path(state, args.environment)):
         raise ValueError('可写工作集绑定已丢失，禁止重新导入，请核对原批次并恢复绑定')
     marker = folder / 'approved.json'
     if args.action == 'status':
+        if os.path.lexists(maintenance):
+            print('人工维护已开启，请核对 /health')
+            return
         if bound:
             doc = writer.read_binding(binding, args.environment)
-            if doc['enabled'] and doc['site_revision'] == args.site_sha:
+            if not doc['enabled']:
+                print('当前批次已停写，请核对 /health')
+                return
+            if release_serves(doc, args.site_sha, release_policy(RELEASE_MANIFEST), routed=True):
                 print('已批准三库读写，请核对 /health')
                 return
         elif marker.is_file():
             print('存在只读放行记录，请核对 /health')
             return
-        print('维护中')
+        print('未开放服务，请核对 /health 和维护开关')
         return
     if args.action == 'hold':
         if bound:
@@ -172,9 +211,11 @@ def operate(args, state, folder):
             if doc['enabled']:
                 doc = dict(doc, enabled=False, sealing=True)
                 writer.atomic_json(binding, doc)
-        if marker.exists() and not bound and args.if_operation:
-            if json.loads(marker.read_bytes()).get('operation_id') != args.if_operation:
+        if not bound and args.if_operation:
+            if not marker.is_file() or json.loads(marker.read_bytes()).get('operation_id') != args.if_operation:
                 raise ValueError('只读放行操作号不匹配')
+        if args.if_operation:
+            writer.atomic_json(maintenance, dict(environment=args.environment))
         if not bound:
             marker.unlink(missing_ok=True)
         with writer.writer_lock(state, args.environment, wait=90):
@@ -193,12 +234,15 @@ def operate(args, state, folder):
                 raise ValueError('请先对原写端执行 hold')
             writer.validate_writer(state, doc)
             writer.enable(binding, dict(doc, enabled=True, site_revision=args.site_sha,
+                                        data_epoch=release_policy(RELEASE_MANIFEST)['data_epoch'],
                                         operation_id=args.operation_id))
+            writer.clear_manual_hold(state, args.environment)
             return
         if not args.backup_root or not args.merged_dir:
             raise ValueError('首次放行需要 --backup-root 和 --merged-dir')
         args.catalogue = args.catalogue or args.backup_root / 'content/current'
         authorize(args, folder)
+        writer.clear_manual_hold(state, args.environment)
 
 
 def main():
@@ -246,40 +290,91 @@ class Gate:
         self.env, self.sha, self.creds, self.origin = env, sha, creds, origin
         self.binding = writer.writer_path(state, env)
         self.writer_factory = writer_factory
-        # The Compose socket runner supplies this after binding its private candidate.
-        self.is_active = lambda: os.getenv('STATE_DIRECTORY') != '/state'
+        # Both the installed and current Compose runners set this callback after
+        # binding their private Unix socket. A standalone process stays SHA-bound.
+        self.is_active = None
         self.writer = None
         self.slot = active_slot
+        self.manifest = RELEASE_MANIFEST
+        self.scratch = Path('/socket')
+        self.hold = writer.manual_hold_path(state, env)
         self.template = (WEB/'web/maintenance.html').read_text(encoding='utf-8')
-        self.closed = self.wrap(BaseHTTPRequestHandler, None)
+        self.maintenance = self.wrap(BaseHTTPRequestHandler, None, mode='maintenance')
+        self.unavailable = self.wrap(BaseHTTPRequestHandler, None, mode='unavailable')
+
+    def active(self):
+        if self.is_active is None:
+            return os.getenv('STATE_DIRECTORY') != '/state'
+        return self.is_active()
+
+    def refused_request(self, *args):
+        handler = self.maintenance if os.path.lexists(self.hold) else self.unavailable
+        return handler(*args)
 
     def current(self):
-        # Called at each request boundary by both the Unix and TCP runners.
         marker = self.folder / 'approved.json'
         try:
+            if os.path.lexists(self.hold):
+                return self.maintenance
             if os.path.lexists(self.binding):
                 doc = writer.read_binding(self.binding, self.env)
-                if not doc['enabled'] or doc['site_revision'] != self.sha or self.writer_factory is None or not self.is_active():
-                    return self.closed
+                if not doc['enabled']:
+                    # Existing stopped v2 grants predate the separate manual marker.
+                    return self.maintenance if 'data_epoch' not in doc else self.unavailable
+                policy = release_policy(self.manifest)
+                routed = self.is_active is not None
+                if self.writer_factory is None or not release_serves(doc, self.sha, policy, routed=routed):
+                    return self.unavailable
+                if not self.active():
+                    if not routed or (self.writer is not None and not self.writer.done.is_set()):
+                        return self.unavailable
+                    return self.prepare_standby(doc)
                 if self.writer is None or self.writer.done.is_set():
-                    self.writer = writer.Writer(self.binding, doc, self.writer_factory, self.closed, self.is_active)
-                return self.writer if self.writer.doc == doc and self.writer.valid() else self.closed
+                    if routed and doc['site_revision'] != self.sha:
+                        # Also covers a process restarted between its private probe and the route switch.
+                        self.prepare_standby(doc)
+                    self.writer = writer.Writer(self.binding, doc, self.writer_factory, self.refused_request, self.active,
+                                                drain_timeout=60 if routed else 0)
+                if self.writer.doc == doc and self.writer.valid():
+                    return self.writer
+                return self.refused_request
             if os.path.lexists(writer.pin_path(self.folder.parent, self.env)):
-                return self.closed
+                return self.unavailable
             if self.folder.is_symlink() or regular(marker)[2] > 8192:
-                return self.closed
+                return self.unavailable
             raw = marker.read_bytes()
             data = json.loads(raw)
             if (data['version'] != 1 or data['environment'] != self.env or data['site_revision'] != self.sha
                     or not re.fullmatch('[a-f0-9]{32}', data['batch'])):
-                return self.closed
+                return self.unavailable
             root = self.folder / data['batch']
             return self.opened(raw, root, fingerprint(root))
         except FileNotFoundError:
-            return self.closed
+            return self.unavailable
         except Exception as exc:
             print('Phase 1 approval rejected:', type(exc).__name__, file=sys.stderr)
-            return self.closed
+            return self.unavailable
+
+    def prepare_standby(self, doc):
+        root = writer.working_root(self.binding.parent, doc)
+        identity = tuple(writer.file_identity(root, doc))
+        return self.standby(json.dumps(doc, sort_keys=True), identity, writer.key_digest(self.binding.parent))
+
+    @lru_cache(maxsize=1)
+    def standby(self, binding, identity, key_digest):
+        if __package__:
+            from .phase1_standby import preview
+        else:
+            from phase1_standby import preview
+        doc = json.loads(binding)
+        root, checked = writer.verify_binding_files(self.binding.parent, doc)
+        if tuple(checked) != identity or key_digest != doc['key_hash']:
+            raise ValueError('Working set changed during standby validation')
+        revision, pages = preview(self.binding.parent, root, doc, self.scratch, self.origin, load_app)
+        if (writer.read_binding(self.binding, self.env) != doc or writer.file_identity(root, doc) != checked
+                or writer.key_digest(self.binding.parent) != key_digest):
+            raise ValueError('Working set changed during standby validation')
+        return self.wrap(BaseHTTPRequestHandler, None, mode='three-db-standby', pages=pages, revision=revision)
 
     @lru_cache(maxsize=1)
     def opened(self, raw, root, signature):
@@ -291,7 +386,7 @@ class Gate:
             raise ValueError('Working set changed during load')
         return self.wrap(make_handler(app, published=self.env != 'local'), app)
 
-    def wrap(self, base, app):
+    def wrap(self, base, app, *, mode='three-db-readonly', pages=None, revision=None):
         from web import static_release
         gate = self
 
@@ -315,8 +410,8 @@ class Gate:
                 self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self' 'unsafe-inline' https://static.goldbach.tech; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
                 if status == 401:
                     self.send_header('WWW-Authenticate', 'Basic realm="Goldbach staging"')
-                if status == 503 or (app is None and mime == 'text/html'):
-                    self.send_header('Retry-After', '120')
+                if status == 503 or (mode == 'maintenance' and mime == 'text/html'):
+                    self.send_header('Retry-After', '5' if mode in ('unavailable', 'three-db-standby') else '120')
                 self.end_headers()
                 if self.command != 'HEAD':
                     self.wfile.write(body)
@@ -337,13 +432,25 @@ class Gate:
                 # Intercept before method dispatch, including unknown methods and callbacks.
                 read = self.command in ('GET','HEAD')
                 path = self.path.partition('?')[0]
-                if read and path == '/health':
+                if mode == 'unavailable':
+                    if read and path == '/health':
+                        self.respond(503, dict(status='unavailable', environment=gate.env, site_revision=gate.sha,
+                            active_slot=gate.slot(), writer_slot_active=gate.active(), maintenance=False,
+                            writes_enabled=False, mode='unavailable'))
+                    else:
+                        self.respond(503, {'error':'service_unavailable', 'retry_after':5})
+                elif read and path == '/health':
                     code, frontend = static_release.health(gate.sha)
                     self.respond(code, dict(frontend, environment=gate.env, site_revision=gate.sha,
-                        active_slot=gate.slot(), maintenance=app is None, writes_enabled=False,
-                        writer_slot_active=gate.is_active(),
-                        mode='maintenance' if app is None else 'three-db-readonly',
-                        catalogue_revision=app.RELEASE_SHA if app else None, proof_base_revision=None))
+                        active_slot=gate.slot(), maintenance=mode == 'maintenance', writes_enabled=False,
+                        writer_slot_active=gate.active(), mode=mode,
+                        catalogue_revision=app.RELEASE_SHA if app else revision, proof_base_revision=None))
+                elif mode == 'three-db-standby':
+                    if read and path == '/':
+                        host = self.headers.get('Host', '').partition(':')[0].lower().rstrip('.')
+                        self.respond(200, pages.get(host, pages['localhost']), 'text/html')
+                    else:
+                        self.respond(503, {'error':'standby', 'retry_after':5})
                 elif not read or (app is None and ('/api/' in path or path.startswith(('/internal/', '/downloads/')))):
                     self.respond(503, {'error':'maintenance' if app is None else 'read_only', 'retry_after':120})
                 elif app is not None:
