@@ -116,6 +116,8 @@ def expected_counts(records):
         counts[CORE] += 1
     if "desk_profiles" in records["platform"]["tables"]:
         counts[CORE] += 1
+    if schema.has_hard_flags(records["platform"]["tables"]):
+        counts[CORE] += len(schema.HARD_FLAG_TABLES)
     if schema.has_click_targets(records["link-clicks"]["tables"]):
         counts[ACTIVITY] += len(schema.CLICK_TARGETS)
     return counts

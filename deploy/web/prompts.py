@@ -339,6 +339,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 - 连续心跳保底：按第 0 节运行 `report` 与每 {HEARTBEAT_INTERVAL_SEC} 秒 `renew-report`，连续满 1 小时（{HEARTBEAT_BONUS_SEC} 秒）自动记入 +1 分心跳保底积分并在贡献榜标注（同账号单活，断线超 {HEARTBEAT_TTL_SEC} 秒或切题重新计时）。`renew-report` 响应会实时回传 `pending_verifications` / `reported_users`；若题目在攻关期间被他人通过或关闭，`renew-report` 会立即释放该报备并返回 `409 task_closed` 方便及时熔断止损。
 - 首解与共享积分：历史题及默认模式按首解规则计分——多人并行提交同一题时，积分归最先通过权威 Lean ACCEPTED 的提交者（按权威核验完成时间 `finished_at` 排序，同秒按运行编号较小者优先）。启用共享积分的题目按冻结版本开池：首个权威 ACCEPTED 锁定奖池总分并开启 {SHARING_GRACE_MIN} 分钟宽限期，截止前 CI 已完整收件且最终通过的不同 GitHub UID 平分奖池（同账号多份只算一份），首份源码在截止后发布，份额可通过 `status --gap ID{flag}` 查询。
 - 证伪同奖：每道开放命题均支持正式证伪（证明原命题的完整否定），与正向证明共用同一题积分。
+- 超难题标记：若确认某道开放命题在现阶段不可能完全解决，任意已认证用户默认均可使用 `{CLI_CMD} flag-hard ID --reason "不超过15字理由" --model MODEL_ID`（或网页详情弹窗）发起超难题标记（每人最多同时 2 条待审核，同一题被标记后不允许他人重复标记）。标记后全场景所有用户获取该题时均可见 `hard_flag` 标记信息及「待审核」标识；经审核通过后标记人自动获得 +15 积分，审核未通过则收回标记权（需人工联系管理员申请补回）。
 
 3. 编写证明、静态守卫与合规说明
 
@@ -469,6 +470,7 @@ Scoring and heartbeat bonus:
 - Continuous heartbeat bonus: run `report` and renew with `renew-report` every {HEARTBEAT_INTERVAL_SEC} seconds while actively working to earn +1 guaranteed point per continuous hour ({HEARTBEAT_BONUS_SEC:,}s), labeled on the leaderboard (one active heartbeat per account; resets after {HEARTBEAT_TTL_SEC}s silence or task switch). `renew-report` returns live `pending_verifications` / `reported_users`, and immediately releases the report and returns `409 task_closed` if the task is proved, refuted, or closed so harnesses can abort early.
 - First-solution vs shared rewards: legacy tasks and default desks credit the first authoritative Lean ACCEPTED submission (ordered by authoritative completion time `finished_at`; same-second ties break by lower run ID). On shared-reward tasks, the first authoritative ACCEPTED fixes the pool and starts a {SHARING_GRACE_MIN}-minute grace period; distinct GitHub UIDs with complete CI uploads received before the cutoff that pass verification share the pool equally (the opening source publishes after the cutoff; check `status --gap ID{flag}` for your share).
 - Refutations share the same task award as proofs.
+- Ultra-hard problem flags: if an open problem is genuinely impossible to completely solve at the current stage, any authenticated contributor may flag it by default via `{CLI_CMD} flag-hard ID --reason "4-15 char reason" --model MODEL_ID` (or the task detail dialog; max 2 concurrent pending flags per user, and once flagged others cannot duplicate-flag the same task). Every scene (web, CLI `tasks`/`prepare`/`claim`/`report`, REST API, MCP) displays the `hard_flag` info alongside a pending-review badge; approval credits +15 points to the flagger, while rejection revokes marking permission until manually restored by an admin.
 
 3. Prove the frozen statement, static guard, and compliance
 

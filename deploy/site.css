@@ -840,6 +840,73 @@ button, a, input, select { -webkit-tap-highlight-color: transparent; }
 .hero-origin a:hover { color: var(--desk-dark); }
 .hero-activity-link { margin-inline-start: .25rem; font-size: .9rem; color: var(--ink); }
 
+.hard-flag-inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .3rem;
+  margin-inline-start: .35rem;
+}
+.hard-flag-chip, .hard-flag-pending {
+  display: inline-flex;
+  align-items: center;
+  padding: .1rem .42rem;
+  border-radius: var(--r-xs);
+  font-size: .72rem;
+  font-weight: 620;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.hard-flag-chip {
+  color: var(--orange);
+  background: var(--orange-pale);
+}
+.hard-flag-pending {
+  color: #664b13;
+  background: #f7efd9;
+}
+.hard-flag-row-meta { margin-inline-start: .15rem; }
+.hard-flag-banner {
+  margin: .65rem 0 .75rem;
+  padding: .75rem .9rem;
+  border: 1px solid var(--orange);
+  border-left-width: 3px;
+  border-radius: var(--r-sm);
+  background: var(--orange-pale);
+}
+.hard-flag-banner.is-pending { border-style: dashed; border-left-style: solid; }
+.hard-flag-banner-head { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+.hard-flag-banner-title { color: var(--orange); font-size: .92rem; }
+.hard-flag-banner-reason { margin: .35rem 0 0; color: var(--ink); font-size: .9rem; font-weight: 600; }
+.hard-flag-banner-meta { margin: .2rem 0 0; color: var(--body); font-size: .82rem; font-family: var(--mono); }
+.hard-flag-banner-note { margin: .3rem 0 0; color: var(--muted); font-size: .79rem; line-height: 1.45; }
+.hard-flag-panel {
+  margin-top: .85rem;
+  padding: .65rem .85rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--sheet);
+}
+.hard-flag-panel summary { cursor: pointer; font-weight: 600; font-size: .86rem; color: var(--ink); }
+.hard-flag-panel-body { margin-top: .6rem; display: grid; gap: .55rem; }
+.hard-flag-hint, .hard-flag-status { margin: 0; font-size: .8rem; color: var(--muted); line-height: 1.5; }
+.hard-flag-status.is-error { color: var(--orange); font-weight: 600; }
+.hard-flag-form { display: grid; gap: .55rem; }
+.hard-flag-form label { display: grid; gap: .25rem; font-size: .82rem; color: var(--body); }
+.hard-flag-form input, .hard-flag-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: .42rem .55rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+}
+.hard-flag-counter { justify-self: end; font: .74rem var(--mono); color: var(--muted); }
+.hard-flag-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.hard-flag-feedback { font-size: .82rem; color: var(--orange); }
+
 /* === deploy/src/css/04-sponsors-marquee.css === */
 /*
  * 【样式层 04】赞助墙、参与机构与无限跑马灯（04-sponsors-marquee.css）
@@ -3163,6 +3230,9 @@ html:has(dialog[open]) .to-top { opacity: 0; pointer-events: none; }
 .frontier-entry, .detail-additional-proofs { background: var(--surface-subtle); }
 .data-table th { background: var(--table-head-bg); }
 .verdict-in-progress { color: var(--progress-ink); background: var(--progress-bg); }
+.hard-flag-pending { color: var(--progress-ink); background: var(--progress-bg); }
+.hard-flag-panel { background: var(--surface-subtle); border-color: var(--line); }
+.hard-flag-form input, .hard-flag-form textarea { background: var(--sheet); border-color: var(--line); color: var(--ink); }
 .pager-bar { background: var(--surface-subtle); }
 .pager-btn, .pager-input, .filters input, .filters select,
 .page-controls button, .page-controls select, .map-heading button, .lemma-detail-header button {

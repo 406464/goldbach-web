@@ -57,6 +57,14 @@ MAX_DYNAMIC_DESKS = 128
 DEFAULT_TASK_POINTS_BASE = 1
 PUBLISH_MAX_TASK_POINTS_BASE = 500
 MAX_TASK_POINTS_BASE = 100_000
+HARD_FLAG_REASON_MIN_CHARS = 4
+HARD_FLAG_REASON_MAX_CHARS = 15
+HARD_FLAG_EVIDENCE_MAX_CHARS = 500
+HARD_FLAG_REVIEW_NOTE_MAX_CHARS = 500
+HARD_FLAG_MAX_PENDING_PER_USER = 2
+HARD_FLAG_REWARD_POINTS = 15
+HARD_FLAG_RUN_ID_BASE = 7_000_000_000
+HARD_FLAG_SOURCE_CHANNELS = frozenset({"web", "cli", "mcp", "api"})
 RESERVED_DESK_SLUGS = frozenset({
     "goldbach",
     "verdicts",
@@ -556,6 +564,82 @@ def validate_task_points_base(raw: Any, *, is_admin: bool = False) -> int:
     return raw
 
 
+def validate_hard_flag_reason(raw: Any) -> str:
+    """Validate and normalize the short ultra-hard flag reason (4..15 Unicode characters)."""
+    if not isinstance(raw, str):
+        raise ValueError("reason_short must be a string")
+    if INVISIBLE_CHAR_RE.search(raw):
+        raise ValueError("reason_short contains disallowed control or invisible characters")
+    text = " ".join(raw.split())
+    if len(text) < HARD_FLAG_REASON_MIN_CHARS or len(text) > HARD_FLAG_REASON_MAX_CHARS:
+        raise ValueError(
+            f"reason_short must be {HARD_FLAG_REASON_MIN_CHARS}..{HARD_FLAG_REASON_MAX_CHARS} characters "
+            f"(got {len(text)})"
+        )
+    if not any(ch.isalnum() for ch in text):
+        raise ValueError("reason_short must contain meaningful text")
+    return text
+
+
+def validate_hard_flag_evidence(raw: Any) -> str:
+    """Validate optional extended reviewer note (<= 500 chars)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("evidence must be a string")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return ""
+    if INVISIBLE_CHAR_RE.search(normalized.replace("\n", " ").replace("\t", " ")):
+        raise ValueError("evidence contains disallowed control or invisible characters")
+    if len(normalized) > HARD_FLAG_EVIDENCE_MAX_CHARS:
+        raise ValueError(f"evidence exceeds {HARD_FLAG_EVIDENCE_MAX_CHARS} characters")
+    return normalized
+
+
+def validate_hard_flag_review_note(raw: Any, *, required: bool = False) -> str:
+    """Validate reviewer note (required when rejecting a flag)."""
+    if raw is None:
+        text = ""
+    elif not isinstance(raw, str):
+        raise ValueError("review_note must be a string")
+    else:
+        text = " ".join(raw.replace("\r\n", "\n").replace("\r", "\n").split())
+    if text and INVISIBLE_CHAR_RE.search(text):
+        raise ValueError("review_note contains disallowed control or invisible characters")
+    if len(text) > HARD_FLAG_REVIEW_NOTE_MAX_CHARS:
+        raise ValueError(f"review_note exceeds {HARD_FLAG_REVIEW_NOTE_MAX_CHARS} characters")
+    if required and len(text) < HARD_FLAG_REASON_MIN_CHARS:
+        raise ValueError(
+            f"review_note of at least {HARD_FLAG_REASON_MIN_CHARS} characters is required when rejecting a flag"
+        )
+    return text
+
+
+def normalize_hard_flag_model(raw: Any) -> str:
+    """Normalize the reported model identifier for a hard-task flag (allows 'human')."""
+    if not isinstance(raw, str):
+        raise ValueError("model must be a non-empty string")
+    if INVISIBLE_CHAR_RE.search(raw):
+        raise ValueError("model contains disallowed control or invisible characters")
+    text = " ".join(raw.split())
+    if not text or len(text) > 96:
+        raise ValueError("model must be 1..96 characters")
+    low = text.lower()
+    if low == "human":
+        return "human"
+    if low == "unknown":
+        raise ValueError("model must specify the actual model used or 'human'")
+    try:
+        from ..desk.models import model_ranking_name
+        normalized = model_ranking_name(text)
+        if normalized and normalized != "unknown":
+            return normalized[:96]
+    except Exception:
+        pass
+    return low
+
+
 def export_policy_document(verified_imports_sha256: str) -> dict[str, Any]:
     return {
         "policy_version": POLICY_VERSION,
@@ -585,5 +669,11 @@ def export_policy_document(verified_imports_sha256: str) -> dict[str, Any]:
         "max_task_points_base": MAX_TASK_POINTS_BASE,
         "reserved_desk_slugs": sorted(RESERVED_DESK_SLUGS),
         "desk_launch_scope": "publish",
+        "hard_flag_reason_min_chars": HARD_FLAG_REASON_MIN_CHARS,
+        "hard_flag_reason_max_chars": HARD_FLAG_REASON_MAX_CHARS,
+        "hard_flag_evidence_max_chars": HARD_FLAG_EVIDENCE_MAX_CHARS,
+        "hard_flag_max_pending_per_user": HARD_FLAG_MAX_PENDING_PER_USER,
+        "hard_flag_reward_points": HARD_FLAG_REWARD_POINTS,
+        "hard_flag_review_scope": "publish",
         "verified_imports_sha256": verified_imports_sha256,
     }
