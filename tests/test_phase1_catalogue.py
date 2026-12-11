@@ -10,6 +10,7 @@ import unittest
 
 from deploy import reductions
 from deploy.desk import Desk
+from deploy.web.control_plane.store import PlatformStore
 from deploy.web.dep_overlay import empty_overlay
 from deploy.web.desk.three_db import DeskConnection
 from deploy.web.desk.three_db_lifecycle import Lifecycle
@@ -179,13 +180,43 @@ class CatalogueTests(unittest.TestCase):
 
     def test_reserved_desk_names_cannot_shadow_reverse_export_files(self):
         doc = self.problems.pop('hilbert')
-        for name in ('platform', 'link-clicks', 'task-display', 'verdicts', 'contributor-links', 'actor-moderation'):
+        for name in ('platform', 'link-clicks', 'task-display', 'verdicts', 'cuts', 'contributor-links', 'actor-moderation'):
             with self.subTest(name=name):
                 self.problems[name] = doc
                 self.incoming()
                 with self.assertRaisesRegex(ValueError, '研究桌名称'):
                     self.stage()
                 del self.problems[name]
+
+    def test_incremental_release_succeeds_with_public_dynamic_desk(self):
+        with TemporaryDirectory() as vault:
+            store = PlatformStore(vault, three_db_dir=self.work)
+            try:
+                store.create_desk(
+                    {
+                        'slug': 'collatz-lab',
+                        'title_zh': '考拉兹研究台',
+                        'title_en': 'Collatz Research Desk',
+                        'question_zh': '3n+1 问题',
+                        'question_en': '3n+1 problem',
+                        'summary_zh': '摘要',
+                        'summary_en': 'Summary',
+                        'formula': 'T(n)',
+                        'visibility': 'public',
+                    },
+                    actor_handle='desk-publisher',
+                    is_admin=False,
+                )
+            finally:
+                store.close()
+        report = self.stage()
+        self.assertEqual((report['desks_added'], report['tasks_added'], report['routes_added']),
+                         (['hilbert'], 2, 2))
+        with database(self.work / convert.CORE) as db:
+            db.row_factory = sqlite3.Row
+            docs = catalogue(db, self.old, include_desks=('hilbert',))
+            self.assertIn('collatz-lab', docs)
+            self.assertIn('hilbert', docs)
 
     def test_bad_graph_sidecar_link_or_bound_candidate_is_rejected(self):
         graph = self.new / convert.GRAPH

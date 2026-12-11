@@ -74,8 +74,12 @@ def catalogue(db, directory, *, include_desks=()):
                         base[key] = updated[key]
                 if 'background' in updated:
                     base['background'] = updated['background']
+                else:
+                    base.pop('background', None)
                 if 'materials' in updated:
                     base['materials'] = updated['materials']
+                else:
+                    base.pop('materials', None)
                 documents[slug] = base
     states = dict(db.execute("SELECT slug,visibility FROM desks"))
     visible = {slug for slug, state in states.items() if state == 'public'} | set(include_desks)

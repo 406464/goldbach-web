@@ -9,6 +9,7 @@ import hashlib
 import re
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
 POLICY_VERSION = "v3.2"
 LEAN_TOOLCHAIN = "leanprover/lean4:v4.36.0"
@@ -52,9 +53,11 @@ DESK_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 DYNAMIC_DESK_SLUG_RE = re.compile(r"^[a-z]+(?:-[a-z]+)*$")
 MAX_DESK_SLUG_LENGTH = 32
 MAX_DESK_MATERIALS = 16
+MAX_DYNAMIC_DESKS = 128
 RESERVED_DESK_SLUGS = frozenset({
     "goldbach",
     "verdicts",
+    "cuts",
     "control-plane",
     "activity",
     "platform",
@@ -476,10 +479,15 @@ def validate_desk_materials(raw_materials: Any) -> list[dict[str, str]]:
             raise ValueError(f"materials[{idx}] requires non-empty zh and en labels")
         if len(zh) > 200 or len(en) > 200:
             raise ValueError(f"materials[{idx}] label exceeds 200 chars")
+        try:
+            parsed_url = urlsplit(url)
+        except ValueError as exc:
+            raise ValueError(f"materials[{idx}] url must be a valid http(s) URL") from exc
         if (
             not url
             or len(url) > 500
-            or not (url.startswith("https://") or url.startswith("http://"))
+            or parsed_url.scheme.lower() not in ("http", "https")
+            or not parsed_url.hostname
             or any(ch.isspace() for ch in url)
             or INVISIBLE_CHAR_RE.search(url)
         ):
@@ -543,6 +551,7 @@ def export_policy_document(verified_imports_sha256: str) -> dict[str, Any]:
         "desk_slug_pattern": DYNAMIC_DESK_SLUG_RE.pattern,
         "max_desk_slug_length": MAX_DESK_SLUG_LENGTH,
         "max_desk_materials": MAX_DESK_MATERIALS,
+        "max_dynamic_desks": MAX_DYNAMIC_DESKS,
         "reserved_desk_slugs": sorted(RESERVED_DESK_SLUGS),
         "desk_launch_scope": "publish",
         "verified_imports_sha256": verified_imports_sha256,
