@@ -36,13 +36,18 @@ def operator_connections(env):
             raise ValueError("Unexpected PostgreSQL target environment")
 
     if env == "production":
+        required_sslmode = target.get("sslmode", "verify-full")
+        if required_sslmode not in ("verify-full", "verify-ca", "require", "prefer", "disable"):
+            raise ValueError("Unsupported PostgreSQL target sslmode")
         for dsn in (app_dsn, owner_dsn):
             params = conninfo_to_dict(dsn)
             if (params.get("host") != target["host"] or params.get("dbname") != target["dbname"]
                     or params.get("port", "5432") != str(target["port"])
                     or not target["host"] or target["host"].startswith(("/", "@")) or "," in target["host"]
-                    or params.get("sslmode") != "verify-full"):
-                raise ValueError("Production DSNs must pin the approved TCP endpoint and use sslmode=verify-full")
+                    or params.get("sslmode") != required_sslmode):
+                raise ValueError(
+                    f"Production DSNs must pin the approved TCP endpoint and use sslmode={required_sslmode}"
+                )
 
     with closing(psycopg.connect(app_dsn, autocommit=True)) as web, closing(
         psycopg.connect(owner_dsn, autocommit=True)
@@ -54,11 +59,12 @@ def operator_connections(env):
             ):
                 raise ValueError("PostgreSQL connection differs from the approved host, port or database")
             if env == "production":
+                require_tls = required_sslmode in ("verify-full", "verify-ca", "require")
                 if (not info.host or info.host.startswith(("/", "@"))
-                        or info.get_parameters().get("sslmode") != "verify-full"
-                        or not conn.execute("SELECT ssl FROM pg_catalog.pg_stat_ssl "
-                                            "WHERE pid=pg_backend_pid()").fetchone()[0]):
-                    raise ValueError("Production core requires TCP with sslmode=verify-full")
+                        or info.get_parameters().get("sslmode") != required_sslmode
+                        or (require_tls and not conn.execute("SELECT ssl FROM pg_catalog.pg_stat_ssl "
+                                                             "WHERE pid=pg_backend_pid()").fetchone()[0])):
+                    raise ValueError(f"Production core requires TCP with sslmode={required_sslmode}")
         if env == "production" and web.info.user == pg.info.user:
             raise ValueError("Production app and migration roles must differ")
         if pg.execute("SELECT pg_is_in_recovery()").fetchone()[0]:

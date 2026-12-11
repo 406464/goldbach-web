@@ -5,9 +5,12 @@ import re
 
 
 SCHEMA_SIGNATURES = {
-    "05839139e06de58716828834d216f311a4c6197289e47a0230a2ef8f1e2e0761",  # Before submission priority.
-    "9c7ec74f2ada0f894c512bf8cfa3e9a70853b1156126abe88bec67b059306167",  # SQLite ALTER TABLE.
-    "93d922a6f43db39793f6c35efed6b4253492b49d71521abf8e67256e38933b65",  # Current CREATE TABLE.
+    "05839139e06de58716828834d216f311a4c6197289e47a0230a2ef8f1e2e0761",  # Staging before submission priority.
+    "9c7ec74f2ada0f894c512bf8cfa3e9a70853b1156126abe88bec67b059306167",  # Staging SQLite ALTER TABLE.
+    "93d922a6f43db39793f6c35efed6b4253492b49d71521abf8e67256e38933b65",  # Staging current CREATE TABLE.
+    "809e8c6da583ea3e825e79a171ad528e17ed7492dd48c5e777931b80df13dab8",  # Production before submission priority (no mirrored_cdn_logos).
+    "fe65a009f9d344b7df1c99618f0538ee7c136e02afe3e0ab51f7ad1c6f2d9480",  # Production SQLite ALTER TABLE (no mirrored_cdn_logos).
+    "abe9ddab7ead259b5af56463995e00af3f6ce108b0da962853e15c6c444975b4",  # Production current CREATE TABLE (no mirrored_cdn_logos).
 }
 ROWID_TABLES = {"device_starts", "cut_tasks", "tasks", "pending_task_drafts"}
 

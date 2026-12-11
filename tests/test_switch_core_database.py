@@ -4,12 +4,14 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from deploy.web import core_postgres
 from ops import switch_core_database as switch
-from ops.postgres_core import workspace
+from ops.postgres_core import schema as pg_schema, workspace
 
 
 class SwitchIdentityTests(unittest.TestCase):
@@ -80,6 +82,14 @@ class OperatorConnectionTests(unittest.TestCase):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, "approved TCP endpoint"):
                     with workspace.operator_connections("production"):
                         self.fail("wrong target")
+            self.target.write_text(json.dumps(dict(self.profile, sslmode="disable")))
+            self.owner.write_text(self.dsn + " user=migrator sslmode=verify-full")
+            with self.assertRaisesRegex(ValueError, "sslmode=disable"), workspace.operator_connections("production"):
+                self.fail("mismatched pinned sslmode")
+            self.target.write_text(json.dumps(dict(self.profile, sslmode="bogus")))
+            with self.assertRaisesRegex(ValueError, "Unsupported PostgreSQL target sslmode"), \
+                    workspace.operator_connections("production"):
+                self.fail("invalid sslmode")
             connect.assert_not_called()
 
     @unittest.skipUnless(os.environ.get("GOLDBACH_TEST_POSTGRES"), "requires disposable PostgreSQL")
@@ -97,3 +107,41 @@ class OperatorConnectionTests(unittest.TestCase):
             self.owner.write_text(make_conninfo(dsn, dbname="template1" if database != "template1" else "postgres"))
             with self.assertRaisesRegex(ValueError, "databases differ"), workspace.operator_connections("staging"):
                 self.fail("accepted two different databases")
+
+
+class ProductionCoreCompatibilityTests(unittest.TestCase):
+    def test_read_schema_accepts_production_layouts_without_mirrored_cdn_logos(self):
+        fixture = (Path(__file__).parent / "fixtures/core-staging-schema.sql").read_text(encoding="utf-8")
+        with sqlite3.connect(":memory:") as db:
+            db.executescript(fixture)
+            db.execute("DROP TABLE mirrored_cdn_logos")
+            objects, tables = pg_schema.read_schema(db)
+            self.assertNotIn("mirrored_cdn_logos", objects["table"])
+            self.assertEqual(len(tables), 57)
+            db.execute("ALTER TABLE submissions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+            _, tables_after = pg_schema.read_schema(db)
+            self.assertEqual(len(tables_after), 57)
+            db.execute("CREATE TABLE unexpected_extra (id INTEGER PRIMARY KEY)")
+            with self.assertRaisesRegex(ValueError, "Unsupported Goldbach schema"):
+                pg_schema.read_schema(db)
+
+        current_create = fixture.replace(
+            "    uses_grh         INTEGER NOT NULL DEFAULT 0,\n    state            TEXT NOT NULL DEFAULT 'queued',",
+            "    uses_grh         INTEGER NOT NULL DEFAULT 0,\n    priority         INTEGER NOT NULL DEFAULT 0,\n    state            TEXT NOT NULL DEFAULT 'queued',",
+            1,
+        )
+        with sqlite3.connect(":memory:") as db:
+            db.executescript(current_create)
+            db.execute("DROP TABLE mirrored_cdn_logos")
+            _, tables_cur = pg_schema.read_schema(db)
+            self.assertEqual(len(tables_cur), 57)
+
+    def test_translate_rewrites_parameterized_scalar_max_for_production_logo_id(self):
+        sql = (
+            "SELECT 1 + max(?, coalesce((SELECT max(id) FROM sponsor_logos),0), "
+            "coalesce((SELECT max(logo_id) FROM logo_publications),0))"
+        )
+        translated = core_postgres.translate(sql, "core_00000000000000000000000000000000")
+        self.assertIn("greatest(%s, coalesce(", translated)
+        self.assertIn("SELECT max(id) FROM sponsor_logos", translated)
+        self.assertIn("SELECT max(logo_id) FROM logo_publications", translated)
