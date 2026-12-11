@@ -24,6 +24,20 @@ from .logging_util import emit_event
 from .analytics import browser_event, is_automated
 
 
+class _VerdictRejected(Exception):
+    """Carries a rejected verdict status out of the write transaction (#160).
+
+    Raising unwinds the transaction context so the rejected record commits
+    nothing; the handler then forwards the discriminated status instead of
+    letting the caller observe a dropped connection.
+    """
+
+    def __init__(self, status, body):
+        super().__init__(f"verdict rejected: {status}")
+        self.status = status
+        self.body = body
+
+
 class PostRoutesMixin:
     def analytics_post(self):
         collector = self.APP.ANALYTICS
@@ -438,7 +452,13 @@ class PostRoutesMixin:
                     return self.reply(409, b'{"error":"opposing_result_requires_review"}')
                 inserted = conn.execute("INSERT OR IGNORE INTO verdicts VALUES (?, ?, ?)", (run_id, attempt, stored_body))
                 if inserted.rowcount == 1:
-                    desk.record_verdict(record, conn, intake_now=intake_now, external_state=external_state)
+                    outcome = desk.record_verdict(
+                        record, conn, intake_now=intake_now, external_state=external_state
+                    )
+                    if isinstance(outcome, tuple):
+                        # Unwind the transaction so the rejected record commits
+                        # nothing, then forward its discriminated status (#160).
+                        raise _VerdictRejected(outcome[0], outcome[1])
                 else:
                     existing = json.loads(
                         conn.execute("SELECT body FROM verdicts WHERE run_id=? AND attempt=?", (run_id, attempt)).fetchone()[0]
@@ -452,6 +472,10 @@ class PostRoutesMixin:
                     )
                     if existing != stored_record and not published_match:
                         return self.reply(409, b'{"error":"conflicting verdict for this attempt"}')
+        except _VerdictRejected as rejected:
+            return self.reply(
+                rejected.status, json.dumps(rejected.body, ensure_ascii=False).encode()
+            )
         except sqlite3.Error as error:
             app.METRICS.record_sqlite_error()
             emit_event("sqlite_error", level="ERROR", desk=desk.slug, detail=f"verdict_store: {error}")

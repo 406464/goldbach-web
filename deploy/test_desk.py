@@ -294,6 +294,69 @@ class DeskTests(unittest.TestCase):
     def submit(self, token, *, pr=8, head="a" * 40):
         return self.request("submit", {"pr": pr, "head": head, "agent": {"model": "test-model", "harness": "codex"}}, token=token)
 
+    def test_record_verdict_lease_mismatch_returns_409_without_writing(self):
+        # #160: a verdict head_sha that differs from the authorized lease must
+        # come back as a discriminated 409 (never an exception that drops the
+        # connection) and must leave the lease row untouched.
+        with self.desk.transaction(write=True) as conn:
+            conn.execute(
+                "INSERT INTO goldbach_leases (token_hash, gap, statement_sha256, handle, ip_key,"
+                " claimed_at, expires_at, absolute_expires_at, head, run_id, kind)"
+                " VALUES ('th-miss', 'L-goldbach-001', '', 'author', 'ip', 1, 500, 900, ?, 71, 'prove')",
+                ("a" * 40,),
+            )
+            outcome = self.desk.record_verdict(
+                {"lemma_id": "L-goldbach-001", "run_id": 71, "verdict": "ACCEPTED",
+                 "head_sha": "b" * 40},
+                conn,
+            )
+            self.assertEqual(outcome, (409, {"error": "verdict_differs_from_lease"}))
+            row = conn.execute(
+                "SELECT verdict, finished_at FROM goldbach_leases WHERE run_id = 71"
+            ).fetchone()
+            self.assertIsNone(row["verdict"])
+            self.assertIsNone(row["finished_at"])
+
+    def test_record_verdict_missing_cut_lease_returns_409_without_writing(self):
+        with self.desk.transaction(write=True) as conn:
+            outcome = self.desk.record_verdict(
+                {"lemma_id": "L-goldbach-001", "run_id": 72, "verdict": "ACCEPTED",
+                 "kind": "cut", "head_sha": "c" * 40,
+                 "manifest": {"children": [], "rests_on": [], "defs": []}},
+                conn,
+            )
+            self.assertEqual(outcome, (409, {"error": "missing_cut_lease"}))
+            self.assertIsNone(
+                conn.execute("SELECT verdict FROM goldbach_leases WHERE run_id = 72").fetchone()
+            )
+
+    def test_record_verdict_missing_upload_receipt_returns_409_without_writing(self):
+        with self.desk.transaction(write=True) as conn:
+            conn.execute(
+                "INSERT INTO reward_pools (target, version, opener, points, opened_at, closes_at)"
+                " VALUES ('L-goldbach-001', 'v1', 'r1', 10, 1, 3601)"
+            )
+            pool_id = conn.execute(
+                "SELECT id FROM reward_pools WHERE target = 'L-goldbach-001'"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO goldbach_leases (token_hash, gap, statement_sha256, handle, ip_key,"
+                " claimed_at, expires_at, absolute_expires_at, head, run_id, kind, reward_pool_id)"
+                " VALUES ('th-nopool', 'L-goldbach-001', '', 'author', 'ip', 1, 500, 900, ?, 73, 'prove', ?)",
+                ("d" * 40, pool_id),
+            )
+            outcome = self.desk.record_verdict(
+                {"lemma_id": "L-goldbach-001", "run_id": 73, "verdict": "ACCEPTED",
+                 "head_sha": "d" * 40},
+                conn,
+            )
+            self.assertEqual(outcome, (409, {"error": "missing_upload_receipt"}))
+            row = conn.execute(
+                "SELECT verdict, finished_at FROM goldbach_leases WHERE run_id = 73"
+            ).fetchone()
+            self.assertIsNone(row["verdict"])
+            self.assertIsNone(row["finished_at"])
+
     def authorization(self, **changes):
         result = {
             "pr": 8,

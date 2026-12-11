@@ -527,12 +527,12 @@ class VerdictsMixin:
         # An accepted rerun supersedes a rejection, while a failed rerun cannot erase credit.
         verdict = record["verdict"]
         now = int(time.time())
-        conn.execute("""
-            UPDATE goldbach_leases SET finished_at = ?, verdict = ?
-            WHERE run_id = ? AND gap = ?
-              AND (verdict IS NULL OR (verdict = 'REJECTED' AND ? = 'ACCEPTED'))
-        """, (now, verdict, record["run_id"], record["lemma_id"], verdict))
-
+        kind = record.get("kind", "prove")
+        # Validate against the authorized lease before any write: a mismatch is
+        # returned as a discriminated status for the caller to forward, and must
+        # leave the store untouched (#160). The checks read only columns the
+        # lease update below never touches, so the write order is unchanged.
+        lease = None
         if verdict == "ACCEPTED":
             cursor = conn.cursor()
             cursor.row_factory = sqlite3.Row
@@ -540,14 +540,24 @@ class VerdictsMixin:
                 "SELECT * FROM goldbach_leases WHERE run_id=? AND gap=?",
                 (record["run_id"], record["lemma_id"]),
             ).fetchone()
-            kind = record.get("kind", "prove")
             if lease and (
                 lease["kind"] != kind or (record.get("head_sha") and lease["head"] != record["head_sha"])
             ):
-                raise ValueError("Verdict differs from the authorized lease")
+                return error(409, "verdict_differs_from_lease")
+            if kind == "cut" and lease is None:
+                return error(409, "missing_cut_lease")
+            if lease and lease["reward_pool_id"] and not (
+                lease["received_at"] and positive_id(lease["github_uid"])
+            ):
+                return error(409, "missing_upload_receipt")
+        conn.execute("""
+            UPDATE goldbach_leases SET finished_at = ?, verdict = ?
+            WHERE run_id = ? AND gap = ?
+              AND (verdict IS NULL OR (verdict = 'REJECTED' AND ? = 'ACCEPTED'))
+        """, (now, verdict, record["run_id"], record["lemma_id"], verdict))
+
+        if verdict == "ACCEPTED":
             if kind == "cut":
-                if lease is None:
-                    raise ValueError("Missing authorized cut lease")
                 gaps = reductions.catalogue(conn, self.gaps)
                 proved = self.proved_gaps(conn)
                 refuted = reductions.refutations(conn).keys()
@@ -564,8 +574,6 @@ class VerdictsMixin:
                 )
                 return
             if lease and lease["reward_pool_id"]:
-                if not lease["received_at"] or not positive_id(lease["github_uid"]):
-                    raise ValueError("shared reward requires a verified upload receipt")
                 # Public times use the Desk clock. CI receipts and watermarks use the intake clock.
                 intake_opened = max(intake_now if intake_now is not None else now, lease["received_at"])
                 opened_cur = conn.execute(
