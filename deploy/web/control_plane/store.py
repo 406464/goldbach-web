@@ -379,6 +379,17 @@ class StoreError(Exception):
         self.details = details
 
 
+# Closure reasons written by catalogue sync / deploy reorg (not by a competing
+# canonical proof). A late accepted verify verdict on a task closed for one of
+# these reasons is settled with the frozen task points instead of being
+# discarded (#194); closures caused by a competing proof keep the supersede.
+CATALOG_REORG_CLOSED_REASONS = frozenset({
+    "seed_claims_closed",
+    "cut_inactive",
+    "superseded_by_parent",
+})
+
+
 class PlatformStore:
     """Thread-safe & multi-process-safe SQLite WAL store + immutable proof vault."""
 
@@ -3302,13 +3313,30 @@ class PlatformStore:
             if final_verdict == "accepted":
                 # Enforce business rules BEFORE any proof publication
                 status = task["status"]
+                desk_non_open = False
                 if status == "open" and sub["kind"] == "prove" and task["origin"] == "seed" and self.desk_task_status:
                     # The original Desk may have solved this task since import; the hook also closes the row.
-                    status = self.desk_task_status(task)
+                    hooked = self.desk_task_status(task)
+                    desk_non_open = hooked != "open"
+                    status = hooked
                 if status != "open":
-                    # Late concurrent proof: DO NOT overwrite canonical proof or verified-imports!
-                    sub_state = "superseded"
-                    final_diag = f"task already {status} before verification finished"
+                    reason = task["closed_reason"] if "closed_reason" in task.keys() else ""
+                    if reason in CATALOG_REORG_CLOSED_REASONS and not desk_non_open:
+                        # Catalog reorg (deploy sync / parent supersede) closed the subtree
+                        # while this proof was in flight (#194): settle the accepted verdict
+                        # with the frozen task points, but skip the publication / child
+                        # registration below, which stay guarded to open tasks. Canonical
+                        # proof and verified imports are never touched on this path.
+                        sub_state = "accepted"
+                        final_diag = (
+                            f"task closed by catalog reorg ({reason}); "
+                            "late accepted verdict settled without publication"
+                        )
+                        points_awarded = self._task_points(task, now)
+                    else:
+                        # Late concurrent proof: DO NOT overwrite canonical proof or verified-imports!
+                        sub_state = "superseded"
+                        final_diag = f"task already {status} before verification finished"
                 elif sub["kind"] == "cut":
                     children = body.get("children") or manifest.get("children") or []
                     child_descs = body.get("child_descriptions") or manifest.get("child_descriptions") or []
