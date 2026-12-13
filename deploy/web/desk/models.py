@@ -64,6 +64,7 @@ HARNESS_NAMES = (
     'swe-agent',
     'mini-swe-agent',
     'open-interpreter',
+    'vela',
     'other',
     'unknown',
 )
