@@ -15,6 +15,7 @@ from threading import Lock
 import unittest
 from unittest.mock import patch
 
+from deploy.desk import Desk
 from deploy.web.desk.three_db_lifecycle import (
     ACTIVITY, CORE, KIND, Lifecycle, LifecycleError, initialize_working_copy,
 )
@@ -299,6 +300,66 @@ class LifecycleTests(unittest.TestCase):
                 claim(db, seq=22, gap=CUT, sha=CUT_SHA)
         self.assertEqual(register(svc, gap=CUT, uid=5)[0], 409)
         self.assertEqual(svc.close("goldbach", CUT, **CLOSE)["removed"], 1)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "dev reductions requires Python 3.10+")
+    def test_heal_rebinds_legacy_cut_with_complete_evidence(self):
+        # A legacy cut whose lifecycle row was lost (working-copy staleness or
+        # a pre-lifecycle commit) keeps its catalog evidence: claim-time heal
+        # re-binds it with freshly re-derived positive evidence, and the formal
+        # lease guard then passes again.
+        svc = self.start()
+        self.assertEqual(self.summary["legacy_cut_bindings"], 1)
+        (self.root / "workspace.json").write_text(json.dumps(self.summary), encoding="utf-8")
+        with database(svc.core_path) as db:
+            db.execute("DELETE FROM lifecycle_cut_tasks")
+        desk = Desk.from_three_db(self.root, [dict(id="g", statement="g")], b"test")
+        with desk.transaction(write=True) as conn:
+            self.assertNotIn(CUT, conn.open_tasks())
+            self.assertTrue(desk._heal_legacy_cut_binding(conn, CUT))
+            self.assertEqual(conn.open_tasks(CUT), {CUT: CUT_SHA})
+        with database(svc.core_path) as db:
+            claim(db, gap=CUT, sha=CUT_SHA)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "dev reductions requires Python 3.10+")
+    def test_heal_never_resurrects_a_closed_cut(self):
+        svc = self.start()
+        self.assertEqual(svc.close("goldbach", CUT, **CLOSE)["status"], "closed")
+        (self.root / "workspace.json").write_text(json.dumps(self.summary), encoding="utf-8")
+        desk = Desk.from_three_db(self.root, [dict(id="g", statement="g")], b"test")
+        with desk.transaction(write=True) as conn:
+            self.assertFalse(desk._heal_legacy_cut_binding(conn, CUT))
+            self.assertEqual(
+                desk._task_closed_detail(conn, CUT, conn.open_tasks(CUT)), "closed")
+
+    @unittest.skipIf(sys.version_info < (3, 10), "dev reductions requires Python 3.10+")
+    def test_heal_refuses_missing_opening_and_reports_detail(self):
+        with database(self.root / CORE) as db:
+            db.execute("DELETE FROM goldbach_task_openings WHERE desk='goldbach' AND gap=?", (CUT,))
+        self.summary = bootstrap(self.root)
+        (self.root / "workspace.json").write_text(json.dumps(self.summary), encoding="utf-8")
+        self.assertEqual(self.summary["legacy_cut_bindings"], 0)
+        desk = Desk.from_three_db(self.root, [dict(id="g", statement="g")], b"test")
+        with desk.transaction(write=True) as conn:
+            self.assertFalse(desk._heal_legacy_cut_binding(conn, CUT))
+            self.assertEqual(
+                desk._task_closed_detail(conn, CUT, conn.open_tasks(CUT)), "missing_opening")
+
+    @unittest.skipIf(sys.version_info < (3, 10), "dev reductions requires Python 3.10+")
+    def test_heal_refuses_statement_drift_and_reports_detail(self):
+        # The descriptor moved after binding: the old lifecycle row stays
+        # authoritative, heal must not re-derive a new identity, and the 409
+        # detail must say so.
+        svc = self.start()
+        with database(svc.core_path) as db:
+            db.execute("UPDATE cut_tasks SET descriptor=? WHERE id=?",
+                       (json.dumps(dict(id=CUT, statement="child-renamed")), CUT))
+        (self.root / "workspace.json").write_text(json.dumps(self.summary), encoding="utf-8")
+        desk = Desk.from_three_db(self.root, [dict(id="g", statement="g")], b"test")
+        with desk.transaction(write=True) as conn:
+            bound = conn.open_tasks(CUT)
+            self.assertEqual(bound, {CUT: CUT_SHA})
+            self.assertFalse(desk._heal_legacy_cut_binding(conn, CUT))
+            self.assertEqual(desk._task_closed_detail(conn, CUT, bound), "statement_drift")
 
     def test_pool_number_alone_never_holds_an_unsubmitted_formal_lease(self):
         svc = self.start()
