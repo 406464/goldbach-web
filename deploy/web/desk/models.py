@@ -578,6 +578,7 @@ HARNESS_ICONS = {
     "mistral-vibe": "mistral",
     "antigravity": "antigravity",
     "hermes-agent": "nous",
+    "vela": "vela",
     "other": "tool-other",
 }
 
