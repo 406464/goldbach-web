@@ -198,6 +198,86 @@ def adjustment_reason(batch: dict) -> str:
     return ADJUSTMENT_REASON_PREFIX + batch_key(batch)
 
 
+def reversal_reason(batch: dict) -> str:
+    return adjustment_reason(batch) + ":reversal"
+
+
+def reverse_batch(conn, desk: str, submission_id: str, now: int | None = None) -> dict:
+    """Append negative point_adjustments rows reversing one posted batch.
+
+    Original ledger rows are never edited or deleted: one negative row per
+    awarded UID is appended under a distinct `:reversal` reason and the batch
+    row flips to `reversed`. Repeating the reversal is a no-op returning the
+    existing negative rows.
+    """
+    ensure_signing_keys(conn)
+    batch = {"desk": desk, "submission_id": submission_id}
+    stored = _load_batch(conn, batch)
+    if stored is None:
+        raise KeyError(batch_key(batch))
+    reason = reversal_reason(batch)
+    existing = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT github_uid, handle, points FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
+            (reason,),
+        )
+    ]
+    if existing:
+        return {
+            "status": "reversed",
+            "reason": reason,
+            "reversal": [
+                {"uid": row["github_uid"], "handle": row["handle"], "points": row["points"]}
+                for row in existing
+            ],
+        }
+    if stored["status"] != "posted":
+        raise ValueError(f"batch {batch_key(batch)} is not posted (status {stored['status']})")
+    awards = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT github_uid, handle, points FROM proofmesh_distribution_awards"
+            " WHERE desk = ? AND submission_id = ? ORDER BY github_uid",
+            (desk, submission_id),
+        )
+    ]
+    if not awards:
+        raise ValueError("posted batch has no awards to reverse")
+    now = int(time.time()) if now is None else now
+    for row in awards:
+        conn.execute(
+            """
+            INSERT INTO point_adjustments (
+                handle, github_uid, points, reason, gap, run_id, effective_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+            """,
+            (
+                row["handle"],
+                row["github_uid"],
+                -int(row["points"]),
+                reason,
+                stored["gap"],
+                now,
+                now,
+            ),
+        )
+    conn.execute(
+        "UPDATE proofmesh_distribution_batches SET status = 'reversed'"
+        " WHERE desk = ? AND submission_id = ?",
+        (desk, submission_id),
+    )
+    conn.commit()
+    return {
+        "status": "reversed",
+        "reason": reason,
+        "reversal": [
+            {"uid": row["github_uid"], "handle": row["handle"], "points": -int(row["points"])}
+            for row in awards
+        ],
+    }
+
+
 def _load_batch(conn, batch: dict):
     return conn.execute(
         "SELECT * FROM proofmesh_distribution_batches WHERE desk = ? AND submission_id = ?",
@@ -441,6 +521,7 @@ def apply_awards(conn, batch: dict, awards: list[tuple[int, int]], now: int, sig
 
 def credit_status(conn, batch: dict) -> dict:
     """Read-back for the polling revocation channel (push/callback stays optional)."""
+    ensure_signing_keys(conn)
     reason = adjustment_reason(batch)
     rows = [
         dict(row)
@@ -449,15 +530,34 @@ def credit_status(conn, batch: dict) -> dict:
             (reason,),
         )
     ]
-    return {
+    reversal_rows = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT github_uid, points, handle, run_id, effective_at FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
+            (reversal_reason(batch),),
+        )
+    ]
+    stored = _load_batch(conn, batch)
+    if stored is not None and stored["status"] == "reversed":
+        status = "reversed"
+    elif rows:
+        status = "posted"
+    else:
+        status = "unknown"
+    payload = {
         "reason": reason,
-        "status": "posted" if rows else "unknown",
+        "status": status,
         "awards": [{"uid": row["github_uid"], "points": row["points"]} for row in rows],
         "adjustments": rows,
     }
+    if reversal_rows:
+        payload["reversal"] = [
+            {"uid": row["github_uid"], "points": row["points"]} for row in reversal_rows
+        ]
+    return payload
 
 def main(argv=None) -> int:
-    """Admin CLI: provision or rotate per-member signing keys."""
+    """Admin CLI: provision/rotate signing keys, or reverse a posted batch."""
     import argparse
 
     from deploy import admin_db
@@ -468,20 +568,35 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     key = sub.add_parser("provision-key", help="mint or rotate one member signing key")
     key.add_argument("--uid", type=int, required=True)
+    reverse = sub.add_parser(
+        "reverse", help="append negative ledger rows reversing one posted batch"
+    )
+    reverse.add_argument("--desk", required=True)
+    reverse.add_argument("--submission-id", required=True)
     args = parser.parse_args(argv)
     from deploy import credit_points
+
+    def run(conn) -> None:
+        if args.command == "provision-key":
+            print(provision_signing_key(conn, args.uid))
+        else:
+            print(
+                json.dumps(
+                    reverse_batch(conn, args.desk, args.submission_id),
+                    ensure_ascii=False,
+                )
+            )
 
     if args.environment:
         # Three-DB mode goes through the scoped lifecycle, never a raw path.
         with admin_db.connection(args, parser, credit_points.open_verdicts, desk=False) as conn:
-            secret = provision_signing_key(conn, args.uid)
+            run(conn)
     else:
         conn = credit_points.open_verdicts(args.db)
         try:
-            secret = provision_signing_key(conn, args.uid)
+            run(conn)
         finally:
             conn.close()
-    print(secret)
     return 0
 
 

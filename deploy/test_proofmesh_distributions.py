@@ -245,6 +245,65 @@ class ProofMeshReceiverTests(unittest.TestCase):
         self.assertIsNone(receiver.lookup_signing_secret(self.conn, 999))
 
 
+    def test_reverse_appends_negative_rows_and_keeps_original_ledger(self):
+        receiver.ensure_signing_keys(self.conn)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points)"
+            " VALUES (42, 'L-g1', 'proof', 'ACCEPTED', 101, 100)"
+        )
+        self.conn.commit()
+        raw = json.dumps(BATCH).encode("utf-8")
+        batch = receiver.parse_batch(BATCH)
+        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+            status, awards = receiver.claim_batch(self.conn, batch, raw, NOW, 101)
+        self.assertEqual(status, "posted")
+        self.assertEqual(awards, [(101, 50), (102, 25), (103, 25)])
+
+        result = receiver.reverse_batch(self.conn, "D1", "S1", NOW + 10)
+        self.assertEqual(result["status"], "reversed")
+        self.assertEqual(sum(row["points"] for row in result["reversal"]), -100)
+        stats = self.conn.execute(
+            "SELECT COUNT(*), SUM(points) FROM point_adjustments"
+        ).fetchone()
+        self.assertEqual(stats[0], 6)
+        self.assertEqual(stats[1], 0)
+        negative = self.conn.execute(
+            "SELECT points, run_id, reason FROM point_adjustments WHERE points < 0 ORDER BY github_uid"
+        ).fetchall()
+        self.assertEqual([row[0] for row in negative], [-50, -25, -25])
+        self.assertTrue(all(row[1] is None for row in negative))
+        self.assertTrue(all(row[2].endswith(":reversal") for row in negative))
+        # Original positive rows stay untouched (append-only ledger).
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM point_adjustments WHERE points > 0"
+            ).fetchone()[0],
+            3,
+        )
+
+        # Repeating the reversal is a no-op returning the same negative rows.
+        again = receiver.reverse_batch(self.conn, "D1", "S1", NOW + 20)
+        self.assertEqual(again["reversal"], result["reversal"])
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM point_adjustments").fetchone()[0], 6
+        )
+        read = receiver.credit_status(self.conn, {"desk": "D1", "submission_id": "S1"})
+        self.assertEqual(read["status"], "reversed")
+        self.assertEqual(len(read["reversal"]), 3)
+        self.assertEqual(len(read["awards"]), 3)
+
+        self.conn.execute(
+            "INSERT INTO proofmesh_distribution_batches (desk, submission_id, run_id, version,"
+            " gap, body_digest, weight_total, total_units, reserved_units, status, signer_uid,"
+            " created_at) VALUES ('D1','S2',43,1,'L-g1','x',1,0,0,'no_credit',101,1)"
+        )
+        self.conn.commit()
+        with self.assertRaises(ValueError):
+            receiver.reverse_batch(self.conn, "D1", "S2", NOW + 30)
+        with self.assertRaises(KeyError):
+            receiver.reverse_batch(self.conn, "D1", "NOPE", NOW + 30)
+
+
 class _FakeHandler:
     """Minimal request surface so the route methods run without a socket."""
 
