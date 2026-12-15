@@ -139,11 +139,17 @@ class ProofMeshReceiverTests(unittest.TestCase):
         self.assertEqual(awards, [(101, 4), (102, 3), (103, 3)])
         self.assertEqual(receiver.plan_awards(receiver.parse_batch(dict(BATCH, total=4)), 0), [])
 
-    def test_parse_batch_rejects_total_that_is_not_the_weight_sum(self):
-        # X1 guard: a body whose declared total disagrees with its own weights
-        # is rejected rather than silently re-normalised.
+    def test_parse_batch_rejects_total_below_weight_sum_and_reserves_unbound(self):
+        # X1 guard: `total` is the full weight denominator. It must cover the
+        # member weights (equal = all bound; larger = unbound shares reserved).
         with self.assertRaises(ValueError):
-            receiver.parse_batch(dict(BATCH, total=100))
+            receiver.parse_batch(dict(BATCH, total=3))
+        reserved = receiver.parse_batch(dict(BATCH, total=8))
+        self.assertEqual(reserved["weight_total"], 4)
+        self.assertEqual(reserved["total"], 8)
+        # Half the pool is reserved for the unbound 4/8 share.
+        self.assertEqual(receiver.plan_awards(reserved, 100), [(101, 25), (102, 13), (103, 12)])
+        self.assertEqual(sum(points for _, points in receiver.plan_awards(reserved, 100)), 50)
 
     def test_claim_batch_is_idempotent_and_detects_body_conflict(self):
         receiver.ensure_signing_keys(self.conn)

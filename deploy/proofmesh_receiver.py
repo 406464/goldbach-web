@@ -134,10 +134,11 @@ def verify_signature(
 def parse_batch(body) -> dict:
     """Validate a distributions request body; raises ValueError on anything malformed.
 
-    `total` is the sender's **weight denominator** (sum of the reported
-    weights), never a payout: awards are computed here in whole points from
-    the authoritative per-run pool (X1). A body whose declared total disagrees
-    with its own weights is rejected instead of silently re-normalised.
+    `total` is the sender's full **weight denominator** (including unbound
+    members' reserved shares), never a payout: awards are computed here in
+    whole points from the authoritative per-run pool (X1). The reported member
+    weights must sum to at most `total`; a smaller total is rejected, and the
+    difference (unbound shares) stays reserved, not distributed.
     """
     if not isinstance(body, dict):
         raise ValueError("body must be an object")
@@ -169,8 +170,8 @@ def parse_batch(body) -> dict:
             raise ValueError(f"duplicate member uid {uid}")
         seen.add(uid)
     weight_total = sum(member["weight"] for member in members)
-    if weight_total != body["total"]:
-        raise ValueError("field total must equal the sum of member weights")
+    if body["total"] <= 0 or weight_total > body["total"]:
+        raise ValueError("field total must be at least the sum of member weights")
     return {
         "desk": body["desk"],
         "gap": body["gap"],
@@ -331,12 +332,18 @@ def plan_awards(batch: dict, pool_units: int) -> list[tuple[int, int]]:
     if pool_units <= 0 or not members:
         return []
     weight_total = batch["weight_total"]
-    base = [(pool_units * member["weight"]) // weight_total for member in members]
-    remainder = pool_units - sum(base)
+    denominator = batch["total"]
+    if denominator <= 0 or weight_total > denominator:
+        raise ValueError("invalid weight denominator")
+    # Unbound shares (denominator - member weights) stay reserved: only the
+    # eligible fraction of the pool is split across the reported members.
+    eligible_pool = (pool_units * weight_total) // denominator
+    base = [(eligible_pool * member["weight"]) // weight_total for member in members]
+    remainder = eligible_pool - sum(base)
     order = sorted(
         range(len(members)),
         key=lambda index: (
-            -((pool_units * members[index]["weight"]) % weight_total),
+            -((eligible_pool * members[index]["weight"]) % weight_total),
             members[index]["uid"],
         ),
     )
