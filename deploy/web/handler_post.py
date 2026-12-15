@@ -563,7 +563,7 @@ class PostRoutesMixin:
             from deploy import server as server_mod
 
             db_path = server_mod.DB
-        with closing(sqlite3.connect(str(db_path), timeout=30)) as db, db:
+        with closing(connect_service(db_path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
             secret = receiver.lookup_signing_secret(db, signer_uid)
             if secret is None or not receiver.verify_signature(

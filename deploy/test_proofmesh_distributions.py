@@ -31,6 +31,10 @@ from deploy.web.handler_post import PostRoutesMixin
 ROUTE_SECRET = b"route-test-secret-32-bytes-long!!"
 STATUS_PATH = "/api/internal/proofmesh/credit-status"
 
+
+def status_target(desk, submission_id):
+    return STATUS_PATH + "?" + "&".join([f"desk={desk}", f"submission_id={submission_id}"])
+
 SECRET = b"unit-test-secret-32-bytes-min!!"
 RECEIVER_PATH = "/api/internal/proofmesh/distributions"
 NOW = 1_765_756_800
@@ -381,7 +385,9 @@ class ProofMeshRouteTests(unittest.TestCase):
         self.assertEqual(post.replies[0][0], 200)
         self.assertEqual(json.loads(post.replies[0][1])["status"], "posted")
         get_path = STATUS_PATH + "?desk=D1&submission_id=S1"
-        get = _FakeHandler(self.db_path, get_path, _signed_headers("GET", STATUS_PATH, b""))
+        get = _FakeHandler(
+            self.db_path, get_path, _signed_headers("GET", status_target("D1", "S1"), b"")
+        )
         GetRoutesMixin.proofmesh_credit_status_get(get)
         self.assertEqual(get.replies[0][0], 200)
         status = json.loads(get.replies[0][1])
@@ -408,10 +414,18 @@ class ProofMeshRouteTests(unittest.TestCase):
         bad = _FakeHandler(
             self.db_path,
             STATUS_PATH + "?desk=D1&submission_id=S1",
-            _signed_headers("GET", STATUS_PATH, b"", secret=b"x"),
+            _signed_headers("GET", status_target("D1", "S1"), b"", secret=b"x"),
         )
         GetRoutesMixin.proofmesh_credit_status_get(bad)
         self.assertEqual(bad.replies[0][0], 401)
+        # A signature minted for one batch selector cannot read another (X5).
+        swapped = _FakeHandler(
+            self.db_path,
+            STATUS_PATH + "?desk=D1&submission_id=S2",
+            _signed_headers("GET", status_target("D1", "S1"), b""),
+        )
+        GetRoutesMixin.proofmesh_credit_status_get(swapped)
+        self.assertEqual(swapped.replies[0][0], 401)
 
 
 if __name__ == "__main__":

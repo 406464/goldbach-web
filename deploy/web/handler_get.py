@@ -9,7 +9,7 @@ import struct
 import time
 import traceback
 from threading import Lock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 if __package__ and __package__.startswith("deploy."):
     from ..desk import WORKBENCH_WINDOW, model_catalog_payload
@@ -22,6 +22,7 @@ else:
     from zhihu_oauth import BASE as ZHIHU_PATH
 
 from . import community_showcase, core_postgres, frontend, pages, static_release
+from .three_db_guard import connect_service
 from .board import _matching_meta, accepts_gzip, desk_has_task, public_verdicts, verdict_summary
 from .community import QR_CODES, qr_asset
 from .desk.workbench import online_counts
@@ -662,11 +663,17 @@ class GetRoutesMixin:
             from deploy import server as server_mod
 
             db_path = server_mod.DB
-        with closing(sqlite3.connect(str(db_path), timeout=30)) as db, db:
+        with closing(connect_service(db_path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
             secret = receiver.lookup_signing_secret(db, signer_uid)
+            # Bind the requested selectors to the signature: the signed target
+            # includes the canonical query so a signature for one batch cannot
+            # read another (review X5).
+            signed_target = "/api/internal/proofmesh/credit-status?" + urlencode(
+                [("desk", desk), ("submission_id", submission_id)]
+            )
             if secret is None or not receiver.verify_signature(
-                secret, "GET", "/api/internal/proofmesh/credit-status", unix_time, b"", signature
+                secret, "GET", signed_target, unix_time, b"", signature
             ):
                 return self.reply(401, b'{"error":"bad_signature"}')
             status = receiver.credit_status(db, {"desk": desk, "submission_id": submission_id})
