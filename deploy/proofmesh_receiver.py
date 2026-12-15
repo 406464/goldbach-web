@@ -20,11 +20,17 @@ Design notes (tmp/507-s3b-spec.md):
 
 import hashlib
 import hmac
+import json
 import secrets
 import time
 
 SIGNATURE_WINDOW_SECONDS = 300
 ADJUSTMENT_REASON_PREFIX = "proofmesh:distributions:"
+# Award amounts are authoritative *here* and denominated in **whole points**
+# (the unit point_adjustments and the desk ranking sum). The sender's `total`
+# is a weight denominator, never a payout: reading it as points would credit
+# every batch by the weight scale (1e6) — see the X1 review finding.
+AWARD_UNITS = "points"
 SIGNING_KEYS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS proofmesh_signing_keys (
     github_uid INTEGER PRIMARY KEY,
@@ -32,10 +38,45 @@ CREATE TABLE IF NOT EXISTS proofmesh_signing_keys (
     created_at INTEGER NOT NULL
 )
 """
+# One row per (desk, submission_id): the atomic first-writer claim that makes
+# a batch's verdict and per-UID awards immutable, and the body digest that
+# turns a same-key replay with a *changed* payload into a loud 409 instead of
+# a silent return of the prior set (review X3).
+BATCHES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS proofmesh_distribution_batches (
+    desk TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    run_id INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    gap TEXT NOT NULL,
+    body_digest TEXT NOT NULL,
+    weight_total INTEGER NOT NULL,
+    total_units INTEGER NOT NULL,
+    reserved_units INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    signer_uid INTEGER,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (desk, submission_id)
+)
+"""
+BATCH_AWARD_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS proofmesh_distribution_awards (
+    desk TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    github_uid INTEGER NOT NULL,
+    handle TEXT NOT NULL,
+    points INTEGER NOT NULL,
+    weight INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (desk, submission_id, github_uid)
+)
+"""
 
 
 def ensure_signing_keys(conn) -> None:
     conn.execute(SIGNING_KEYS_TABLE_SQL)
+    conn.execute(BATCHES_TABLE_SQL)
+    conn.execute(BATCH_AWARD_TABLE_SQL)
     conn.commit()
 
 
@@ -91,7 +132,13 @@ def verify_signature(
 
 
 def parse_batch(body) -> dict:
-    """Validate a distributions request body; raises ValueError on anything malformed."""
+    """Validate a distributions request body; raises ValueError on anything malformed.
+
+    `total` is the sender's **weight denominator** (sum of the reported
+    weights), never a payout: awards are computed here in whole points from
+    the authoritative per-run pool (X1). A body whose declared total disagrees
+    with its own weights is rejected instead of silently re-normalised.
+    """
     if not isinstance(body, dict):
         raise ValueError("body must be an object")
     for field in ("desk", "gap", "submission_id"):
@@ -121,6 +168,9 @@ def parse_batch(body) -> dict:
         if uid in seen:
             raise ValueError(f"duplicate member uid {uid}")
         seen.add(uid)
+    weight_total = sum(member["weight"] for member in members)
+    if weight_total != body["total"]:
+        raise ValueError("field total must equal the sum of member weights")
     return {
         "desk": body["desk"],
         "gap": body["gap"],
@@ -128,29 +178,85 @@ def parse_batch(body) -> dict:
         "run_id": body["run_id"],
         "version": body["version"],
         "total": body["total"],
+        "weight_total": weight_total,
         "members": [
             {"uid": m["uid"], "login": m["login"], "weight": m["weight"]} for m in members
         ],
     }
 
 
-def plan_awards(batch: dict) -> list[tuple[int, int]]:
-    """Per-UID integer awards from the submitted weights, summing to total.
+def body_digest(raw: bytes) -> str:
+    """Immutable request fingerprint stored with the batch claim (X3)."""
+    return hashlib.sha256(raw).hexdigest()
 
-    Largest-remainder split keeps the result deterministic (ties broken by
-    uid) and guarantees ``sum(awards) == total`` with non-negative integers.
+
+def batch_key(batch: dict) -> str:
+    return f"{batch['desk']}:{batch['submission_id']}"
+
+
+def adjustment_reason(batch: dict) -> str:
+    return ADJUSTMENT_REASON_PREFIX + batch_key(batch)
+
+
+def _load_batch(conn, batch: dict):
+    return conn.execute(
+        "SELECT * FROM proofmesh_distribution_batches WHERE desk = ? AND submission_id = ?",
+        (batch["desk"], batch["submission_id"]),
+    ).fetchone()
+
+
+def _load_awards(conn, batch: dict):
+    return [
+        dict(row)
+        for row in conn.execute(
+            "SELECT github_uid, handle, points, weight FROM proofmesh_distribution_awards"
+            " WHERE desk = ? AND submission_id = ? ORDER BY github_uid",
+            (batch["desk"], batch["submission_id"]),
+        )
+    ]
+
+
+def run_verdict(conn, batch: dict) -> str:
+    """Authoritative acceptance evidence for the reported run (X2).
+
+    A valid signature only proves *who* sent the batch; entitlement comes from
+    the desk's own lease record. Anything other than an ACCEPTED, non-cut lease
+    for the reported run_id is refused: no lease row, a cut, a pending/rejected
+    verdict or a missing run all fail closed.
     """
-    total = batch["total"]
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "goldbach_leases" not in tables:
+        return "no_lease_evidence"
+    lease = conn.execute(
+        "SELECT kind, verdict FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
+    ).fetchone()
+    if lease is None:
+        return "no_lease_evidence"
+    if lease["kind"] == "cut":
+        return "cut_kind"
+    if lease["verdict"] != "ACCEPTED":
+        return "not_accepted"
+    return "accepted"
+
+
+def plan_awards(batch: dict, pool_units: int) -> list[tuple[int, int]]:
+    """Per-UID integer awards in whole points, summing to the authoritative pool.
+
+    Largest-remainder split keeps the result deterministic (ties broken by uid)
+    and guarantees ``sum(awards) == pool_units`` with non-negative integers.
+    The pool is the desk's per-run award (`point_adjustments.points` on the
+    run's lease row), never the sender's weight denominator.
+    """
     members = batch["members"]
-    if total <= 0 or not members:
+    if pool_units <= 0 or not members:
         return []
-    weight_sum = sum(member["weight"] for member in members)
-    base = [(total * member["weight"]) // weight_sum for member in members]
-    remainder = total - sum(base)
+    weight_total = batch["weight_total"]
+    base = [(pool_units * member["weight"]) // weight_total for member in members]
+    remainder = pool_units - sum(base)
     order = sorted(
         range(len(members)),
         key=lambda index: (
-            -((total * members[index]["weight"]) % weight_sum),
+            -((pool_units * members[index]["weight"]) % weight_total),
             members[index]["uid"],
         ),
     )
@@ -159,16 +265,138 @@ def plan_awards(batch: dict) -> list[tuple[int, int]]:
     return [(member["uid"], points) for member, points in zip(members, base)]
 
 
+def authoritative_pool(conn, batch: dict) -> int | None:
+    """The desk's own award for this run, in whole points.
+
+    Prefer the lease row's recorded points; fall back to the ledger's
+    first-solution adjustment for the run. ``None`` means the desk has no
+    authoritative amount for this run yet, and the batch stays pending.
+    """
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "goldbach_leases" in tables:
+        lease = conn.execute(
+            "SELECT points FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
+        ).fetchone()
+        if lease is not None and lease["points"] is not None and int(lease["points"]) > 0:
+            return int(lease["points"])
+    row = conn.execute(
+        "SELECT SUM(points) AS points FROM point_adjustments WHERE run_id = ?",
+        (batch["run_id"],),
+    ).fetchone()
+    if row is not None and row["points"] is not None and int(row["points"]) > 0:
+        return int(row["points"])
+    return None
+
+
 def batch_status(conn, batch: dict, now: int) -> str:
-    """pending while a shared pool is unsettled; no_credit on a held account; posted otherwise."""
+    """posted only on authoritative evidence; pending while unsettled; no_credit on a hold.
+
+    Order matters (X2): the acceptance evidence is checked first, so a signed
+    batch for an unaccepted run is refused rather than parked as pending. Only
+    once the run is accepted does the shared-pool settlement state decide
+    between pending (unsettled) and a posted credit.
+    """
     from deploy import credit_points
 
+    if run_verdict(conn, batch) != "accepted":
+        return "no_credit"
     reason = credit_points.existing_credit_reason(conn, batch["run_id"], now)
-    if reason is None:
-        return "posted"
-    if "awaiting settlement" in reason:
+    if reason is not None:
+        return "pending" if "awaiting settlement" in reason else "no_credit"
+    if authoritative_pool(conn, batch) is None:
         return "pending"
-    return "no_credit"
+    return "posted"
+
+
+def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tuple[str, list]:
+    """Atomically claim the batch and record its verdict, awards and digest.
+
+    First writer wins on `(desk, submission_id)`: a concurrent same-batch
+    delivery cannot double-commit credits (X3). An identical replay returns
+    the recorded awards untouched; a same-key request with a *different* body
+    raises `BatchConflict` instead of quietly reusing the prior decision.
+    """
+    ensure_signing_keys(conn)
+    digest = body_digest(raw)
+    existing = _load_batch(conn, batch)
+    if existing is not None:
+        if existing["body_digest"] != digest:
+            raise BatchConflict(batch_key(batch))
+        awards = [
+            (row["github_uid"], row["points"])
+            for row in _load_awards(conn, batch)
+        ]
+        return existing["status"], awards
+    status = batch_status(conn, batch, now)
+    pool = authoritative_pool(conn, batch) if status == "posted" else 0
+    awards = plan_awards(batch, pool) if status == "posted" else []
+    conn.execute(
+        """
+        INSERT INTO proofmesh_distribution_batches (
+            desk, submission_id, run_id, version, gap, body_digest, weight_total,
+            total_units, reserved_units, status, signer_uid, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            batch["desk"],
+            batch["submission_id"],
+            batch["run_id"],
+            batch["version"],
+            batch["gap"],
+            digest,
+            batch["weight_total"],
+            pool,
+            0,
+            status,
+            signer_uid,
+            now,
+        ),
+    )
+    if status == "posted":
+        for uid, points in awards:
+            handle = next(
+                (m["login"] for m in batch["members"] if m["uid"] == uid), f"uid:{uid}"
+            )
+            weight = next(m["weight"] for m in batch["members"] if m["uid"] == uid)
+            conn.execute(
+                """
+                INSERT INTO proofmesh_distribution_awards (
+                    desk, submission_id, github_uid, handle, points, weight, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (batch["desk"], batch["submission_id"], uid, handle, points, weight, now),
+            )
+        # The auditable ledger row: owner row carries the batch run_id (audit
+        # link + replay anchor), per-UID rows keep run_id NULL so the UNIQUE
+        # index does not collide across the cluster split.
+        reason = adjustment_reason(batch)
+        for uid, points in awards:
+            handle = next(
+                (m["login"] for m in batch["members"] if m["uid"] == uid), f"uid:{uid}"
+            )
+            conn.execute(
+                """
+                INSERT INTO point_adjustments (
+                    handle, github_uid, points, reason, gap, run_id, effective_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    handle,
+                    uid,
+                    points,
+                    reason,
+                    batch["gap"],
+                    batch["run_id"] if uid == signer_uid else None,
+                    now,
+                    now,
+                ),
+            )
+    conn.commit()
+    return status, awards
+
+
+class BatchConflict(ValueError):
+    """A same-key request carried a different body than the claimed batch."""
 
 
 def apply_awards(conn, batch: dict, awards: list[tuple[int, int]], now: int, signer_uid: int, signer_login: str) -> list[tuple[int, int]]:
@@ -181,7 +409,7 @@ def apply_awards(conn, batch: dict, awards: list[tuple[int, int]], now: int, sig
     The shared-pool ``reward_shares`` branch lives in the desk database and is
     a v2 concern (concurrent solves); v1 cluster splits stay in this ledger.
     """
-    reason = ADJUSTMENT_REASON_PREFIX + f"{batch['desk']}:{batch['submission_id']}"
+    reason = adjustment_reason(batch)
     existing = conn.execute(
         "SELECT github_uid, points FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
         (reason,),
@@ -213,7 +441,7 @@ def apply_awards(conn, batch: dict, awards: list[tuple[int, int]], now: int, sig
 
 def credit_status(conn, batch: dict) -> dict:
     """Read-back for the polling revocation channel (push/callback stays optional)."""
-    reason = ADJUSTMENT_REASON_PREFIX + f"{batch['desk']}:{batch['submission_id']}"
+    reason = adjustment_reason(batch)
     rows = [
         dict(row)
         for row in conn.execute(
@@ -232,16 +460,27 @@ def main(argv=None) -> int:
     """Admin CLI: provision or rotate per-member signing keys."""
     import argparse
 
+    from deploy import admin_db
+
     parser = argparse.ArgumentParser(description="ProofMesh receiver admin utilities")
-    parser.add_argument("--db", required=True, help="path to the admin sqlite database")
+    admin_db.options(parser, desk=False)
+    parser.add_argument("--db", type=Path, help="仅用于未绑定的旧版研究桌数据库")
     sub = parser.add_subparsers(dest="command", required=True)
     key = sub.add_parser("provision-key", help="mint or rotate one member signing key")
     key.add_argument("--uid", type=int, required=True)
     args = parser.parse_args(argv)
     from deploy import credit_points
 
-    conn = credit_points.open_verdicts(args.db)
-    secret = provision_signing_key(conn, args.uid)
+    if args.environment:
+        # Three-DB mode goes through the scoped lifecycle, never a raw path.
+        with admin_db.connection(args, parser, credit_points.open_verdicts, desk=False) as conn:
+            secret = provision_signing_key(conn, args.uid)
+    else:
+        conn = credit_points.open_verdicts(args.db)
+        try:
+            secret = provision_signing_key(conn, args.uid)
+        finally:
+            conn.close()
     print(secret)
     return 0
 

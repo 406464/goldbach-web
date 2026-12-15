@@ -575,21 +575,20 @@ class PostRoutesMixin:
             except (ValueError, UnicodeDecodeError):
                 return self.reply(400, b'{"error":"params incomplete"}')
             now = int(time.time())
-            status = receiver.batch_status(db, batch, now)
+            try:
+                status, awards = receiver.claim_batch(db, batch, raw, now, signer_uid)
+            except receiver.BatchConflict:
+                # Same (desk, submission_id) with a different body: the claimed
+                # decision is immutable, so this is a loud rejection (X3).
+                return self.reply(409, b'{"error":"batch_conflict"}')
             if status == "pending":
                 return self.reply(200, b'{"status":"pending"}')
             if status == "no_credit":
                 return self.reply(200, b'{"status":"no_credit","awards":[]}')
-            awards = receiver.plan_awards(batch)
-            signer_login = next(
-                (member["login"] for member in batch["members"] if member["uid"] == signer_uid),
-                f"uid:{signer_uid}",
-            )
-            applied = receiver.apply_awards(db, batch, awards, now, signer_uid, signer_login)
             payload = json.dumps(
                 {
                     "status": "posted",
-                    "awards": [{"uid": uid, "points": points} for uid, points in applied],
+                    "awards": [{"uid": uid, "points": points} for uid, points in awards],
                 }
             ).encode("utf-8")
             return self.reply(200, payload)

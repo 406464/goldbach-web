@@ -41,13 +41,18 @@ BATCH = {
     "submission_id": "S1",
     "run_id": 42,
     "version": 1,
-    "total": 100,
+    # `total` is the sender's weight denominator (2+1+1), never a payout: the
+    # receiver computes whole-point awards from the desk's own per-run amount.
+    "total": 4,
     "members": [
         {"uid": 101, "login": "alice", "weight": 2},
         {"uid": 102, "login": "bob", "weight": 1},
         {"uid": 103, "login": "carol", "weight": 1},
     ],
 }
+
+# The desk's authoritative award for run 42, in whole points.
+POOL_POINTS = 100
 
 
 def sign(raw: bytes, unix_time: int = NOW) -> str:
@@ -60,6 +65,19 @@ class ProofMeshReceiverTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.conn = credit_points.open_verdicts(Path(self.tmp.name) / "verdicts.sqlite3")
+        # batch_status consults the desk's acceptance evidence (X2), which needs
+        # the lease table present; open_verdicts only creates point_adjustments.
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS goldbach_leases (
+                run_id INTEGER, gap TEXT, target TEXT, kernel_verified_at INTEGER,
+                finished_at INTEGER, kind TEXT, verdict TEXT, reward_pool_id INTEGER,
+                github_uid INTEGER, points INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS goldbach_resolution_targets (gap TEXT);
+            """
+        )
+        self.conn.commit()
 
     def tearDown(self):
         self.conn.close()
@@ -106,23 +124,43 @@ class ProofMeshReceiverTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             receiver.parse_batch(zero_weight)
 
-    def test_plan_awards_is_deterministic_and_sums_to_total(self):
+    def test_plan_awards_is_deterministic_and_sums_to_pool(self):
+        batch = receiver.parse_batch(BATCH)
         self.assertEqual(
-            receiver.plan_awards(receiver.parse_batch(BATCH)), [(101, 50), (102, 25), (103, 25)]
+            receiver.plan_awards(batch, POOL_POINTS), [(101, 50), (102, 25), (103, 25)]
         )
         tie = receiver.parse_batch(
-            dict(BATCH, total=10, members=[{"uid": 101, "login": "a", "weight": 1},
+            dict(BATCH, total=3, members=[{"uid": 101, "login": "a", "weight": 1},
                                            {"uid": 102, "login": "b", "weight": 1},
                                            {"uid": 103, "login": "c", "weight": 1}])
         )
-        awards = receiver.plan_awards(tie)
+        awards = receiver.plan_awards(tie, 10)
         self.assertEqual(sum(points for _, points in awards), 10)
         self.assertEqual(awards, [(101, 4), (102, 3), (103, 3)])
-        self.assertEqual(receiver.plan_awards(receiver.parse_batch(dict(BATCH, total=0))), [])
+        self.assertEqual(receiver.plan_awards(receiver.parse_batch(dict(BATCH, total=4)), 0), [])
+
+    def test_parse_batch_rejects_total_that_is_not_the_weight_sum(self):
+        # X1 guard: a body whose declared total disagrees with its own weights
+        # is rejected rather than silently re-normalised.
+        with self.assertRaises(ValueError):
+            receiver.parse_batch(dict(BATCH, total=100))
+
+    def test_claim_batch_is_idempotent_and_detects_body_conflict(self):
+        receiver.ensure_signing_keys(self.conn)
+        raw = json.dumps(BATCH).encode("utf-8")
+        batch = receiver.parse_batch(BATCH)
+        status, awards = receiver.claim_batch(self.conn, batch, raw, NOW, 101)
+        self.assertEqual(status, "no_credit")  # no lease evidence yet
+        self.assertEqual(awards, [])
+        # A changed body under the same key is a loud conflict, not a silent
+        # return of the prior decision (X3).
+        changed = dict(BATCH, version=2)
+        with self.assertRaises(receiver.BatchConflict):
+            receiver.claim_batch(self.conn, receiver.parse_batch(changed), json.dumps(changed).encode(), NOW, 101)
 
     def test_apply_awards_is_idempotent_and_reports_status(self):
         batch = receiver.parse_batch(BATCH)
-        awards = receiver.plan_awards(batch)
+        awards = receiver.plan_awards(batch, POOL_POINTS)
         first = receiver.apply_awards(self.conn, batch, awards, NOW, 101, "alice")
         self.assertEqual(first, awards)
         replay = receiver.apply_awards(self.conn, batch, awards, NOW, 101, "alice")
@@ -155,6 +193,12 @@ class ProofMeshReceiverTests(unittest.TestCase):
 
     def test_batch_status_maps_existing_credit_reasons(self):
         batch = receiver.parse_batch(BATCH)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, target, kernel_verified_at, finished_at,"
+            " kind, verdict, reward_pool_id, github_uid, points) VALUES (42, 'L-g1', NULL, NULL, NULL,"
+            " 'proof', 'ACCEPTED', NULL, 101, 100)"
+        )
+        self.conn.commit()
         with patch.object(credit_points, "existing_credit_reason", return_value=None):
             self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "posted")
         with patch.object(
@@ -169,6 +213,25 @@ class ProofMeshReceiverTests(unittest.TestCase):
             return_value="account already holds posted shared-reward points for this pool",
         ):
             self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
+
+    def test_batch_status_fails_closed_without_lease_evidence(self):
+        # X2: a valid signature is not entitlement. Without an ACCEPTED, non-cut
+        # lease for the reported run the batch is refused whatever the body says.
+        batch = receiver.parse_batch(BATCH)
+        self.assertEqual(receiver.run_verdict(self.conn, batch), "no_lease_evidence")
+        self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points)"
+            " VALUES (42, 'L-g1', 'cut', 'ACCEPTED', 101, 100)"
+        )
+        self.conn.commit()
+        self.assertEqual(receiver.run_verdict(self.conn, batch), "cut_kind")
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points)"
+            " VALUES (43, 'L-g2', 'proof', 'REJECTED', 101, 100)"
+        )
+        self.conn.commit()
+        self.assertEqual(receiver.run_verdict(self.conn, dict(batch, run_id=43)), "not_accepted")
 
 
     def test_signing_key_provision_lookup_rotate(self):
@@ -227,10 +290,17 @@ class ProofMeshRouteTests(unittest.TestCase):
             CREATE TABLE IF NOT EXISTS goldbach_leases (
                 run_id INTEGER, gap TEXT, target TEXT, kernel_verified_at INTEGER,
                 finished_at INTEGER, kind TEXT, verdict TEXT, reward_pool_id INTEGER,
-                github_uid INTEGER
+                github_uid INTEGER, points INTEGER
             );
             CREATE TABLE IF NOT EXISTS goldbach_resolution_targets (gap TEXT);
             """
+        )
+        # X2 gate: the route only posts when the desk holds an ACCEPTED, non-cut
+        # lease for the reported run, and X1 takes the payout from that lease's
+        # own points (whole points), never from the sender's weight denominator.
+        conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points)"
+            " VALUES (42, 'L-g1', 'proof', 'ACCEPTED', 101, 100)"
         )
         conn.commit()
         conn.close()
