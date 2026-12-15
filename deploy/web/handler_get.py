@@ -640,6 +640,38 @@ class GetRoutesMixin:
         page = render_homepage(self.APP, slug, lang, self.headers)
         self.reply(200, page.encode(), "text/html", lang)
 
+    def proofmesh_credit_status_get(self):
+        """Read-back of posted ProofMesh distribution batches (polling revocation channel)."""
+        from contextlib import closing
+
+        from deploy import proofmesh_receiver as receiver
+
+        query = parse_qs(urlsplit(self.path).query)
+        desk = (query.get("desk") or [""])[0]
+        submission_id = (query.get("submission_id") or [""])[0]
+        if not desk or not submission_id:
+            return self.reply(400, b'{"error":"params incomplete"}')
+        try:
+            signer_uid = int(self.headers.get("X-PM-Uid", ""))
+        except ValueError:
+            return self.reply(401, b'{"error":"bad_signer"}')
+        unix_time = self.headers.get("X-PM-Time", "")
+        signature = self.headers.get("X-PM-Signature", "")
+        db_path = getattr(self.APP, "ADMIN_DB_PATH", None)
+        if db_path is None:
+            from deploy import server as server_mod
+
+            db_path = server_mod.DB
+        with closing(sqlite3.connect(str(db_path), timeout=30)) as db, db:
+            db.row_factory = sqlite3.Row
+            secret = receiver.lookup_signing_secret(db, signer_uid)
+            if secret is None or not receiver.verify_signature(
+                secret, "GET", "/api/internal/proofmesh/credit-status", unix_time, b"", signature
+            ):
+                return self.reply(401, b'{"error":"bad_signature"}')
+            status = receiver.credit_status(db, {"desk": desk, "submission_id": submission_id})
+            return self.reply(200, json.dumps(status).encode("utf-8"))
+
     def do_GET(self):
         app = self.APP
         url = urlsplit(self.path)
@@ -657,6 +689,8 @@ class GetRoutesMixin:
             return self._get_atlas(url)
         if url.path == "/internal/workbench/online":
             return self._get_workbench_online()
+        if url.path == "/api/internal/proofmesh/credit-status":
+            return self.proofmesh_credit_status_get()
         if url.path == "/api/metrics":
             snapshot = app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())
             gateway_stats = getattr(getattr(self, "server", None), "gateway_stats", None)
