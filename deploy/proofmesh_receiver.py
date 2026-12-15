@@ -142,6 +142,9 @@ def parse_batch(body) -> dict:
     """
     if not isinstance(body, dict):
         raise ValueError("body must be an object")
+    version = body.get("contract_version", 1)
+    if version != 1 or isinstance(version, bool):
+        raise ValueError("unsupported contract_version")
     for field in ("desk", "gap", "submission_id"):
         value = body.get(field)
         if not isinstance(value, str) or not value:
