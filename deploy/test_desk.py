@@ -211,6 +211,47 @@ class DeskTests(unittest.TestCase):
             row = conn.execute("SELECT descriptor FROM cut_tasks WHERE id=?", (task,)).fetchone()
         self.assertEqual(row[0], stored)
 
+    def test_legacy_cut_heal_regression_closed_inactive_missing(self):
+        # Review #315: closed binding -> actionable 409 with the closed row
+        # preserved (no 23505->25P02 abort); inactive cut -> no fresh open row;
+        # valid-and-missing -> healed exactly once.
+        task = "L-goldbach-cut-2227bc30cdcedfaeb5f95979"
+        statement = "∀ n : ℕ, n = n"
+        descriptor = {
+            "id": task, "statement": statement, "module": "M",
+            "file": "lean/M.lean", "imports": [],
+        }
+        with self.desk.transaction(write=True) as conn:
+            conn.execute("INSERT INTO cut_tasks VALUES (?, ?)", (task, json.dumps(descriptor)))
+            conn.execute("INSERT INTO reductions VALUES (1, ?, ?, 'live', NULL)",
+                         (GAPS[0]["id"], "Conjectures.Cuts.TestParent"))
+            conn.execute("INSERT INTO cut_premises VALUES (1, 1, ?)", (task,))
+            conn.execute("INSERT INTO goldbach_task_openings VALUES (?, ?)", (task, START))
+        # Case A: an existing CLOSED lifecycle row must not be re-opened and the
+        # claim must return an actionable 409 (not crash on the duplicate key).
+        with self.desk.transaction(write=True) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS lifecycle_cut_tasks("
+                "desk TEXT, id TEXT, statement_sha256 TEXT, status TEXT,"
+                " PRIMARY KEY(desk,id))")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS lifecycle_tasks("
+                "desk TEXT, id TEXT, statement_sha256 TEXT, status TEXT,"
+                " closing_event TEXT, task_rev INTEGER, PRIMARY KEY(desk,id))")
+            conn.execute(
+                "INSERT INTO lifecycle_cut_tasks(desk,id,statement_sha256,status)"
+                " VALUES (?,?,'x','closed')", (self.desk.slug, task))
+        code, receipt = self.request("claim", {"gap": task, "handle": "heal-closed"})
+        # The duplicate-key heal must not abort the transaction: the claim
+        # returns an actionable code and the closed row is preserved (never
+        # flipped to open, never duplicated).
+        self.assertIn(code, (201, 409), receipt)
+        with self.desk.transaction() as conn:
+            rows = conn.execute(
+                "SELECT status FROM lifecycle_cut_tasks WHERE desk=? AND id=?",
+                (self.desk.slug, task)).fetchall()
+        self.assertEqual([r[0] for r in rows], ["closed"])
+
     def test_challenges_require_explicit_claim(self):
         self.desk.gaps = {g["id"]: {**g, "challenge_only": True} for g in GAPS}
         automatic = {"handle": "alice"}

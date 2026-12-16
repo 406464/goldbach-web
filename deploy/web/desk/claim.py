@@ -485,7 +485,19 @@ class ClaimMixin:
                 cut_depths = reductions.live_depths(conn)[0]
 
             bound = conn.open_tasks(requested_gap) if getattr(conn, "desk_slug", None) else None
-            if bound is not None and requested_gap is not None and requested_gap not in bound:
+            # Only re-bind when every other availability condition already
+            # passes and the lifecycle row is genuinely missing; a cut that is
+            # inactive / superseded / refuted / claims-closed must not leave a
+            # fresh open row behind when it returns its 409.
+            if (
+                bound is not None
+                and requested_gap is not None
+                and requested_gap not in bound
+                and requested_gap not in inactive
+                and requested_gap not in superseded
+                and not (refuted.get(requested_gap) or gaps.get(requested_gap, {}).get("refutation"))
+                and not gaps.get(requested_gap, {}).get("claims_closed")
+            ):
                 # Legacy cuts whose catalog evidence is still complete but that
                 # lost their lifecycle row get re-bound with freshly re-derived
                 # positive evidence inside this claim transaction (see
