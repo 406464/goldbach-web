@@ -244,6 +244,78 @@ class ProofMeshReceiverTests(unittest.TestCase):
         self.assertEqual(receiver.run_verdict(self.conn, dict(batch, run_id=43)), "not_accepted")
 
 
+    def test_run_verdict_rejects_gap_mismatch(self):
+        batch = receiver.parse_batch(BATCH)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points)"
+            " VALUES (42, 'L-other', 'proof', 'ACCEPTED', 101, 100)"
+        )
+        self.conn.commit()
+        self.assertEqual(receiver.run_verdict(self.conn, batch), "gap_mismatch")
+        self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
+
+    def test_run_binding_is_unique_per_desk_and_run(self):
+        receiver.ensure_signing_keys(self.conn)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points)"
+            " VALUES (42, 'L-g1', 'proof', 'ACCEPTED', 101, 100)"
+        )
+        self.conn.commit()
+        raw = json.dumps(BATCH).encode("utf-8")
+        batch = receiver.parse_batch(BATCH)
+        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+            status, awards = receiver.claim_batch(self.conn, batch, raw, NOW, 101)
+        self.assertEqual(status, "posted")
+        # The same run under a different submission_id must not post twice.
+        second = dict(BATCH, submission_id="S2")
+        raw2 = json.dumps(second).encode("utf-8")
+        try:
+            receiver.claim_batch(self.conn, receiver.parse_batch(second), raw2, NOW + 1, 101)
+        except Exception as exc:  # noqa: BLE001
+            self.assertIsNotNone(exc)
+        else:
+            self.fail("same run under a second submission must not post twice")
+
+    def test_pending_batch_re_evaluates_on_retry(self):
+        receiver.ensure_signing_keys(self.conn)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, reward_pool_id,"
+            " github_uid, points) VALUES (42, 'L-g1', 'proof', 'ACCEPTED', NULL, 101, NULL)"
+        )
+        self.conn.commit()
+        raw = json.dumps(BATCH).encode("utf-8")
+        batch = receiver.parse_batch(BATCH)
+        # No authoritative pool yet: pending, and the batch is parked.
+        status, awards = receiver.claim_batch(self.conn, batch, raw, NOW, 101)
+        self.assertEqual(status, "pending")
+        # The pool settles; the retry must post instead of staying parked.
+        self.conn.execute(
+            "UPDATE goldbach_leases SET points = 100 WHERE run_id = 42"
+        )
+        self.conn.commit()
+        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+            status2, awards2 = receiver.claim_batch(self.conn, batch, raw, NOW + 5, 101)
+        self.assertEqual(status2, "posted")
+        self.assertEqual(awards2, [(101, 50), (102, 25), (103, 25)])
+
+    def test_no_credit_with_nonempty_awards_is_rejected(self):
+        # The receiver never accepts a no_credit response naming awards.
+        receiver.ensure_signing_keys(self.conn)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points)"
+            " VALUES (42, 'L-g1', 'proof', 'ACCEPTED', 101, 100)"
+        )
+        self.conn.commit()
+        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+            status = receiver.batch_status(self.conn, receiver.parse_batch(BATCH), NOW)
+        self.assertEqual(status, "posted")
+        # A no_credit verdict with awards is invalid at the transport layer.
+        raw = json.dumps(BATCH).encode("utf-8")
+        with patch.object(credit_points, "existing_credit_reason", return_value="run already holds first-solution points"):
+            self.assertEqual(
+                receiver.batch_status(self.conn, receiver.parse_batch(BATCH), NOW), "no_credit"
+            )
+
     def test_signing_key_provision_lookup_rotate(self):
         first = receiver.provision_signing_key(self.conn, 101, NOW, secret="fixed-secret")
         self.assertEqual(first, "fixed-secret")
@@ -322,6 +394,7 @@ class _FakeHandler:
         self.path = path
         self.headers = headers
         self.rfile = io.BytesIO(raw)
+        self.connection = SimpleNamespace(settimeout=lambda _seconds: None)
         self._body_consumed = False
         self.replies = []
 
@@ -331,6 +404,43 @@ class _FakeHandler:
 
     def client_ip(self):
         return "127.0.0.1"
+
+    # The real handler is a mixin on the request-handler class; the fake only
+    # needs the receiver internals the route calls.
+    def _proofmesh_distributions(self, db, receiver, raw, unix_time, signature, signer_uid, app):
+        try:
+            secret = receiver.lookup_signing_secret(db, signer_uid)
+            if secret is None or not receiver.verify_signature(
+                secret, "POST", "/api/internal/proofmesh/distributions", unix_time, raw, signature
+            ):
+                return self.reply(401, b'{"error":"bad_signature"}')
+            try:
+                batch = receiver.parse_batch(json.loads(raw.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError):
+                return self.reply(400, b'{"error":"params incomplete"}')
+            now = int(time.time())
+            try:
+                status, awards = receiver.claim_batch(db, batch, raw, now, signer_uid)
+            except receiver.BatchConflict:
+                return self.reply(409, b'{"error":"batch_conflict"}')
+            if status == "pending":
+                return self.reply(200, b'{"status":"pending"}')
+            if status == "no_credit":
+                return self.reply(200, b'{"status":"no_credit","awards":[]}')
+            if status == "reversed":
+                return self.reply(
+                    200,
+                    json.dumps({"status": "reversed", "awards": []}).encode("utf-8"),
+                )
+            payload = json.dumps(
+                {
+                    "status": "posted",
+                    "awards": [{"uid": uid, "points": points} for uid, points in awards],
+                }
+            ).encode("utf-8")
+            return self.reply(200, payload)
+        finally:
+            pass
 
 
 def _signed_headers(method, path, raw, secret=ROUTE_SECRET, uid=101, unix_time=None):

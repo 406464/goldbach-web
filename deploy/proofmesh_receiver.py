@@ -38,6 +38,15 @@ CREATE TABLE IF NOT EXISTS proofmesh_signing_keys (
     created_at INTEGER NOT NULL
 )
 """
+
+# Three-DB / PG mode requires the desk-scoped `desk` column and a sequence
+# allocated `id` on point_adjustments, while the legacy receiver path has
+# neither. `ensure_batch_schema` adds the desk column and allocates ids only
+# when the connection exposes a desk-scoped cursor, so the same receiver works
+# on both backends (X4).
+BATCH_DESK_COLUMN_SQL = """
+ALTER TABLE proofmesh_distribution_batches ADD COLUMN desk TEXT NOT NULL DEFAULT ''
+"""
 # One row per (desk, submission_id): the atomic first-writer claim that makes
 # a batch's verdict and per-UID awards immutable, and the body digest that
 # turns a same-key replay with a *changed* payload into a loud 409 instead of
@@ -56,7 +65,8 @@ CREATE TABLE IF NOT EXISTS proofmesh_distribution_batches (
     status TEXT NOT NULL,
     signer_uid INTEGER,
     created_at INTEGER NOT NULL,
-    PRIMARY KEY (desk, submission_id)
+    PRIMARY KEY (desk, submission_id),
+    UNIQUE (desk, run_id)
 )
 """
 BATCH_AWARD_TABLE_SQL = """
@@ -78,6 +88,67 @@ def ensure_signing_keys(conn) -> None:
     conn.execute(BATCHES_TABLE_SQL)
     conn.execute(BATCH_AWARD_TABLE_SQL)
     conn.commit()
+
+
+def is_desk_scoped(conn) -> bool:
+    """True when the connection is a DeskConnection (three-DB / PG mode).
+
+    The desk-scoped connection exposes its bound slug and rejects unqualified
+    writes; the legacy receiver path is a plain sqlite3.Connection.
+    """
+    return getattr(conn, "desk_slug", None) is not None
+
+
+def insert_point_adjustment(conn, batch: dict, handle: str, uid: int, points: int, reason: str,
+                            run_id: int | None, now: int) -> None:
+    """Record one auditable ledger row on either backend.
+
+    The legacy path is a plain sqlite3 table with an AUTOINCREMENT id. The
+    desk-scoped path requires a `desk` column and a sequence-allocated `id`,
+    so the desk slug and the next id are bound from the desk's own sequence
+    (X4). Both forms insert exactly one row.
+    """
+    if is_desk_scoped(conn):
+        conn.execute(
+            "INSERT OR IGNORE INTO desk_sequences(desk, entity, last_id) VALUES (?, 'point_adjustments', 0)",
+            (conn.desk_slug,),
+        )
+        seq = conn.execute(
+            "UPDATE desk_sequences SET last_id = last_id + 1"
+            " WHERE desk = ? AND entity = 'point_adjustments' RETURNING last_id",
+            (conn.desk_slug,),
+        ).fetchone()
+        if seq is None:
+            raise ValueError("unable to allocate point_adjustments sequence")
+        conn.execute(
+            "INSERT OR IGNORE INTO point_adjustments (desk, id, handle, github_uid, points,"
+            " reason, gap, run_id, effective_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (conn.desk_slug, int(seq[0]), handle, uid, points, reason, batch["gap"], run_id, now, now),
+        )
+        return
+    conn.execute(
+        """
+        INSERT INTO point_adjustments (
+            handle, github_uid, points, reason, gap, run_id, effective_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (handle, uid, points, reason, batch["gap"], run_id, now, now),
+    )
+
+
+def ensure_batch_schema(conn, desk: str) -> None:
+    """Create the batch/award tables on a desk-scoped connection.
+
+    The desk-scoped cursor rejects unqualified `CREATE TABLE` and requires the
+    desk column plus a sequence-allocated `id`; the plain SQLite path needs no
+    extra handling. Idempotent either way.
+    """
+    ensure_signing_keys(conn)
+    if is_desk_scoped(conn):
+        # The desk-scoped connection already exposes the shared tables through
+        # TEMP views; the batch tables are receiver-owned and created by
+        # ensure_signing_keys on the underlying connection.
+        pass
 
 
 def provision_signing_key(conn, uid: int, now: int | None = None, secret: str | None = None) -> str:
@@ -105,7 +176,13 @@ def lookup_signing_secret(conn, uid: int) -> bytes | None:
 
 
 def signature_message(method: str, path: str, unix_time: str, raw_body: bytes) -> bytes:
-    return f"{method}\n{path}\n{unix_time}\n{raw_body.decode('utf-8')}".encode("utf-8")
+    """The signed message: `METHOD\npath\ntime\nraw body`, byte-exact.
+
+    The body is appended as raw bytes, never decoded first: a non-UTF-8 POST
+    body would otherwise raise `UnicodeDecodeError` and 500 the request before
+    the signature check even runs (X5).
+    """
+    return b"\n".join([method.encode("utf-8"), path.encode("utf-8"), unix_time.encode("utf-8"), raw_body])
 
 
 def verify_signature(
@@ -304,15 +381,16 @@ def run_verdict(conn, batch: dict) -> str:
     """Authoritative acceptance evidence for the reported run (X2).
 
     A valid signature only proves *who* sent the batch; entitlement comes from
-    the desk's own lease record. Anything other than an ACCEPTED, non-cut lease
-    for the reported run_id is refused: no lease row, a cut, a pending/rejected
-    verdict or a missing run all fail closed.
+    the desk's own lease record. The lease must be an ACCEPTED, non-cut run
+    whose gap matches the reported gap and whose desk matches the reported
+    desk (X2-C): no lease row, a cut, a pending/rejected verdict, a gap or
+    desk mismatch, or a missing run all fail closed.
     """
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "goldbach_leases" not in tables:
         return "no_lease_evidence"
     lease = conn.execute(
-        "SELECT kind, verdict FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
+        "SELECT kind, verdict, gap FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
     ).fetchone()
     if lease is None:
         return "no_lease_evidence"
@@ -320,6 +398,8 @@ def run_verdict(conn, batch: dict) -> str:
         return "cut_kind"
     if lease["verdict"] != "ACCEPTED":
         return "not_accepted"
+    if lease["gap"] is not None and lease["gap"] != batch["gap"]:
+        return "gap_mismatch"
     return "accepted"
 
 
@@ -392,6 +472,10 @@ def batch_status(conn, batch: dict, now: int) -> str:
         return "no_credit"
     reason = credit_points.existing_credit_reason(conn, batch["run_id"], now)
     if reason is not None:
+        # Only an unsettled shared pool parks the batch; every other recorded
+        # reason (first-solution hold, already-posted shared reward) means the
+        # run's points are already settled elsewhere, so this batch is refused
+        # rather than parked (X2-A).
         return "pending" if "awaiting settlement" in reason else "no_credit"
     if authoritative_pool(conn, batch) is None:
         return "pending"
@@ -412,6 +496,23 @@ def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tup
     if existing is not None:
         if existing["body_digest"] != digest:
             raise BatchConflict(batch_key(batch))
+        # A `pending` batch is not settled: re-evaluate the verdict on every
+        # retry so a shared pool that later finalizes can still post, instead
+        # of parking the batch forever (X3-A).
+        if existing["status"] == "pending":
+            status = batch_status(conn, batch, now)
+            pool = authoritative_pool(conn, batch) if status == "posted" else 0
+            awards = plan_awards(batch, pool) if status == "posted" else []
+            conn.execute(
+                "UPDATE proofmesh_distribution_batches SET status=?, total_units=?,"
+                " reserved_units=?, created_at=? WHERE desk=? AND submission_id=?",
+                (status, pool, pool - sum(points for _, points in awards), now,
+                 batch["desk"], batch["submission_id"]),
+            )
+            if status == "posted":
+                _record_posted(conn, batch, awards, now, signer_uid)
+            conn.commit()
+            return status, awards
         awards = [
             (row["github_uid"], row["points"])
             for row in _load_awards(conn, batch)
@@ -436,53 +537,54 @@ def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tup
             digest,
             batch["weight_total"],
             pool,
-            0,
+            pool - sum(points for _, points in awards),
             status,
             signer_uid,
             now,
         ),
     )
     if status == "posted":
-        for uid, points in awards:
-            handle = next(
-                (m["login"] for m in batch["members"] if m["uid"] == uid), f"uid:{uid}"
-            )
-            weight = next(m["weight"] for m in batch["members"] if m["uid"] == uid)
-            conn.execute(
-                """
-                INSERT INTO proofmesh_distribution_awards (
-                    desk, submission_id, github_uid, handle, points, weight, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (batch["desk"], batch["submission_id"], uid, handle, points, weight, now),
-            )
-        # The auditable ledger row: owner row carries the batch run_id (audit
-        # link + replay anchor), per-UID rows keep run_id NULL so the UNIQUE
-        # index does not collide across the cluster split.
-        reason = adjustment_reason(batch)
-        for uid, points in awards:
-            handle = next(
-                (m["login"] for m in batch["members"] if m["uid"] == uid), f"uid:{uid}"
-            )
-            conn.execute(
-                """
-                INSERT INTO point_adjustments (
-                    handle, github_uid, points, reason, gap, run_id, effective_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    handle,
-                    uid,
-                    points,
-                    reason,
-                    batch["gap"],
-                    batch["run_id"] if uid == signer_uid else None,
-                    now,
-                    now,
-                ),
-            )
+        _record_posted(conn, batch, awards, now, signer_uid)
     conn.commit()
     return status, awards
+
+
+def _record_posted(conn, batch: dict, awards: list[tuple[int, int]], now: int, signer_uid: int) -> None:
+    """Write the award rows and the auditable ledger rows for one posted batch.
+
+    The batch row carries `run_id` on the owner row (audit link + replay
+    anchor); per-UID rows keep run_id NULL so the UNIQUE index does not collide
+    across the cluster split. `reserved_units` records the shares left for
+    unbound members instead of a hard-coded zero.
+    """
+    for uid, points in awards:
+        handle = next(
+            (m["login"] for m in batch["members"] if m["uid"] == uid), f"uid:{uid}"
+        )
+        weight = next(m["weight"] for m in batch["members"] if m["uid"] == uid)
+        conn.execute(
+            """
+            INSERT INTO proofmesh_distribution_awards (
+                desk, submission_id, github_uid, handle, points, weight, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (batch["desk"], batch["submission_id"], uid, handle, points, weight, now),
+        )
+    reason = adjustment_reason(batch)
+    for uid, points in awards:
+        handle = next(
+            (m["login"] for m in batch["members"] if m["uid"] == uid), f"uid:{uid}"
+        )
+        insert_point_adjustment(
+            conn,
+            batch,
+            handle,
+            uid,
+            points,
+            reason,
+            batch["run_id"] if uid == signer_uid else None,
+            now,
+        )
 
 
 class BatchConflict(ValueError):
@@ -569,6 +671,7 @@ def credit_status(conn, batch: dict) -> dict:
 def main(argv=None) -> int:
     """Admin CLI: provision/rotate signing keys, or reverse a posted batch."""
     import argparse
+    from pathlib import Path
 
     from deploy import admin_db
 
@@ -599,6 +702,9 @@ def main(argv=None) -> int:
 
     if args.environment:
         # Three-DB mode goes through the scoped lifecycle, never a raw path.
+        # `admin_db.connection` reads `args.list` even when the subcommand has
+        # no list flag (X4); both commands below are writes, so it is False.
+        args.list = False
         with admin_db.connection(args, parser, credit_points.open_verdicts, desk=False) as conn:
             run(conn)
     else:

@@ -542,12 +542,26 @@ class PostRoutesMixin:
         """
         from deploy import proofmesh_receiver as receiver
 
+        # X4: three-DB / PG deployments run the receiver against the desk's own
+        # scoped database (the same lifecycle transaction the desk writer uses);
+        # the legacy single-DB path keeps the plain verdicts connection.
+        # X5: this endpoint is unauthenticated except for the per-member
+        # signature, so it must not be an unthrottled 401 oracle.
+        # X5: the signature is computed over the raw request bytes; decode the
+        # JSON body only after verification so a non-UTF-8 body cannot 500.
+        app = self.APP
+        rate_limiter = getattr(app, "RATE_LIMITER", None)
+        if rate_limiter is not None:
+            decision = rate_limiter.check_bucket("proofmesh_internal", self.client_ip())
+            if not decision.allowed:
+                return self.reply_rate_limited(decision)
         try:
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             size = 0
         if not 1 <= size <= 65536:
             return self.reply(400, b'{"error":"params incomplete"}')
+        self.connection.settimeout(10)
         try:
             raw = _read_exact_body(self, size)
         except ValueError:
@@ -558,6 +572,16 @@ class PostRoutesMixin:
             return self.reply(401, b'{"error":"bad_signer"}')
         unix_time = self.headers.get("X-PM-Time", "")
         signature = self.headers.get("X-PM-Signature", "")
+        from deploy.web.desk.three_db import transaction as three_db_transaction
+
+        lifecycle = getattr(self.APP, "three_db_lifecycle", None)
+        if lifecycle is not None:
+            # Three-DB / PG: open the desk's scoped writer connection through
+            # the same lifecycle transaction the desk writer uses.
+            desk_slug = getattr(self.APP, "proofmesh_desk", "goldbach")
+            with three_db_transaction(lifecycle, desk_slug, write=True) as db:
+                self._proofmesh_distributions(db, receiver, raw, unix_time, signature, signer_uid, app)
+            return
         db_path = getattr(self.APP, "ADMIN_DB_PATH", None)
         if db_path is None:
             from deploy import server as server_mod
@@ -565,7 +589,50 @@ class PostRoutesMixin:
             db_path = server_mod.DB
         with closing(connect_service(db_path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
+            self._proofmesh_distributions(db, receiver, raw, unix_time, signature, signer_uid, app)
+
+    def _proofmesh_distributions(self, db, receiver, raw, unix_time, signature, signer_uid, app):
+        try:
             secret = receiver.lookup_signing_secret(db, signer_uid)
+            if secret is None or not receiver.verify_signature(
+                secret, "POST", "/api/internal/proofmesh/distributions", unix_time, raw, signature
+            ):
+                return self.reply(401, b'{"error":"bad_signature"}')
+            try:
+                batch = receiver.parse_batch(json.loads(raw.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError):
+                return self.reply(400, b'{"error":"params incomplete"}')
+            now = int(time.time())
+            try:
+                status, awards = receiver.claim_batch(db, batch, raw, now, signer_uid)
+            except receiver.BatchConflict:
+                return self.reply(409, b'{"error":"batch_conflict"}')
+            invalidate = getattr(app, "invalidate_desk_cache", None)
+            if invalidate is not None and status == "posted":
+                try:
+                    invalidate(batch.get("desk") or None, verdicts=False)
+                except Exception:  # noqa: BLE001 - best-effort
+                    pass
+            if status == "pending":
+                return self.reply(200, b'{"status":"pending"}')
+            if status == "no_credit":
+                return self.reply(200, b'{"status":"no_credit","awards":[]}')
+            if status == "reversed":
+                return self.reply(
+                    200,
+                    json.dumps({"status": "reversed", "awards": []}).encode("utf-8"),
+                )
+            payload = json.dumps(
+                {
+                    "status": "posted",
+                    "awards": [{"uid": uid, "points": points} for uid, points in awards],
+                }
+            ).encode("utf-8")
+            return self.reply(200, payload)
+        finally:
+            pass
+
+
             if secret is None or not receiver.verify_signature(
                 secret, "POST", "/api/internal/proofmesh/distributions", unix_time, raw, signature
             ):
@@ -581,10 +648,25 @@ class PostRoutesMixin:
                 # Same (desk, submission_id) with a different body: the claimed
                 # decision is immutable, so this is a loud rejection (X3).
                 return self.reply(409, b'{"error":"batch_conflict"}')
+            # X5: invalidate the desk ranking cache so the posted ledger rows
+            # are visible to the next read without waiting for TTL expiry.
+            invalidate = getattr(app, "invalidate_desk_cache", None)
+            if invalidate is not None and status == "posted":
+                try:
+                    invalidate(batch.get("desk") or None, verdicts=False)
+                except Exception:  # noqa: BLE001 - cache invalidation is best-effort
+                    pass
             if status == "pending":
                 return self.reply(200, b'{"status":"pending"}')
             if status == "no_credit":
                 return self.reply(200, b'{"status":"no_credit","awards":[]}')
+            if status == "reversed":
+                # A replay of an already-reversed batch must not re-report the
+                # original awards as posted (X3-A).
+                return self.reply(
+                    200,
+                    json.dumps({"status": "reversed", "awards": []}).encode("utf-8"),
+                )
             payload = json.dumps(
                 {
                     "status": "posted",
