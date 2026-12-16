@@ -609,7 +609,7 @@ class ProofMeshRouteTests(unittest.TestCase):
         # own points (whole points), never from the sender's weight denominator.
         conn.execute(
             "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points, finished_at)"
-            " VALUES (42, 'L-g1', 'prove', 'ACCEPTED', 101, 100, ?)" , (1_765_756_800 - 100,)
+            " VALUES (42, 'L-g1', 'prove', 'ACCEPTED', 101, 100, 1_000_000)"
         )
         conn.commit()
         conn.close()
