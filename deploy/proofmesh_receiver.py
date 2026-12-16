@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import sqlite3
 import time
 
 SIGNATURE_WINDOW_SECONDS = 300
@@ -36,9 +37,9 @@ OFFSET_REASON_SUFFIX = ":offset"
 AWARD_UNITS = "points"
 SIGNING_KEYS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS proofmesh_signing_keys (
-    github_uid INTEGER PRIMARY KEY,
+    github_uid BIGINT PRIMARY KEY,
     signing_secret TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at BIGINT NOT NULL
 )
 """
 
@@ -58,16 +59,16 @@ BATCHES_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS proofmesh_distribution_batches (
     desk TEXT NOT NULL,
     submission_id TEXT NOT NULL,
-    run_id INTEGER NOT NULL,
+    run_id BIGINT NOT NULL,
     version INTEGER NOT NULL,
     gap TEXT NOT NULL,
     body_digest TEXT NOT NULL,
-    weight_total INTEGER NOT NULL,
-    total_units INTEGER NOT NULL,
-    reserved_units INTEGER NOT NULL,
+    weight_total BIGINT NOT NULL,
+    total_units BIGINT NOT NULL,
+    reserved_units BIGINT NOT NULL,
     status TEXT NOT NULL,
-    signer_uid INTEGER,
-    created_at INTEGER NOT NULL,
+    signer_uid BIGINT,
+    created_at BIGINT NOT NULL,
     PRIMARY KEY (desk, submission_id),
     UNIQUE (desk, run_id)
 )
@@ -76,11 +77,11 @@ BATCH_AWARD_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS proofmesh_distribution_awards (
     desk TEXT NOT NULL,
     submission_id TEXT NOT NULL,
-    github_uid INTEGER NOT NULL,
+    github_uid BIGINT NOT NULL,
     handle TEXT NOT NULL,
-    points INTEGER NOT NULL,
-    weight INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
+    points BIGINT NOT NULL,
+    weight BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
     PRIMARY KEY (desk, submission_id, github_uid)
 )
 """
@@ -507,6 +508,51 @@ def collective_uid(conn, batch: dict) -> int | None:
     return None
 
 
+def _commit(conn) -> None:
+    """Commit when the connection exposes commit(); scoped/PG cursors may not."""
+    commit = getattr(conn, "commit", None)
+    if commit is not None:
+        commit()
+
+
+def owner_binding(conn, batch: dict, signer_uid: int) -> bool:
+    """The signer must be the lease owner or a reported member, and the desk must match.
+
+    Closes the score-mint hole: a valid key alone must not claim somebody
+    else's run, and a run belongs to exactly one desk.
+    """
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "goldbach_leases" not in tables:
+        return False
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(goldbach_leases)")}
+    row = conn.execute(
+        "SELECT github_uid" + (", desk" if "desk" in cols else "")
+        + " FROM goldbach_leases WHERE run_id = ?",
+        (batch["run_id"],),
+    ).fetchone()
+    if row is None:
+        return False
+    owner = int(row[0]) if row[0] is not None else None
+    member_uids = {m["uid"] for m in batch["members"]}
+    if owner is not None and owner != signer_uid and signer_uid not in member_uids:
+        return False
+    if "desk" in cols and row[1] is not None and row[1] != batch["desk"]:
+        return False
+    return True
+
+
+def cross_desk_run_taken(conn, batch: dict) -> bool:
+    """True when the same run_id was already claimed under a different desk."""
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "proofmesh_distribution_batches" not in tables:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM proofmesh_distribution_batches WHERE run_id = ? AND desk <> ? LIMIT 1",
+        (batch["run_id"], batch["desk"]),
+    ).fetchone()
+    return row is not None
+
+
 def batch_status(conn, batch: dict, now: int) -> str:
     """Decide posted / pending / no_credit from the desk's own credit state.
 
@@ -564,7 +610,7 @@ def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tup
             )
             if status == "posted":
                 _record_posted(conn, batch, awards, now, signer_uid)
-            conn.commit()
+            _commit(conn)
             return status, awards
         awards = [
             (row["github_uid"], row["points"])
@@ -572,33 +618,41 @@ def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tup
         ]
         return existing["status"], awards
     status = batch_status(conn, batch, now)
+    if cross_desk_run_taken(conn, batch) or not owner_binding(conn, batch, signer_uid):
+        # A run belongs to one desk and to its owner/members; a key alone must
+        # not mint. The batch is still recorded for replay/conflict detection.
+        status = "no_credit"
     pool = authoritative_pool(conn, batch) if status == "posted" else 0
     awards = plan_awards(batch, pool) if status == "posted" else []
-    conn.execute(
-        """
-        INSERT INTO proofmesh_distribution_batches (
-            desk, submission_id, run_id, version, gap, body_digest, weight_total,
-            total_units, reserved_units, status, signer_uid, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            batch["desk"],
-            batch["submission_id"],
-            batch["run_id"],
-            batch["version"],
-            batch["gap"],
-            digest,
-            batch["weight_total"],
-            pool,
-            pool - sum(points for _, points in awards),
-            status,
-            signer_uid,
-            now,
-        ),
-    )
+    try:
+        conn.execute(
+            """
+            INSERT INTO proofmesh_distribution_batches (
+                desk, submission_id, run_id, version, gap, body_digest, weight_total,
+                total_units, reserved_units, status, signer_uid, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                batch["desk"],
+                batch["submission_id"],
+                batch["run_id"],
+                batch["version"],
+                batch["gap"],
+                digest,
+                batch["weight_total"],
+                pool,
+                pool - sum(points for _, points in awards),
+                status,
+                signer_uid,
+                now,
+            ),
+        )
+    except sqlite3.IntegrityError as exc:  # concurrent same-key delivery
+        _commit(conn)
+        raise BatchConflict(batch_key(batch)) from exc
     if status == "posted":
         _record_posted(conn, batch, awards, now, signer_uid)
-    conn.commit()
+    _commit(conn)
     return status, awards
 
 

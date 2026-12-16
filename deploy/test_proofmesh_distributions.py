@@ -295,6 +295,41 @@ class ProofMeshReceiverTests(unittest.TestCase):
         self.assertEqual(receiver.run_verdict(self.conn, batch), "gap_mismatch")
         self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
 
+    def test_owner_binding_refuses_non_owner_signer(self):
+        # A valid key is not entitlement: a signer who is neither the lease
+        # owner nor a reported member must not mint.
+        receiver.ensure_signing_keys(self.conn)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points, finished_at)"
+            " VALUES (42, 'L-g1', 'prove', 'ACCEPTED', 101, 100, ?)", (NOW - 100,)
+        )
+        self.conn.commit()
+        batch = receiver.parse_batch(BATCH)
+        raw = json.dumps(BATCH).encode("utf-8")
+        # signer 999 is not the owner (101) and not a member.
+        status, awards = receiver.claim_batch(self.conn, batch, raw, NOW, 999)
+        self.assertEqual(status, "no_credit")
+        self.assertEqual(awards, [])
+
+    def test_cross_desk_run_cannot_reclaim(self):
+        receiver.ensure_signing_keys(self.conn)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points, finished_at)"
+            " VALUES (42, 'L-g1', 'prove', 'ACCEPTED', 101, 100, ?)", (NOW - 100,)
+        )
+        self.conn.commit()
+        batch = receiver.parse_batch(BATCH)
+        raw = json.dumps(BATCH).encode("utf-8")
+        first, _ = receiver.claim_batch(self.conn, batch, raw, NOW, 101)
+        self.assertEqual(first, "posted")
+        # The same run under a different desk must not mint a second copy.
+        other = receiver.parse_batch(dict(BATCH, desk="D2"))
+        status, awards = receiver.claim_batch(
+            self.conn, other, json.dumps(dict(BATCH, desk="D2")).encode(), NOW + 1, 101
+        )
+        self.assertEqual(status, "no_credit")
+        self.assertEqual(awards, [])
+
     def test_run_binding_is_unique_per_desk_and_run(self):
         receiver.ensure_signing_keys(self.conn)
         self.conn.execute(
