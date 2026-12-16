@@ -87,11 +87,26 @@ CREATE TABLE IF NOT EXISTS proofmesh_distribution_awards (
 """
 
 
+def _table_missing_error(exc) -> bool:
+    msg = str(exc).lower()
+    return "no such table" in msg or "does not exist" in msg or "undefinedtable" in msg
+
+
 def ensure_signing_keys(conn) -> None:
-    conn.execute(SIGNING_KEYS_TABLE_SQL)
-    conn.execute(BATCHES_TABLE_SQL)
-    conn.execute(BATCH_AWARD_TABLE_SQL)
-    conn.commit()
+    """Create the receiver tables when the role is allowed to.
+
+    The production PG web role may lack CREATE TABLE (the tables are then
+    pre-created by the migration), so a permission error here is not fatal.
+    """
+    for ddl in (SIGNING_KEYS_TABLE_SQL, BATCHES_TABLE_SQL, BATCH_AWARD_TABLE_SQL):
+        try:
+            conn.execute(ddl)
+        except Exception as exc:  # noqa: BLE001
+            if not _table_missing_error(exc):
+                # Only tolerate "cannot create" style errors; re-raise others.
+                if "permission" not in str(exc).lower() and "create" not in str(exc).lower():
+                    raise
+    _commit(conn)
 
 
 def is_desk_scoped(conn) -> bool:
@@ -173,9 +188,14 @@ def provision_signing_key(conn, uid: int, now: int | None = None, secret: str | 
 
 
 def lookup_signing_secret(conn, uid: int) -> bytes | None:
-    row = conn.execute(
-        "SELECT signing_secret FROM proofmesh_signing_keys WHERE github_uid = ?", (uid,)
-    ).fetchone()
+    try:
+        row = conn.execute(
+            "SELECT signing_secret FROM proofmesh_signing_keys WHERE github_uid = ?", (uid,)
+        ).fetchone()
+    except Exception as exc:  # noqa: BLE001
+        if _table_missing_error(exc):
+            return None
+        raise
     return row[0].encode("utf-8") if row is not None else None
 
 
