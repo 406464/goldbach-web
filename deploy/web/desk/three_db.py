@@ -20,6 +20,12 @@ goldbach_resolution_targets workbench_sessions consumed_recover_challenges
 reductions cut_tasks cut_premises assembled_proofs point_adjustments
 additional_proofs reward_pools reward_shares goldbach_baseline_replays
 dynamic_routes dynamic_tasks dynamic_task_audit
+proofmesh_distribution_batches proofmesh_distribution_awards proofmesh_signing_keys
+""".split())
+# ProofMesh receiver tables carry their own `desk`/composite keys and are written
+# verbatim by the receiver, so they bypass the desk/sequence insert rewrite.
+_PASSTHROUGH = frozenset("""
+proofmesh_distribution_batches proofmesh_distribution_awards proofmesh_signing_keys
 """.split())
 _VIEWS = {'posted_reward_shares', 'public_reward_pools'}
 _SEQUENCE = dict(goldbach_leases='lease_seq', reward_pools='id', point_adjustments='id',
@@ -325,6 +331,9 @@ class DeskConnection:
         ignore, table, names = match.groups()
         table = table.lower()
         source = _physical(table)
+        if table in _PASSTHROUGH:
+            qualified = re.sub(r'\b' + re.escape(table) + r'\b', 'main.' + table, sql, count=1)
+            return cursor.execute(qualified, args)
         key = _SEQUENCE.get(table)
         fields = [c.strip().lower() for c in names.split(',')] if names else self._fields[table]
         if not set(fields) <= set(self._fields[table]) or key in fields or len(set(fields)) != len(fields):

@@ -388,6 +388,39 @@ def init_desk_db(desk, openings):
             created_at INTEGER NOT NULL
         )""")
         conn.execute("CREATE INDEX IF NOT EXISTS point_adjustments_handle ON point_adjustments(handle)")
+        # #345 ProofMesh receiver tables (created by the privileged schema role;
+        # the runtime web role has no CREATE). Registered in three_db._TABLES so
+        # the DeskConnection accepts them.
+        conn.execute("""CREATE TABLE IF NOT EXISTS proofmesh_signing_keys (
+            github_uid BIGINT PRIMARY KEY,
+            signing_secret TEXT NOT NULL,
+            created_at BIGINT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS proofmesh_distribution_batches (
+            desk TEXT NOT NULL,
+            submission_id TEXT NOT NULL,
+            run_id BIGINT NOT NULL,
+            version INTEGER NOT NULL,
+            gap TEXT NOT NULL,
+            body_digest TEXT NOT NULL,
+            weight_total BIGINT NOT NULL,
+            total_units BIGINT NOT NULL,
+            reserved_units BIGINT NOT NULL,
+            status TEXT NOT NULL,
+            signer_uid BIGINT,
+            created_at BIGINT NOT NULL,
+            PRIMARY KEY (desk, submission_id)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS proofmesh_distribution_awards (
+            desk TEXT NOT NULL,
+            submission_id TEXT NOT NULL,
+            github_uid BIGINT NOT NULL,
+            handle TEXT NOT NULL,
+            points BIGINT NOT NULL,
+            weight BIGINT NOT NULL,
+            created_at BIGINT NOT NULL,
+            PRIMARY KEY (desk, submission_id, github_uid)
+        )""")
         # Legacy per-desk databases have no separate migration runner.
         from .wallet import POINTS_DDL
         for statement in POINTS_DDL:

@@ -142,6 +142,16 @@ def insert_point_adjustment(conn, batch: dict, handle: str, uid: int, points: in
     so the desk slug and the next id are bound from the desk's own sequence
     (X4). Both forms insert exactly one row.
     """
+    if is_desk_scoped(conn) and hasattr(conn, "_fields"):
+        # DeskConnection rewrites the insert to prepend `desk` and allocate the
+        # sequence id, so issue the business-fields insert verbatim.
+        conn.execute(
+            "INSERT OR IGNORE INTO point_adjustments (handle, github_uid, points,"
+            " reason, gap, run_id, effective_at, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (handle, uid, points, reason, batch["gap"], run_id, now, now),
+        )
+        return
     if is_desk_scoped(conn):
         conn.execute(
             "INSERT OR IGNORE INTO desk_sequences(desk, entity, last_id) VALUES (?, 'point_adjustments', 0)",
