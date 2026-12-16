@@ -587,6 +587,8 @@ class PostRoutesMixin:
             body_desk = json.loads(raw.decode("utf-8")).get("desk")
         except (ValueError, UnicodeDecodeError, AttributeError):
             body_desk = None
+        if body_desk is not None and not isinstance(body_desk, str):
+            return self.reply(400, b'{"error":"params incomplete"}')
         lifecycle = getattr(self.APP, "three_db_lifecycle", None)
         if lifecycle is not None:
             # Three-DB / PG: open the desk's scoped writer connection through

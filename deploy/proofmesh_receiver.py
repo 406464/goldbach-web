@@ -118,8 +118,16 @@ def ensure_signing_keys(conn) -> None:
             conn.execute(ddl)
         except Exception as exc:  # noqa: BLE001
             if not _table_missing_error(exc):
-                # Only tolerate "cannot create" style errors; re-raise others.
-                if "permission" not in str(exc).lower() and "create" not in str(exc).lower():
+                # Tolerate "cannot create" style errors and the DeskConnection's
+                # DDL rejection (tables are pre-created by the migration in
+                # three-DB mode); re-raise anything else.
+                low = str(exc).lower()
+                if not (
+                    "permission" in low
+                    or "create" in low
+                    or "only single-row" in low
+                    or "unsupported desk" in low
+                ):
                     raise
     _commit(conn)
 

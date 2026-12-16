@@ -617,6 +617,80 @@ class ProofMeshRouteTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_post_route_replies_exactly_once(self):
+        # Regression: the duplicated `finally:` block used to reply twice.
+        raw = json.dumps(BATCH).encode("utf-8")
+        path = "/api/internal/proofmesh/distributions"
+        post = _FakeHandler(self.db_path, path, _signed_headers("POST", path, raw), raw)
+        PostRoutesMixin.proofmesh_distributions_post(post)
+        self.assertEqual(len(post.replies), 1, post.replies)
+        self.assertEqual(post.replies[0][0], 200)
+
+    def test_third_party_member_cannot_claim_another_run(self):
+        # owner_binding is strict (signer == lease owner); a member of the
+        # batch who is not the owner cannot mint the owner's run.
+        conn = credit_points.open_verdicts(self.db_path)
+        receiver.provision_signing_key(conn, 102, NOW, secret=ROUTE_SECRET.decode("utf-8"))
+        conn.close()
+        raw = json.dumps(BATCH).encode("utf-8")
+        path = "/api/internal/proofmesh/distributions"
+        post = _FakeHandler(
+            self.db_path, path, _signed_headers("POST", path, raw, uid=102), raw
+        )
+        PostRoutesMixin.proofmesh_distributions_post(post)
+        self.assertEqual(post.replies[0][0], 200)
+        self.assertEqual(json.loads(post.replies[0][1])["status"], "no_credit")
+
+    def test_insert_point_adjustment_under_desk_connection(self):
+        # Regression: under a DeskConnection insert_point_adjustment must go
+        # through the desk sequence rewrite (business-fields insert), not a raw
+        # desk/id insert, and still land one desk-scoped row.
+        import sqlite3 as _sqlite3
+
+        from web.desk import three_db as tdb
+        from web.desk.three_db import DeskConnection
+
+        desk_db = Path(self.tmp.name) / "desk3.sqlite3"
+        raw_db = _sqlite3.connect(desk_db, timeout=30)
+        raw_db.row_factory = _sqlite3.Row
+        raw_db.executescript(
+            """
+            CREATE TABLE desks (slug TEXT PRIMARY KEY);
+            INSERT INTO desks VALUES ('d1');
+            CREATE TABLE desk_sequences (desk TEXT, entity TEXT, last_id INTEGER,
+                PRIMARY KEY (desk, entity));
+            INSERT INTO desk_sequences VALUES ('d1', 'point_adjustments', 0);
+            CREATE TABLE point_adjustments (desk TEXT, id INTEGER, handle TEXT,
+                github_uid INTEGER, points INTEGER, reason TEXT, gap TEXT, run_id INTEGER,
+                effective_at INTEGER, created_at INTEGER, PRIMARY KEY (desk, id));
+            """
+        )
+        for table in sorted(tdb._TABLES):
+            if table == "point_adjustments":
+                continue
+            raw_db.execute(
+                f'CREATE TABLE IF NOT EXISTS "{tdb._physical(table)}" (desk TEXT, x TEXT)'
+            )
+        for view in sorted(tdb._VIEWS):
+            raw_db.execute(f'CREATE VIEW IF NOT EXISTS "{view}" AS SELECT 1 AS desk, 1 AS x')
+        raw_db.commit()
+        conn = DeskConnection(raw_db, "d1", write=True)
+        try:
+            batch = {"desk": "d1", "submission_id": "S1", "gap": "L-g1"}
+            receiver.insert_point_adjustment(conn, batch, "alice", 101, 50, "r:offset", 42, NOW)
+            raw_db.commit()
+            rows = raw_db.execute(
+                "SELECT desk, id, handle, points FROM main.point_adjustments"
+            ).fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["desk"], "d1")
+            self.assertEqual(rows[0]["handle"], "alice")
+            self.assertEqual(rows[0]["points"], 50)
+            self.assertGreaterEqual(rows[0]["id"], 1)
+        finally:
+            conn.close()
+            raw_db.close()
+
     def test_post_route_lands_posted_and_get_route_reads_it_back(self):
         raw = json.dumps(BATCH).encode("utf-8")
         path = "/api/internal/proofmesh/distributions"

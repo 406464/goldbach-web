@@ -650,6 +650,11 @@ class GetRoutesMixin:
         else:
             import proofmesh_receiver as receiver
 
+        rate_limiter = getattr(self.APP, "RATE_LIMITER", None)
+        if rate_limiter is not None:
+            decision = rate_limiter.check_bucket("proofmesh_internal", self.client_ip())
+            if not decision.allowed:
+                return self.reply_rate_limited(decision)
         query = parse_qs(urlsplit(self.path).query)
         desk = (query.get("desk") or [""])[0]
         submission_id = (query.get("submission_id") or [""])[0]
@@ -692,6 +697,16 @@ class GetRoutesMixin:
                 secret, "GET", signed_target, unix_time, b"", signature
             ):
                 return self.reply(401, b'{"error":"bad_signature"}')
+            # Batch-ownership: a valid key must not read somebody else's batch.
+            owner = db.execute(
+                "SELECT signer_uid FROM proofmesh_distribution_batches"
+                " WHERE desk=? AND submission_id=?",
+                (desk, submission_id),
+            ).fetchone()
+            if owner is not None:
+                owner_uid = owner["signer_uid"] if hasattr(owner, "keys") else owner[0]
+                if owner_uid is not None and int(owner_uid) != signer_uid:
+                    return self.reply(401, b'{"error":"bad_signer"}')
             status = receiver.credit_status(db, {"desk": desk, "submission_id": submission_id})
             return self.reply(200, json.dumps(status).encode("utf-8"))
         finally:
