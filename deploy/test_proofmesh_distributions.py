@@ -552,8 +552,9 @@ class ProofMeshConservationTests(unittest.TestCase):
             self.assertEqual(awards, [])
 
 
-class _FakeHandler:
-    """Minimal request surface so the route methods run without a socket."""
+class _FakeHandler(PostRoutesMixin, GetRoutesMixin):
+    """Minimal request surface; inherits the real route methods so the
+    production handler code (not a hand-rolled duplicate) is what gets tested."""
 
     def __init__(self, db_path, path, headers, raw=b""):
         self.APP = SimpleNamespace(ADMIN_DB_PATH=str(db_path))
@@ -570,58 +571,6 @@ class _FakeHandler:
 
     def client_ip(self):
         return "127.0.0.1"
-
-    def _proofmesh_credit_status(self, db, receiver, desk, submission_id, signer_uid, unix_time, signature):
-        try:
-            secret = receiver.lookup_signing_secret(db, signer_uid)
-            signed_target = "/api/internal/proofmesh/credit-status?" + "&".join(
-                [f"desk={desk}", f"submission_id={submission_id}"]
-            )
-            if secret is None or not receiver.verify_signature(
-                secret, "GET", signed_target, unix_time, b"", signature
-            ):
-                return self.reply(401, b'{"error":"bad_signature"}')
-            status = receiver.credit_status(db, {"desk": desk, "submission_id": submission_id})
-            return self.reply(200, json.dumps(status).encode("utf-8"))
-        finally:
-            pass
-
-    # The real handler is a mixin on the request-handler class; the fake only
-    # needs the receiver internals the route calls.
-    def _proofmesh_distributions(self, db, receiver, raw, unix_time, signature, signer_uid, app):
-        try:
-            secret = receiver.lookup_signing_secret(db, signer_uid)
-            if secret is None or not receiver.verify_signature(
-                secret, "POST", "/api/internal/proofmesh/distributions", unix_time, raw, signature
-            ):
-                return self.reply(401, b'{"error":"bad_signature"}')
-            try:
-                batch = receiver.parse_batch(json.loads(raw.decode("utf-8")))
-            except (ValueError, UnicodeDecodeError):
-                return self.reply(400, b'{"error":"params incomplete"}')
-            now = int(time.time())
-            try:
-                status, awards = receiver.claim_batch(db, batch, raw, now, signer_uid)
-            except receiver.BatchConflict:
-                return self.reply(409, b'{"error":"batch_conflict"}')
-            if status == "pending":
-                return self.reply(200, b'{"status":"pending"}')
-            if status == "no_credit":
-                return self.reply(200, b'{"status":"no_credit","awards":[]}')
-            if status == "reversed":
-                return self.reply(
-                    200,
-                    json.dumps({"status": "reversed", "awards": []}).encode("utf-8"),
-                )
-            payload = json.dumps(
-                {
-                    "status": "posted",
-                    "awards": [{"uid": uid, "points": points} for uid, points in awards],
-                }
-            ).encode("utf-8")
-            return self.reply(200, payload)
-        finally:
-            pass
 
 
 def _signed_headers(method, path, raw, secret=ROUTE_SECRET, uid=101, unix_time=None):
