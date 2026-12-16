@@ -405,6 +405,21 @@ class _FakeHandler:
     def client_ip(self):
         return "127.0.0.1"
 
+    def _proofmesh_credit_status(self, db, receiver, desk, submission_id, signer_uid, unix_time, signature):
+        try:
+            secret = receiver.lookup_signing_secret(db, signer_uid)
+            signed_target = "/api/internal/proofmesh/credit-status?" + "&".join(
+                [f"desk={desk}", f"submission_id={submission_id}"]
+            )
+            if secret is None or not receiver.verify_signature(
+                secret, "GET", signed_target, unix_time, b"", signature
+            ):
+                return self.reply(401, b'{"error":"bad_signature"}')
+            status = receiver.credit_status(db, {"desk": desk, "submission_id": submission_id})
+            return self.reply(200, json.dumps(status).encode("utf-8"))
+        finally:
+            pass
+
     # The real handler is a mixin on the request-handler class; the fake only
     # needs the receiver internals the route calls.
     def _proofmesh_distributions(self, db, receiver, raw, unix_time, signature, signer_uid, app):

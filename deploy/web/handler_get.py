@@ -645,7 +645,10 @@ class GetRoutesMixin:
         """Read-back of posted ProofMesh distribution batches (polling revocation channel)."""
         from contextlib import closing
 
-        from deploy import proofmesh_receiver as receiver
+        if __package__ and __package__.startswith("deploy."):
+            from .. import proofmesh_receiver as receiver
+        else:
+            import proofmesh_receiver as receiver
 
         query = parse_qs(urlsplit(self.path).query)
         desk = (query.get("desk") or [""])[0]
@@ -658,6 +661,15 @@ class GetRoutesMixin:
             return self.reply(401, b'{"error":"bad_signer"}')
         unix_time = self.headers.get("X-PM-Time", "")
         signature = self.headers.get("X-PM-Signature", "")
+        if __package__ and __package__.startswith("deploy."):
+            from ..web.desk.three_db import transaction as three_db_transaction
+        else:
+            from web.desk.three_db import transaction as three_db_transaction
+
+        lifecycle = getattr(self.APP, "three_db_lifecycle", None)
+        if lifecycle is not None:
+            with three_db_transaction(lifecycle, desk) as db:
+                return self._proofmesh_credit_status(db, receiver, desk, submission_id, signer_uid, unix_time, signature)
         db_path = getattr(self.APP, "ADMIN_DB_PATH", None)
         if db_path is None:
             from deploy import server as server_mod
@@ -665,6 +677,10 @@ class GetRoutesMixin:
             db_path = server_mod.DB
         with closing(connect_service(db_path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
+            return self._proofmesh_credit_status(db, receiver, desk, submission_id, signer_uid, unix_time, signature)
+
+    def _proofmesh_credit_status(self, db, receiver, desk, submission_id, signer_uid, unix_time, signature):
+        try:
             secret = receiver.lookup_signing_secret(db, signer_uid)
             # Bind the requested selectors to the signature: the signed target
             # includes the canonical query so a signature for one batch cannot
@@ -678,6 +694,8 @@ class GetRoutesMixin:
                 return self.reply(401, b'{"error":"bad_signature"}')
             status = receiver.credit_status(db, {"desk": desk, "submission_id": submission_id})
             return self.reply(200, json.dumps(status).encode("utf-8"))
+        finally:
+            pass
 
     def do_GET(self):
         app = self.APP

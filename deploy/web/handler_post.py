@@ -540,7 +540,10 @@ class PostRoutesMixin:
         weights and records them in point_adjustments; pending / no_credit
         verdicts come from the existing credit-state checks.
         """
-        from deploy import proofmesh_receiver as receiver
+        if __package__ and __package__.startswith("deploy."):
+            from .. import proofmesh_receiver as receiver
+        else:
+            import proofmesh_receiver as receiver
 
         # X4: three-DB / PG deployments run the receiver against the desk's own
         # scoped database (the same lifecycle transaction the desk writer uses);
@@ -572,7 +575,10 @@ class PostRoutesMixin:
             return self.reply(401, b'{"error":"bad_signer"}')
         unix_time = self.headers.get("X-PM-Time", "")
         signature = self.headers.get("X-PM-Signature", "")
-        from deploy.web.desk.three_db import transaction as three_db_transaction
+        if __package__ and __package__.startswith("deploy."):
+            from ..web.desk.three_db import transaction as three_db_transaction
+        else:
+            from web.desk.three_db import transaction as three_db_transaction
 
         lifecycle = getattr(self.APP, "three_db_lifecycle", None)
         if lifecycle is not None:
