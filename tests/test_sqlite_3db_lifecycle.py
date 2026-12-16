@@ -332,6 +332,65 @@ class LifecycleTests(unittest.TestCase):
                 desk._task_closed_detail(conn, CUT, conn.open_tasks(CUT)), "closed")
 
     @unittest.skipIf(sys.version_info < (3, 10), "dev reductions requires Python 3.10+")
+    def test_closed_cut_claim_and_prepare_return_409_closed(self):
+        # Review #315: from the real entry points, a closed cut must yield an
+        # actionable 409 on both claim and prepare-task, keep the closed row,
+        # and not mint a new lease.
+        svc = self.start()
+        self.assertEqual(svc.close("goldbach", CUT, **CLOSE)["status"], "closed")
+        (self.root / "workspace.json").write_text(json.dumps(self.summary), encoding="utf-8")
+        desk = Desk.from_three_db(self.root, [dict(id="g", statement="g")], b"test")
+        code, body = desk.claim(dict(handle="alice", gap=CUT), "192.0.2.1", 3603)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["error"], "task_closed")
+        with desk.transaction() as conn:
+            st, res = desk.direct_task(conn, {"gap": CUT, "kind": "cut"})
+        self.assertEqual(st, 409, res)
+        self.assertEqual(res["error"], "task_closed")
+        with database(svc.core_path) as db:
+            rows = db.execute(
+                "SELECT status FROM lifecycle_cut_tasks WHERE desk='goldbach' AND id=?",
+                (CUT,),
+            ).fetchall()
+            leases = db.execute(
+                "SELECT COUNT(*) FROM goldbach_leases WHERE gap=?", (CUT,)
+            ).fetchone()[0]
+        self.assertEqual([r[0] for r in rows], ["closed"])
+        self.assertEqual(leases, 0)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "dev reductions requires Python 3.10+")
+    def test_valid_missing_cut_heals_once_via_claim(self):
+        # Review #315: prepare-task is read-only (no write); claim then heals
+        # exactly one open binding matching the statement digest.
+        svc = self.start()
+        (self.root / "workspace.json").write_text(json.dumps(self.summary), encoding="utf-8")
+        with database(svc.core_path) as db:
+            db.execute("DELETE FROM lifecycle_cut_tasks")
+        desk = Desk.from_three_db(self.root, [dict(id="g", statement="g")], b"test")
+        with desk.transaction() as conn:
+            desk.direct_task(conn, {"gap": CUT, "kind": "cut"})
+        with database(svc.core_path) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM lifecycle_cut_tasks WHERE desk='goldbach' AND id=?",
+                    (CUT,),
+                ).fetchone()[0],
+                0,
+                "prepare-task must not write a binding",
+            )
+        with desk.transaction(write=True) as conn:
+            self.assertTrue(desk._heal_legacy_cut_binding(conn, CUT))
+            self.assertEqual(conn.open_tasks(CUT), {CUT: CUT_SHA})
+        with database(svc.core_path) as db:
+            rows = db.execute(
+                "SELECT status, statement_sha256 FROM lifecycle_cut_tasks"
+                " WHERE desk='goldbach' AND id=?",
+                (CUT,),
+            ).fetchall()
+        self.assertEqual(len(rows), 1, "heal must create exactly one binding")
+        self.assertEqual(rows[0][1], CUT_SHA)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "dev reductions requires Python 3.10+")
     def test_heal_refuses_missing_opening_and_reports_detail(self):
         with database(self.root / CORE) as db:
             db.execute("DELETE FROM goldbach_task_openings WHERE desk='goldbach' AND gap=?", (CUT,))
