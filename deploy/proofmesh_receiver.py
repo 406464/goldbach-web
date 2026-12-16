@@ -26,6 +26,9 @@ import time
 
 SIGNATURE_WINDOW_SECONDS = 300
 ADJUSTMENT_REASON_PREFIX = "proofmesh:distributions:"
+# Suffix for the negative offset row that cancels the lease's first-solution
+# credit so a posted split does not double the site total.
+OFFSET_REASON_SUFFIX = ":offset"
 # Award amounts are authoritative *here* and denominated in **whole points**
 # (the unit point_adjustments and the desk ranking sum). The sender's `total`
 # is a weight denominator, never a payout: reading it as points would credit
@@ -343,6 +346,30 @@ def reverse_batch(conn, desk: str, submission_id: str, now: int | None = None) -
                 now,
             ),
         )
+    # Cancel the negative first-solution offset too, so a reversal restores the
+    # site total to zero rather than leaving the offset behind.
+    offset_rows = conn.execute(
+        "SELECT github_uid, handle, points FROM point_adjustments"
+        " WHERE reason = ? ORDER BY github_uid",
+        (adjustment_reason(batch) + OFFSET_REASON_SUFFIX,),
+    ).fetchall()
+    for row in offset_rows:
+        conn.execute(
+            """
+            INSERT INTO point_adjustments (
+                handle, github_uid, points, reason, gap, run_id, effective_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+            """,
+            (
+                row["handle"],
+                row["github_uid"],
+                -int(row["points"]),
+                reason + OFFSET_REASON_SUFFIX,
+                stored["gap"],
+                now,
+                now,
+            ),
+        )
     conn.execute(
         "UPDATE proofmesh_distribution_batches SET status = 'reversed'"
         " WHERE desk = ? AND submission_id = ?",
@@ -355,6 +382,10 @@ def reverse_batch(conn, desk: str, submission_id: str, now: int | None = None) -
         "reversal": [
             {"uid": row["github_uid"], "handle": row["handle"], "points": -int(row["points"])}
             for row in awards
+        ]
+        + [
+            {"uid": row["github_uid"], "handle": row["handle"], "points": -int(row["points"])}
+            for row in offset_rows
         ],
     }
 
@@ -458,13 +489,32 @@ def authoritative_pool(conn, batch: dict) -> int | None:
     return None
 
 
-def batch_status(conn, batch: dict, now: int) -> str:
-    """posted only on authoritative evidence; pending while unsettled; no_credit on a hold.
+def collective_uid(conn, batch: dict) -> int | None:
+    """The account that holds the run's first-solution credit (lease owner).
 
-    Order matters (X2): the acceptance evidence is checked first, so a signed
-    batch for an unaccepted run is refused rather than parked as pending. Only
-    once the run is accepted does the shared-pool settlement state decide
-    between pending (unsettled) and a posted credit.
+    The distribution posts the members' shares and books an equal negative
+    offset against this account so the site total stays at the pool instead of
+    double-crediting (the lease already added the pool here).
+    """
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "goldbach_leases" not in tables:
+        return None
+    row = conn.execute(
+        "SELECT github_uid FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
+    ).fetchone()
+    if row is not None and row[0] is not None:
+        return int(row[0])
+    return None
+
+
+def batch_status(conn, batch: dict, now: int) -> str:
+    """Decide posted / pending / no_credit from the desk's own credit state.
+
+    The distribution is the *split* of a run the desk already credits. It posts
+    exactly when the run is the first solution (the lease holds those points and
+    an equal negative offset is booked at record time, keeping the site total at
+    the pool); an unsettled shared pool parks as pending; an already-settled
+    shared reward, a late 0-point run and anything unaccepted are refused.
     """
     from deploy import credit_points
 
@@ -472,14 +522,17 @@ def batch_status(conn, batch: dict, now: int) -> str:
         return "no_credit"
     reason = credit_points.existing_credit_reason(conn, batch["run_id"], now)
     if reason is not None:
-        # Only an unsettled shared pool parks the batch; every other recorded
-        # reason (first-solution hold, already-posted shared reward) means the
-        # run's points are already settled elsewhere, so this batch is refused
-        # rather than parked (X2-A).
-        return "pending" if "awaiting settlement" in reason else "no_credit"
-    if authoritative_pool(conn, batch) is None:
-        return "pending"
-    return "posted"
+        if "awaiting settlement" in reason:
+            return "pending"
+        if "already holds first-solution points" in reason:
+            # The lease holds the pool: post the split and offset it.
+            return "posted" if authoritative_pool(conn, batch) is not None else "pending"
+        # Already-posted shared reward (or any other hold): the pool/lease is
+        # the record, so refuse rather than mint a second copy.
+        return "no_credit"
+    # No first-solution hold and no pool: a late run the first-solution rule
+    # awards nothing, so the receiver must not invent points for it.
+    return "no_credit"
 
 
 def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tuple[str, list]:
@@ -583,6 +636,21 @@ def _record_posted(conn, batch: dict, awards: list[tuple[int, int]], now: int, s
             points,
             reason,
             batch["run_id"] if uid == signer_uid else None,
+            now,
+        )
+    # Book the equal negative offset against the account that holds the
+    # first-solution credit so the site total stays at the pool (1x), not 2x.
+    collective = collective_uid(conn, batch)
+    pool_total = sum(points for _, points in awards)
+    if collective is not None and pool_total > 0:
+        insert_point_adjustment(
+            conn,
+            batch,
+            f"uid:{collective}",
+            collective,
+            -pool_total,
+            reason + OFFSET_REASON_SUFFIX,
+            None,
             now,
         )
 

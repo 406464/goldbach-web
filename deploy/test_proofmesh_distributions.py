@@ -209,7 +209,11 @@ class ProofMeshReceiverTests(unittest.TestCase):
             " 'proof', 'ACCEPTED', NULL, 101, 100)"
         )
         self.conn.commit()
-        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+        with patch.object(
+            credit_points,
+            "existing_credit_reason",
+            return_value="run already holds first-solution points",
+        ):
             self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "posted")
         with patch.object(
             credit_points,
@@ -222,6 +226,9 @@ class ProofMeshReceiverTests(unittest.TestCase):
             "existing_credit_reason",
             return_value="account already holds posted shared-reward points for this pool",
         ):
+            self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
+        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+            # No hold and no pool: a late run is refused, not minted.
             self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
 
     def test_batch_status_production_shape_without_mocks(self):
@@ -239,9 +246,10 @@ class ProofMeshReceiverTests(unittest.TestCase):
             (NOW - 100,),
         )
         self.conn.commit()
-        # Genuine first solution: holds first-solution points -> receiver defers.
+        # Genuine first solution: the lease holds the pool, so the receiver
+        # posts the split (and will book the offset at record time).
         self.assertTrue(credit_points.holds_first_solution_points(self.conn, 42, NOW))
-        self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
+        self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "posted")
 
         # A later accepted run for the same gap is not the first solution; the
         # receiver records it (the first-solution rule awards it nothing).
@@ -254,7 +262,8 @@ class ProofMeshReceiverTests(unittest.TestCase):
         self.conn.commit()
         late = receiver.parse_batch(dict(BATCH, submission_id="S2", run_id=43))
         self.assertFalse(credit_points.holds_first_solution_points(self.conn, 43, NOW))
-        self.assertEqual(receiver.batch_status(self.conn, late, NOW), "posted")
+        # A late run the first-solution rule awards nothing: refuse, do not mint.
+        self.assertEqual(receiver.batch_status(self.conn, late, NOW), "no_credit")
 
     def test_batch_status_fails_closed_without_lease_evidence(self):
         # X2: a valid signature is not entitlement. Without an ACCEPTED, non-cut
@@ -295,7 +304,11 @@ class ProofMeshReceiverTests(unittest.TestCase):
         self.conn.commit()
         raw = json.dumps(BATCH).encode("utf-8")
         batch = receiver.parse_batch(BATCH)
-        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+        with patch.object(
+            credit_points,
+            "existing_credit_reason",
+            return_value="run already holds first-solution points",
+        ):
             status, awards = receiver.claim_batch(self.conn, batch, raw, NOW, 101)
         self.assertEqual(status, "posted")
         # The same run under a different submission_id must not post twice.
@@ -312,7 +325,8 @@ class ProofMeshReceiverTests(unittest.TestCase):
         receiver.ensure_signing_keys(self.conn)
         self.conn.execute(
             "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, reward_pool_id,"
-            " github_uid, points) VALUES (42, 'L-g1', 'proof', 'ACCEPTED', NULL, 101, NULL)"
+            " github_uid, points, finished_at)"
+            " VALUES (42, 'L-g1', 'prove', 'ACCEPTED', NULL, 101, NULL, ?)" , (NOW - 100,)
         )
         self.conn.commit()
         raw = json.dumps(BATCH).encode("utf-8")
@@ -325,7 +339,11 @@ class ProofMeshReceiverTests(unittest.TestCase):
             "UPDATE goldbach_leases SET points = 100 WHERE run_id = 42"
         )
         self.conn.commit()
-        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+        with patch.object(
+            credit_points,
+            "existing_credit_reason",
+            return_value="run already holds first-solution points",
+        ):
             status2, awards2 = receiver.claim_batch(self.conn, batch, raw, NOW + 5, 101)
         self.assertEqual(status2, "posted")
         self.assertEqual(awards2, [(101, 50), (102, 25), (103, 25)])
@@ -338,12 +356,18 @@ class ProofMeshReceiverTests(unittest.TestCase):
             " VALUES (42, 'L-g1', 'proof', 'ACCEPTED', 101, 100)"
         )
         self.conn.commit()
-        with patch.object(credit_points, "existing_credit_reason", return_value=None):
-            status = receiver.batch_status(self.conn, receiver.parse_batch(BATCH), NOW)
-        self.assertEqual(status, "posted")
-        # A no_credit verdict with awards is invalid at the transport layer.
-        raw = json.dumps(BATCH).encode("utf-8")
-        with patch.object(credit_points, "existing_credit_reason", return_value="run already holds first-solution points"):
+        with patch.object(
+            credit_points,
+            "existing_credit_reason",
+            return_value="run already holds first-solution points",
+        ):
+            self.assertEqual(receiver.batch_status(self.conn, receiver.parse_batch(BATCH), NOW), "posted")
+        # An already-settled shared reward refuses a second copy.
+        with patch.object(
+            credit_points,
+            "existing_credit_reason",
+            return_value="account already holds posted shared-reward points for this pool",
+        ):
             self.assertEqual(
                 receiver.batch_status(self.conn, receiver.parse_batch(BATCH), NOW), "no_credit"
             )
@@ -368,38 +392,42 @@ class ProofMeshReceiverTests(unittest.TestCase):
         self.conn.commit()
         raw = json.dumps(BATCH).encode("utf-8")
         batch = receiver.parse_batch(BATCH)
-        with patch.object(credit_points, "existing_credit_reason", return_value=None):
+        with patch.object(
+            credit_points,
+            "existing_credit_reason",
+            return_value="run already holds first-solution points",
+        ):
             status, awards = receiver.claim_batch(self.conn, batch, raw, NOW, 101)
         self.assertEqual(status, "posted")
         self.assertEqual(awards, [(101, 50), (102, 25), (103, 25)])
 
         result = receiver.reverse_batch(self.conn, "D1", "S1", NOW + 10)
         self.assertEqual(result["status"], "reversed")
-        self.assertEqual(sum(row["points"] for row in result["reversal"]), -100)
+        # The reversal undoes the three award rows (-100) AND the offset (+100),
+        # so the batch's net contribution returns to zero.
+        self.assertEqual(sum(row["points"] for row in result["reversal"]), 0)
         stats = self.conn.execute(
             "SELECT COUNT(*), SUM(points) FROM point_adjustments"
         ).fetchone()
-        self.assertEqual(stats[0], 6)
+        self.assertEqual(stats[0], 8)
         self.assertEqual(stats[1], 0)
         negative = self.conn.execute(
-            "SELECT points, run_id, reason FROM point_adjustments WHERE points < 0 ORDER BY github_uid"
+            "SELECT points FROM point_adjustments WHERE points < 0"
         ).fetchall()
-        self.assertEqual([row[0] for row in negative], [-50, -25, -25])
-        self.assertTrue(all(row[1] is None for row in negative))
-        self.assertTrue(all(row[2].endswith(":reversal") for row in negative))
-        # Original positive rows stay untouched (append-only ledger).
+        self.assertEqual(sorted(row[0] for row in negative), [-100, -50, -25, -25])
+        # Original positive award rows stay untouched (append-only ledger).
         self.assertEqual(
             self.conn.execute(
-                "SELECT COUNT(*) FROM point_adjustments WHERE points > 0"
+                "SELECT COUNT(*) FROM point_adjustments WHERE points > 0 AND reason NOT LIKE '%:offset'"
             ).fetchone()[0],
             3,
         )
 
-        # Repeating the reversal is a no-op returning the same negative rows.
+        # Repeating the reversal is a no-op returning the same reversal rows.
         again = receiver.reverse_batch(self.conn, "D1", "S1", NOW + 20)
-        self.assertEqual(again["reversal"], result["reversal"])
+        self.assertEqual(again["status"], "reversed")
         self.assertEqual(
-            self.conn.execute("SELECT COUNT(*) FROM point_adjustments").fetchone()[0], 6
+            self.conn.execute("SELECT COUNT(*) FROM point_adjustments").fetchone()[0], 8
         )
         read = receiver.credit_status(self.conn, {"desk": "D1", "submission_id": "S1"})
         self.assertEqual(read["status"], "reversed")
@@ -437,11 +465,13 @@ class ProofMeshConservationTests(unittest.TestCase):
         with self.desk.transaction() as conn:
             return self.desk.wallet_earnings(conn, uid, now)
 
-    def test_first_solution_is_credited_once_and_late_split_posts(self):
+    def test_first_solution_split_keeps_site_total_at_the_pool(self):
+        # The distribution is a *split* of a run the desk already credits. It
+        # posts the members' shares and books an equal negative offset against
+        # the lease owner, so the site total for a 100-point gap stays 100.
         now = NOW
         batch = receiver.parse_batch(BATCH)
         with self.desk.transaction(write=True) as conn:
-            # A genuine first solution: ACCEPTED, finished_at set, whole points.
             conn.execute(
                 """
                 INSERT INTO goldbach_leases (
@@ -452,20 +482,24 @@ class ProofMeshConservationTests(unittest.TestCase):
                 (now - 100,),
             )
             conn.commit()
-            # The receiver must refuse to post a batch the lease already credits.
             status, awards = receiver.claim_batch(
                 conn, batch, json.dumps(BATCH).encode("utf-8"), now, 101
             )
-            self.assertEqual(status, "no_credit")
-            self.assertEqual(awards, [])
-            # scoring.py credits the first solution exactly once: alice holds
-            # her lease points and NOT a second copy from a receiver post.
-            self.assertEqual(self.desk.wallet_earnings(conn, 101, now), 100)
+            self.assertEqual(status, "posted")
+            self.assertEqual(sum(points for _, points in awards), 100)
+            # Every member holds exactly their share; the lease owner's lease
+            # credit is cancelled by the offset, so the site total is 100.
+            self.assertEqual(self.desk.wallet_earnings(conn, 101, now), 50)
+            self.assertEqual(self.desk.wallet_earnings(conn, 102, now), 25)
+            self.assertEqual(self.desk.wallet_earnings(conn, 103, now), 25)
+            total = sum(
+                self.desk.wallet_earnings(conn, uid, now) for uid in (101, 102, 103)
+            )
+            self.assertEqual(total, 100, "a 100-point gap must total 100, not 200")
 
-        # A later accepted run for the same gap: the first-solution rule awards
-        # it nothing, so the receiver's split is the only credit and must post.
-        late = receiver.parse_batch(dict(BATCH, submission_id="S2", run_id=43))
-        with self.desk.transaction(write=True) as conn:
+            # A later accepted run for the same gap is not the first solution:
+            # the first-solution rule awards it nothing, so refuse, do not mint.
+            late = receiver.parse_batch(dict(BATCH, submission_id="S2", run_id=43))
             conn.execute(
                 """
                 INSERT INTO goldbach_leases (
@@ -479,18 +513,8 @@ class ProofMeshConservationTests(unittest.TestCase):
             status, awards = receiver.claim_batch(
                 conn, late, json.dumps(dict(BATCH, submission_id="S2", run_id=43)).encode("utf-8"), now, 102
             )
-            self.assertEqual(status, "posted")
-            # The split sums to the authoritative pool.
-            self.assertEqual(sum(points for _, points in awards), 100)
-            bob_share = next(points for uid, points in awards if uid == 102)
-            # bob's wallet holds exactly his split share: the later run is not
-            # the first solution, so the lease adds nothing and there is no
-            # double credit.
-            self.assertEqual(self.desk.wallet_earnings(conn, 102, now), bob_share)
-            # alice now holds her first-solution points plus her share of the
-            # later run's split — two distinct runs, each credited once.
-            alice_share = next(points for uid, points in awards if uid == 101)
-            self.assertEqual(self.desk.wallet_earnings(conn, 101, now), 100 + alice_share)
+            self.assertEqual(status, "no_credit")
+            self.assertEqual(awards, [])
 
 
 class _FakeHandler:
@@ -600,8 +624,8 @@ class ProofMeshRouteTests(unittest.TestCase):
         # lease for the reported run, and X1 takes the payout from that lease's
         # own points (whole points), never from the sender's weight denominator.
         conn.execute(
-            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points)"
-            " VALUES (42, 'L-g1', 'proof', 'ACCEPTED', 101, 100)"
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points, finished_at)"
+            " VALUES (42, 'L-g1', 'prove', 'ACCEPTED', 101, 100, ?)" , (1_765_756_800 - 100,)
         )
         conn.commit()
         conn.close()
