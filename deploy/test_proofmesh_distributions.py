@@ -224,6 +224,38 @@ class ProofMeshReceiverTests(unittest.TestCase):
         ):
             self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
 
+    def test_batch_status_production_shape_without_mocks(self):
+        # X2-A: exercise the real credit-state path with production data shape
+        # (kind='prove', finished_at set, no mocked existing_credit_reason).
+        # A genuine first solution is already credited through the lease, so the
+        # receiver must not post it again (that would double the points against
+        # scoring.py); a later submission for the same gap is what the receiver
+        # records, because the first-solution rule gives the later run nothing.
+        batch = receiver.parse_batch(BATCH)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, target, kernel_verified_at, finished_at,"
+            " kind, verdict, reward_pool_id, github_uid, points)"
+            " VALUES (42, 'L-g1', NULL, NULL, ?, 'prove', 'ACCEPTED', NULL, 101, 100)",
+            (NOW - 100,),
+        )
+        self.conn.commit()
+        # Genuine first solution: holds first-solution points -> receiver defers.
+        self.assertTrue(credit_points.holds_first_solution_points(self.conn, 42, NOW))
+        self.assertEqual(receiver.batch_status(self.conn, batch, NOW), "no_credit")
+
+        # A later accepted run for the same gap is not the first solution; the
+        # receiver records it (the first-solution rule awards it nothing).
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, target, kernel_verified_at, finished_at,"
+            " kind, verdict, reward_pool_id, github_uid, points)"
+            " VALUES (43, 'L-g1', NULL, NULL, ?, 'prove', 'ACCEPTED', NULL, 102, 100)",
+            (NOW - 50,),
+        )
+        self.conn.commit()
+        late = receiver.parse_batch(dict(BATCH, submission_id="S2", run_id=43))
+        self.assertFalse(credit_points.holds_first_solution_points(self.conn, 43, NOW))
+        self.assertEqual(receiver.batch_status(self.conn, late, NOW), "posted")
+
     def test_batch_status_fails_closed_without_lease_evidence(self):
         # X2: a valid signature is not entitlement. Without an ACCEPTED, non-cut
         # lease for the reported run the batch is refused whatever the body says.
@@ -384,6 +416,81 @@ class ProofMeshReceiverTests(unittest.TestCase):
             receiver.reverse_batch(self.conn, "D1", "S2", NOW + 30)
         with self.assertRaises(KeyError):
             receiver.reverse_batch(self.conn, "D1", "NOPE", NOW + 30)
+
+
+class ProofMeshConservationTests(unittest.TestCase):
+    """X2-B: the receiver's point_adjustments must not double-count against the
+    desk's own lease/pool credit (scoring.py sums both). Driven through the real
+    Desk harness so wallet_earnings reflects the production aggregation."""
+
+    def setUp(self):
+        import tempfile
+        from deploy.desk import Desk
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.desk = Desk(Path(self.tmp.name) / "conservation.sqlite", [], b"conservation-secret")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _wallet(self, uid, now):
+        with self.desk.transaction() as conn:
+            return self.desk.wallet_earnings(conn, uid, now)
+
+    def test_first_solution_is_credited_once_and_late_split_posts(self):
+        now = NOW
+        batch = receiver.parse_batch(BATCH)
+        with self.desk.transaction(write=True) as conn:
+            # A genuine first solution: ACCEPTED, finished_at set, whole points.
+            conn.execute(
+                """
+                INSERT INTO goldbach_leases (
+                    token_hash, gap, statement_sha256, handle, github_uid, ip_key, claimed_at,
+                    expires_at, absolute_expires_at, run_id, finished_at, verdict, points, kind
+                ) VALUES ('t42', 'L-g1', 'h', 'alice', 101, 'net', 0, 0, 0, 42, ?, 'ACCEPTED', 100, 'prove')
+                """,
+                (now - 100,),
+            )
+            conn.commit()
+            # The receiver must refuse to post a batch the lease already credits.
+            status, awards = receiver.claim_batch(
+                conn, batch, json.dumps(BATCH).encode("utf-8"), now, 101
+            )
+            self.assertEqual(status, "no_credit")
+            self.assertEqual(awards, [])
+            # scoring.py credits the first solution exactly once: alice holds
+            # her lease points and NOT a second copy from a receiver post.
+            self.assertEqual(self.desk.wallet_earnings(conn, 101, now), 100)
+
+        # A later accepted run for the same gap: the first-solution rule awards
+        # it nothing, so the receiver's split is the only credit and must post.
+        late = receiver.parse_batch(dict(BATCH, submission_id="S2", run_id=43))
+        with self.desk.transaction(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO goldbach_leases (
+                    token_hash, gap, statement_sha256, handle, github_uid, ip_key, claimed_at,
+                    expires_at, absolute_expires_at, run_id, finished_at, verdict, points, kind
+                ) VALUES ('t43', 'L-g1', 'h', 'bob', 102, 'net', 0, 0, 0, 43, ?, 'ACCEPTED', 100, 'prove')
+                """,
+                (now - 50,),
+            )
+            conn.commit()
+            status, awards = receiver.claim_batch(
+                conn, late, json.dumps(dict(BATCH, submission_id="S2", run_id=43)).encode("utf-8"), now, 102
+            )
+            self.assertEqual(status, "posted")
+            # The split sums to the authoritative pool.
+            self.assertEqual(sum(points for _, points in awards), 100)
+            bob_share = next(points for uid, points in awards if uid == 102)
+            # bob's wallet holds exactly his split share: the later run is not
+            # the first solution, so the lease adds nothing and there is no
+            # double credit.
+            self.assertEqual(self.desk.wallet_earnings(conn, 102, now), bob_share)
+            # alice now holds her first-solution points plus her share of the
+            # later run's split — two distinct runs, each credited once.
+            alice_share = next(points for uid, points in awards if uid == 101)
+            self.assertEqual(self.desk.wallet_earnings(conn, 101, now), 100 + alice_share)
 
 
 class _FakeHandler:
