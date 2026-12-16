@@ -30,6 +30,21 @@ ADJUSTMENT_REASON_PREFIX = "proofmesh:distributions:"
 # Suffix for the negative offset row that cancels the lease's first-solution
 # credit so a posted split does not double the site total.
 OFFSET_REASON_SUFFIX = ":offset"
+
+
+def _credit_points():
+    """Import credit_points under any import layout (package / bare / deploy)."""
+    try:
+        from . import credit_points
+        return credit_points
+    except ImportError:
+        pass
+    try:
+        import credit_points  # top-level: deploy/ on sys.path
+        return credit_points
+    except ImportError:
+        from deploy import credit_points
+        return credit_points
 # Award amounts are authoritative *here* and denominated in **whole points**
 # (the unit point_adjustments and the desk ranking sum). The sender's `total`
 # is a weight denominator, never a payout: reading it as points would credit
@@ -350,22 +365,10 @@ def reverse_batch(conn, desk: str, submission_id: str, now: int | None = None) -
     if not awards:
         raise ValueError("posted batch has no awards to reverse")
     now = int(time.time()) if now is None else now
+    rev_batch = {"desk": desk, "submission_id": submission_id, "gap": stored["gap"]}
     for row in awards:
-        conn.execute(
-            """
-            INSERT INTO point_adjustments (
-                handle, github_uid, points, reason, gap, run_id, effective_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
-            """,
-            (
-                row["handle"],
-                row["github_uid"],
-                -int(row["points"]),
-                reason,
-                stored["gap"],
-                now,
-                now,
-            ),
+        insert_point_adjustment(
+            conn, rev_batch, row["handle"], row["github_uid"], -int(row["points"]), reason, None, now
         )
     # Cancel the negative first-solution offset too, so a reversal restores the
     # site total to zero rather than leaving the offset behind.
@@ -375,28 +378,16 @@ def reverse_batch(conn, desk: str, submission_id: str, now: int | None = None) -
         (adjustment_reason(batch) + OFFSET_REASON_SUFFIX,),
     ).fetchall()
     for row in offset_rows:
-        conn.execute(
-            """
-            INSERT INTO point_adjustments (
-                handle, github_uid, points, reason, gap, run_id, effective_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
-            """,
-            (
-                row["handle"],
-                row["github_uid"],
-                -int(row["points"]),
-                reason + OFFSET_REASON_SUFFIX,
-                stored["gap"],
-                now,
-                now,
-            ),
+        insert_point_adjustment(
+            conn, rev_batch, row["handle"], row["github_uid"], -int(row["points"]),
+            reason + OFFSET_REASON_SUFFIX, None, now,
         )
     conn.execute(
         "UPDATE proofmesh_distribution_batches SET status = 'reversed'"
         " WHERE desk = ? AND submission_id = ?",
         (desk, submission_id),
     )
-    conn.commit()
+    _commit(conn)
     return {
         "status": "reversed",
         "reason": reason,
@@ -554,7 +545,11 @@ def owner_binding(conn, batch: dict, signer_uid: int) -> bool:
         return False
     owner = int(row[0]) if row[0] is not None else None
     member_uids = {m["uid"] for m in batch["members"]}
-    if owner is not None and owner != signer_uid and signer_uid not in member_uids:
+    if owner is not None:
+        # Strictly the lease owner signs; a key holder cannot mint via members.
+        if owner != signer_uid:
+            return False
+    elif signer_uid not in member_uids:
         return False
     if "desk" in cols and row[1] is not None and row[1] != batch["desk"]:
         return False
@@ -582,7 +577,7 @@ def batch_status(conn, batch: dict, now: int) -> str:
     the pool); an unsettled shared pool parks as pending; an already-settled
     shared reward, a late 0-point run and anything unaccepted are refused.
     """
-    from deploy import credit_points
+    credit_points = _credit_points()
 
     if run_verdict(conn, batch) != "accepted":
         return "no_credit"
@@ -796,6 +791,9 @@ def credit_status(conn, batch: dict) -> dict:
         status = "reversed"
     elif rows:
         status = "posted"
+    elif stored is not None:
+        # Surface the stored verdict (pending / no_credit) instead of "unknown".
+        status = stored["status"]
     else:
         status = "unknown"
     payload = {
